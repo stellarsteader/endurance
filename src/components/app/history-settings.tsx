@@ -100,8 +100,8 @@ function RequestRow({ record, onDelete }: { record: HistoryRequest; onDelete: ()
 }
 
 /**
- * The recovery key opens the encrypted history when the system keychain no longer can (electron/vault-key).
- * It is shown once when made; making a new one replaces it.
+ * The recovery key opens the encrypted history when the system's secure storage no longer can (electron/vault-key).
+ * It is shown once when made, and stays open here until the person says they saved it. Making a new one replaces it.
  */
 function RecoveryKey() {
   const history = typeof window === "undefined" ? undefined : window.enduranceHistory;
@@ -121,13 +121,20 @@ function RecoveryKey() {
       setConfirming(false);
     }
   };
+  const save = async (key: string) => {
+    try {
+      if ((await history!.saveRecoveryKey(key)) === "saved") toast("Saved");
+    } catch (error) {
+      toast(error instanceof Error ? ipcMessage(error) : "Couldn't save the file");
+    }
+  };
   return (
     <section className="mt-3 rounded-[12px] border bg-card">
       <div className="flex items-center gap-6 p-3">
         <div className="min-w-0 flex-1">
           <div className="text-[13px] leading-[1.4]">Recovery key</div>
           <div className="mt-1 text-[12px] leading-[1.35] text-muted-foreground">
-            Restores access to your chats if the system keychain loses Endurance's key, such as after a keychain reset or a move to a new Mac. {made ? "A recovery key is set up." : "Not set up yet."}
+            Opens your chats if the system's secure storage loses Endurance's key. {made ? "A recovery key is set up." : "Not set up yet."}
           </div>
         </div>
         {!confirming && !shown && (
@@ -149,19 +156,18 @@ function RecoveryKey() {
       )}
       {shown && (
         <div className="space-y-2 px-3 pb-3">
+          <p className="px-1.5 text-[12px] leading-[1.35] text-muted-foreground">Endurance shows this key only now. It asks for the key if it can't open your chats when it starts.</p>
           <code className="block select-all break-all rounded-[6px] bg-muted/40 p-3 font-mono text-[12px] leading-[1.5]">{shown}</code>
-          <div className="flex items-center gap-3 text-[12px] leading-[1.35]">
-            <span className="mr-auto text-muted-foreground">Keep it in a password manager or on paper. Endurance shows it only now and keeps no copy.</span>
-            <button
-              className="text-muted-foreground outline-none hover:text-foreground focus-visible:text-foreground"
-              onClick={() => navigator.clipboard.writeText(shown).then(() => toast("Copied"), () => toast("Couldn't copy"))}
-              type="button"
-            >
+          <div className="flex justify-end gap-2">
+            <Button onClick={() => navigator.clipboard.writeText(shown).then(() => toast("Copied"), () => toast("Couldn't copy"))} size="sm" variant="ghost">
               Copy
-            </button>
-            <button className="text-muted-foreground outline-none hover:text-foreground focus-visible:text-foreground" onClick={() => setShown(undefined)} type="button">
-              Done
-            </button>
+            </Button>
+            <Button onClick={() => void save(shown)} size="sm" variant="ghost">
+              Save as file
+            </Button>
+            <Button onClick={() => setShown(undefined)} size="sm" variant="outline">
+              I saved it
+            </Button>
           </div>
         </div>
       )}
@@ -195,7 +201,7 @@ function KeyRotation() {
         <div className="min-w-0 flex-1">
           <div className="text-[13px] leading-[1.4]">Encryption key</div>
           <div className="mt-1 text-[12px] leading-[1.35] text-muted-foreground">
-            Chats, projects, and attachments are encrypted with a key stored in the system keychain. If you think it was exposed, change it to re-encrypt everything.
+            Chats, projects, and attachments are encrypted with a key stored in the system's secure storage. If you think it was exposed, change it to re-encrypt everything.
           </div>
         </div>
         {!confirming && (
@@ -250,7 +256,7 @@ export function RecoveryNudge() {
           /* Shown again next time; harmless. */
         }
         toast("Save a recovery key", {
-          description: "Use it to restore access to your chats if the system keychain loses Endurance's key.",
+          description: "Use it to open your chats if the system's secure storage can't give Endurance its key.",
           action: { label: "Set up", onClick: () => setSettingsSection("history") },
           duration: 15_000,
         });
