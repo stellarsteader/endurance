@@ -264,9 +264,9 @@ interface Abilities {
   readOnly?: boolean;
 }
 const toolsFor = (abilities: Abilities, coordinator: boolean): ToolName[] => [
-  ...(abilities.files ? ((abilities.readOnly ? ["list", "search", "read"] : ["list", "search", "read", "edit", "write", "delete"]) as ToolName[]) : []),
+  ...(abilities.files ? ((abilities.readOnly ? ["list_files", "search_files", "read_files"] : ["list_files", "search_files", "read_files", "edit", "write", "delete"]) as ToolName[]) : []),
   ...(abilities.shell ? (["run_shell"] as ToolName[]) : []),
-  ...(abilities.web ? (["web_search", "fetch"] as ToolName[]) : []),
+  ...(abilities.web ? (["web_search", "web_fetch"] as ToolName[]) : []),
   // Offered with the shell and the files too, whose long output or long PDF becomes a document mid-run: the tool list
   // stays the same through the run, so the runtime's cached prompt holds when the first one appears.
   ...(abilities.documents || abilities.shell || abilities.files ? (["read_document", "search_document"] as ToolName[]) : []),
@@ -284,11 +284,11 @@ const FILE_NOTES = [
   "How to read the folder list: (read & write) means you can open, change, create and delete the files in that folder; (read only) means you can open and read them but not change them. A folder with no label has the same access as the folder above it, and a file with no label has its folder's access. A file marked (read only) can be read but not changed, even in a (read & write) folder. Every file and folder in the list can be opened and read, except secrets (below).",
   "Files and folders the user set to No access are left out of the list, and you cannot open them. If the user asks for a file that is not in the list, read it by the path you expect: the result says whether it is missing or set to No access.",
   "The list shows names as they were when this chat began. When files are added to or removed from the folders it shows, an app note in the user's next message names them. Folders marked … are not followed, so list a folder to see what is there now.",
-  "The list shows names only. To answer anything about what a file says, or to check that a file can be read, open it with read (or list a folder with list) first; never describe a file you have not read.",
+  "The list shows names only. To answer anything about what a file says, or to check that a file can be read, open it with read_files (or list a folder with list_files) first; never describe a file you have not read.",
   "Files such as .env and private keys are secrets: they can be listed but never opened or changed. A file's path is the folder line above it followed by its name, so notes.md indented under docs/drafts/ is docs/drafts/notes.md. Use paths in that form, starting with the folder name. Access is set by the user and can change between messages; this list shows it as it is now.",
 ].join(" ");
 /** Holds for the main agent and its subagents alike. */
-const HONESTY = "Never claim to have read, searched or written something you did not.";
+const HONESTY = "Report only what the tool results show you did. Never claim an action no result shows.";
 const ANSWER_NOTES = [
   "Finish every part of the request before you answer: if the user asks you to search, search; if they ask for a file, write it.",
   HONESTY,
@@ -443,8 +443,8 @@ function siteOf(url: string | undefined) {
   }
 }
 /**
- * Addresses fetch opens without asking: ones the user wrote, or that search results and fetched pages showed. Only an
- * address the model writes itself can carry what it read to another site, as the Claude API's web_fetch also decides.
+ * Addresses fetch opens without asking about their site: ones the user wrote, or that search results and fetched pages
+ * showed. Only an address the model writes itself can carry what it read to another site.
  */
 const seenUrls = new Map<string, Set<string>>();
 const seenOf = (chatId: string): ReadonlySet<string> => seenUrls.get(chatId) ?? new Set();
@@ -461,9 +461,10 @@ function urlKey(url: string | undefined) {
 }
 function urlsIn(text: string) {
   const found: string[] = [];
-  for (let [url] of text.matchAll(/https?:\/\/[^\s<>"'`\]]+/g)) {
-    // Sentence punctuation and the closing parenthesis of a markdown link are not part of the address.
-    while (/[.,;:!?'"}]$/.test(url) || (url.endsWith(")") && url.split("(").length < url.split(")").length)) url = url.slice(0, -1);
+  // ASCII only, so text written right after an address (Korean particles, CJK punctuation) is not taken into it.
+  for (let [url] of text.matchAll(/https?:\/\/[\w\-.~:/?#@!$&()*+,;=%]+/g)) {
+    // Sentence punctuation, markdown emphasis and the closing parenthesis of a markdown link are not part of the address.
+    while (/[.,;:!?*_]$/.test(url) || (url.endsWith(")") && url.split("(").length < url.split(")").length)) url = url.slice(0, -1);
     const key = urlKey(url);
     if (key) found.push(key);
   }
@@ -545,11 +546,14 @@ type LoopEnd = { kind: "answered"; text: string } | { kind: "paused" } | { kind:
 
 /**
  * What makes two calls the same. A read is the same read whether the file came as `path` or in `paths`, in any
- * order: told apart by the spelling, a model read one file three times in a request.
+ * order: told apart by the spelling, a model read one file three times in a request. A web search differing only in
+ * case or spacing is the same search.
  */
 const signatureOf = (name: string, args: Args) =>
-  name === "read" ? `read:${JSON.stringify({ paths: [...new Set(args.paths ?? [])].sort(), line: args.line ?? 1, start: args.start ?? 0 })}` : `${name}:${JSON.stringify(args)}`;
-const online = (name: ToolName, abilities: Abilities) => name === "web_search" || name === "fetch" || (name === "delegate_task" && abilities.web);
+  name === "web_search"
+    ? `${name}:${JSON.stringify({ query: (args.query ?? "").toLowerCase().replace(/\s+/g, " ").trim(), path: args.path, count: args.count })}`
+    : name === "read_files" ? `read_files:${JSON.stringify({ paths: [...new Set(args.paths ?? [])].sort(), line: args.line ?? 1, start: args.start ?? 0 })}` : `${name}:${JSON.stringify(args)}`;
+const online = (name: ToolName, abilities: Abilities) => name === "web_search" || name === "web_fetch" || (name === "delegate_task" && abilities.web);
 
 /** Reads a file's start through the workspace, as the read tool would, for what a summary puts back. */
 const readerOf = (workspace: Workspace): State["read"] => async (file, chars) => {
@@ -778,7 +782,7 @@ async function runCall(run: Run, env: Env, call: StreamedToolCall, room: number)
   const args = name === "update_todos" ? { ...given, todos: mergeTodos(run.todos ?? openTodos(earlierState(env.body.messages).todos), given.todos ?? []) } : given;
   const label = wording(name, args);
   run.labels.set(call.id, label.done);
-  const problem = missing(name, args);
+  const problem = missing(name, args, env.abilities.web);
   if (problem) {
     run.failures++;
     return problem;
@@ -794,7 +798,7 @@ async function runCall(run: Run, env: Env, call: StreamedToolCall, room: number)
     env.view.blocked?.(label.failed, "Web access not allowed");
     return "Not run: web access was not allowed for this request.";
   }
-  if (name === "fetch") {
+  if (name === "web_fetch") {
     const host = siteOf(args.url);
     const decision = run.decisions.get(call.id);
     if (host && decision && !decision.approved) {
@@ -845,21 +849,24 @@ async function runCall(run: Run, env: Env, call: StreamedToolCall, room: number)
             reader: env.body.reader,
             onProgress: (progress) => env.writer.write({ type: "data-status", data: { state: "reading", ...progress }, transient: true }),
             keepDocument: (file, text) => keepDocument(run, env, file, text),
-            acrossSites: name === "fetch" && (env.body.approval === "full" || seenOf(run.chatId).has(urlKey(args.url) ?? "")),
+            acrossSites: name === "web_fetch" && (env.body.approval === "full" || seenOf(run.chatId).has(urlKey(args.url) ?? "")),
           },
           name,
           args
         );
   trace.done(outcome);
-  // A failed fetch names where a page moved; that address is the model's to fetch, so it is not taken as seen.
-  if ((name === "web_search" || name === "fetch") && !outcome.failed && !outcome.blocked) remember(run.chatId, outcome.text);
-  if (name === "read") run.shown.set(call.id, (outcome.whole ?? []).flatMap((file) => resolvedOr(env.workspace, file) ?? []));
+  // Only addresses a result showed count as seen: a search's own query or a failed fetch's text may hold the model's words.
+  if (!outcome.failed && !outcome.blocked) {
+    if (name === "web_search") remember(run.chatId, (outcome.links ?? []).join("\n"));
+    if (name === "web_fetch") remember(run.chatId, outcome.text);
+  }
+  if (name === "read_files") run.shown.set(call.id, (outcome.whole ?? []).flatMap((file) => resolvedOr(env.workspace, file) ?? []));
   run.seen.set(signature, call.id);
   const wrote = [outcome.wrote ?? []].flat();
   run.written.push(...wrote);
   if (wrote.length || name === "run_shell") {
     // Files may have changed: reading, listing or searching again shows something new.
-    for (const [key] of run.seen) if (/^(read|list|search):/.test(key)) run.seen.delete(key);
+    for (const [key] of run.seen) if (/^(read_files|list_files|search_files):/.test(key)) run.seen.delete(key);
   }
   run.failures = outcome.failed || outcome.blocked ? run.failures + 1 : 0;
   return outcome.text;
@@ -1040,9 +1047,9 @@ async function runCalls(run: Run, env: Env, calls: StreamedToolCall[]) {
   for (let index = 0; index < calls.length; index++) {
     const call = calls[index];
     const name = isTool(call.name) ? call.name : undefined;
-    // A fetch asks about its site instead, which also answers whether to go online.
-    if (name && name !== "fetch" && online(name, env.abilities) && run.web === undefined && env.ask?.(calls.slice(index))) return false;
-    if (name === "fetch" && asksForSite(run, env, call)) {
+    // A fetch that asks about its site needs no second card; any other first step online asks to go online.
+    if (name && online(name, env.abilities) && run.web === undefined && !(name === "web_fetch" && asksForSite(run, env, call)) && env.ask?.(calls.slice(index))) return false;
+    if (name === "web_fetch" && asksForSite(run, env, call)) {
       const url = argsOf(call.input).url;
       if (env.ask!(calls.slice(index), { kind: "fetch_access", input: { host: siteOf(url), url } })) return false;
     }
@@ -1079,7 +1086,7 @@ async function runCalls(run: Run, env: Env, calls: StreamedToolCall[]) {
     while (readOnly(call) && index + group.length < calls.length) {
       const next = calls[index + group.length];
       const signature = signatureOf(next.name, argsOf(next.input));
-      if (!readOnly(next) || signatures.has(signature) || (online(next.name as ToolName, env.abilities) && run.web === undefined) || (next.name === "fetch" && asksForSite(run, env, next))) break;
+      if (!readOnly(next) || signatures.has(signature) || (online(next.name as ToolName, env.abilities) && run.web === undefined) || (next.name === "web_fetch" && asksForSite(run, env, next))) break;
       group.push(next);
       signatures.add(signature);
     }
@@ -1135,7 +1142,7 @@ function todosReminder(todos: Run["todos"]) {
  * Calls that only read, so several in one response run at once, as Hermes Agent and Claude Code run theirs: a
  * batch of web reads takes as long as its slowest page rather than all of them in turn. Results keep the calls' order.
  */
-const READ_ONLY: ReadonlySet<string> = new Set<ToolName>(["list", "search", "read", "web_search", "fetch", "read_document", "search_document"]);
+const READ_ONLY: ReadonlySet<string> = new Set<ToolName>(["list_files", "search_files", "read_files", "web_search", "web_fetch", "read_document", "search_document"]);
 const readOnly = (call: StreamedToolCall) => READ_ONLY.has(call.name);
 /** Whether a fetch call stops to ask about its site, in a run that may go online and can ask. */
 function asksForSite(run: Run, env: Env, call: StreamedToolCall) {

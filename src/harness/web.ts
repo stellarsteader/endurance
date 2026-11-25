@@ -8,7 +8,8 @@ export interface WebResult {
   text: string;
 }
 
-const EXA_URL = process.env.EXA_API_KEY ? `https://mcp.exa.ai/mcp?exaApiKey=${encodeURIComponent(process.env.EXA_API_KEY)}` : "https://mcp.exa.ai/mcp";
+// dynamicHighlights shares one excerpt budget among all results instead of a fixed amount per page.
+const EXA_URL = `https://mcp.exa.ai/mcp?dynamicHighlights=true${process.env.EXA_API_KEY ? `&exaApiKey=${encodeURIComponent(process.env.EXA_API_KEY)}` : ""}`;
 const MAX_RESPONSE = 5 * 1024 * 1024;
 
 function payload(text: string): string | undefined {
@@ -37,12 +38,13 @@ export function parseResults(text: string): WebResult[] {
     const title = /^Title: (.*)$/m.exec(block)?.[1]?.trim();
     const url = /^URL: (\S+)$/m.exec(block)?.[1]?.trim();
     if (!title || !url || !/^https?:\/\//.test(url)) return [];
-    const body = block.replace(/^(Title|URL|Published|Author): .*$/gm, "").replace(/^Highlights:\s*$/m, "").trim();
+    // Exa separates results with a line of dashes.
+    const body = block.replace(/^(Title|URL|Published|Author): .*$/gm, "").replace(/^Highlights:\s*$/m, "").replace(/\n-{3,}\s*$/, "").trim();
     return [{ title: title.slice(0, 300), url, text: body }];
   });
 }
 
-export async function webSearch(query: string, signal: AbortSignal, transport: typeof fetch = fetch) {
+export async function webSearch(query: string, signal: AbortSignal, transport: typeof fetch = fetch, count = 6) {
   const text = String(query ?? "").trim().slice(0, 400);
   if (text.length < 2) throw new Error("Search for at least two characters.");
   const response = await transport(EXA_URL, {
@@ -52,7 +54,8 @@ export async function webSearch(query: string, signal: AbortSignal, transport: t
       jsonrpc: "2.0",
       id: 1,
       method: "tools/call",
-      params: { name: "web_search_exa", arguments: { query: text, type: "auto", numResults: 6, livecrawl: "fallback", contextMaxCharacters: 10_000 } },
+      // The hosted tool's schema lists only these two; it picks the search type and excerpt length itself.
+      params: { name: "web_search_exa", arguments: { query: text, numResults: count } },
     }),
     signal: AbortSignal.any([signal, AbortSignal.timeout(25_000)]),
   });
@@ -60,6 +63,9 @@ export async function webSearch(query: string, signal: AbortSignal, transport: t
   const answer = parseSearchResponse(await response.text());
   return { query: text, results: answer ? parseResults(answer) : [], raw: answer ?? "" };
 }
+
+/** A host without a leading "www.", which a site adds or drops when it redirects to itself. */
+const siteName = (host: string) => host.toLowerCase().replace(/^www\./, "");
 
 /** Hosts a page fetch may not reach: localhost, private networks and link-local metadata services. */
 export function publicHost(hostname: string) {
@@ -91,7 +97,8 @@ function linkOf(href: string, base: string | undefined) {
 export function htmlToText(html: string, base?: string) {
   const text = html
     .replace(/<(script|style|noscript|svg|head)[\s\S]*?<\/\1>/gi, "")
-    .replace(/<a\b[^>]*?\bhref\s*=\s*(?:"([^"]*)"|'([^']*)')[^>]*>([\s\S]*?)<\/a>/gi, (match, double: string | undefined, single: string | undefined, inner: string) => {
+    // The link text is capped so an anchor that is never closed does not make each search run to the end of the page.
+    .replace(/<a\b[^>]*?\shref\s*=\s*(?:"([^"]*)"|'([^']*)')[^>]*>([\s\S]{0,2000}?)<\/a>/gi, (match, double: string | undefined, single: string | undefined, inner: string) => {
       const link = linkOf(double ?? single ?? "", base);
       const label = inner.replace(/<[^>]+>/g, "").trim();
       return link ? (label ? `[${label}](${link})` : link) : inner;
@@ -130,7 +137,7 @@ export async function webFetch(input: string, signal: AbortSignal, transport: ty
     const next = response.headers.get("location");
     if (!next || redirects >= 5) throw new Error("The page redirected too many times.");
     const target = new URL(next, url);
-    if (!acrossSites && target.hostname.toLowerCase() !== url.hostname.toLowerCase()) throw new Error(`The page moved to ${target.href}, on another site. Fetch that address to open it there.`);
+    if (!acrossSites && siteName(target.hostname) !== siteName(url.hostname)) throw new Error(`The page moved to ${target.href}, on another site. Fetch that address to open it there.`);
     return webFetch(target.href, signal, transport, redirects + 1, acrossSites);
   }
   if (!response.ok) throw new Error(`The page returned HTTP ${response.status}.`);
