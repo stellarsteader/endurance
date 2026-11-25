@@ -13,6 +13,7 @@ import { findText, outline, readPieces, searchPieces, type Document } from "./do
 import { extractText, type ReadProgress, type Reader } from "./attachments";
 import { contentHash } from "./file-copies";
 import { fromFile, fromWeb } from "./untrusted";
+import { sandboxed, shellName } from "./shell";
 import { documentFormat, MAX_DOCUMENT } from "../lib/attachments";
 import type { AppUIMessage, CotKind } from "../lib/types";
 
@@ -64,18 +65,23 @@ const SPECS: Record<ToolName, { description: string; parameters: object }> = {
     description: "Delete one or more files (not folders) in Read & write folders. The user can undo it, as with edit and write.",
     parameters: object({ paths: { type: "array", minItems: 1, items: text(PATH) } }, ["paths"]),
   },
-  run_shell: {
-    description:
-      "Run a shell command (zsh) in a project folder, for builds, tests, git and checks. For reading, finding, changing or deleting files, the file tools work better: they follow each folder's access, and the user can undo their changes, which is not possible for a command's changes. It runs sandboxed: it writes only in Read & write folders, cannot open secrets or No access folders, has no network unless you set network, and stops after 2 minutes. Commands may need the user's approval.",
-    parameters: object(
-      {
-        command: text("The command."),
-        cwd: text("Folder to run in, as listed; the first project folder when left out."),
-        network: { type: "boolean", description: "True only when the command must reach the internet, such as installing packages or git push. The user is asked first." },
+  run_shell: sandboxed()
+    ? {
+        description: `Run a shell command (${shellName()}) in a project folder, for builds, tests, git and checks. For reading, finding, changing or deleting files, the file tools work better: they follow each folder's access, and the user can undo their changes, which is not possible for a command's changes. It runs sandboxed: it writes only in Read & write folders, cannot open secrets or No access folders, has no network unless you set network, and stops after 2 minutes. Commands may need the user's approval.`,
+        parameters: object(
+          {
+            command: text("The command."),
+            cwd: text("Folder to run in, as listed; the first project folder when left out."),
+            network: { type: "boolean", description: "True only when the command must reach the internet, such as installing packages or git push. The user is asked first." },
+          },
+          ["command"]
+        ),
+      }
+    : {
+        description:
+          "Run a PowerShell command in a project folder, for builds, tests, git and checks. For reading, finding, changing or deleting files, the file tools work better: they follow each folder's access, and the user can undo their changes, which is not possible for a command's changes. There is no sandbox on Windows: a command can read and change anything the user's account can and reach the internet, so the user approves each one. It stops after 2 minutes.",
+        parameters: object({ command: text("The command."), cwd: text("Folder to run in, as listed; the first project folder when left out.") }, ["command"]),
       },
-      ["command"]
-    ),
-  },
   web_search: {
     description: `Search the internet. Results are numbered sources. For recent topics include the year (${new Date().getFullYear()}).`,
     parameters: object({ query: text("Specific keywords.") }, ["query"]),

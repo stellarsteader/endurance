@@ -201,7 +201,7 @@ function ChangesTab({ ws }: { ws: WorkspaceData }) {
 /** The Terminal tab's view, kept while the tab is switched away from. */
 let terminalView: "agent" | "shell" = "agent";
 
-/** The agent's commands (Agent) beside the person's own shell (Shell, user-terminal), which is shown on macOS only. */
+/** The agent's commands (Agent) beside the person's own shell (Shell, user-terminal). */
 function TerminalTab({ ws }: { ws: WorkspaceData }) {
   const [view, setView] = useState(terminalView);
   if (!terminalApi()) return <AgentLog ws={ws} />;

@@ -17,7 +17,7 @@ import { Sources, SourcesContent, SourcesTrigger } from "@/components/ai-element
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { commandKeys } from "@/lib/command-key";
+import { commandKeys, commandKeysApply } from "@/lib/command-key";
 import { isToolPart, settleSubagent, toolNameOf, type ToolPartLike } from "@/lib/derive";
 import { approvalExpired, continuesInPlace, interruptionNote, interruptionOf, outcomeUnknown, type InterruptCause, type Interruption } from "@/lib/interrupted";
 import type {
@@ -1030,8 +1030,10 @@ function ToolBlock({ part, live, expired }: { part: ToolPartLike; live: boolean;
   const web = name === "web_access";
   // A fetch of an address the model wrote asks once per site in a chat (harness/agent fetchNeedsApproval).
   const site = name === "fetch_access" ? (part.input as { host?: string; url?: string } | undefined) : undefined;
-  // What Always allow remembers for a command (lib/command-key): each part's key. A command with none always asks.
-  const keys = name === "run_shell" ? commandKeys((part.input as { command?: string } | undefined)?.command ?? "") : [];
+  // What Always allow remembers for a command (lib/command-key): each part's key. A command with none always asks, as
+  // every command does on Windows, where commands run without a sandbox.
+  const platform = typeof window === "undefined" ? undefined : window.endurance?.platform;
+  const keys = name === "run_shell" && commandKeysApply(platform) ? commandKeys((part.input as { command?: string } | undefined)?.command ?? "") : [];
   // Always allow holds for the chat's project, or for the chat alone when it has none, such as a side chat.
   const scope = thread.projectId ? "project" : "chat";
   const respond = (approved: boolean, always = false) => {
@@ -1119,6 +1121,8 @@ function ToolBlock({ part, live, expired }: { part: ToolPartLike; live: boolean;
               elsewhere
                 ? "This sends search terms and page addresses to the internet. Turn Internet Access off to stop web requests from this chat."
                 : "This sends search terms and page addresses to the internet. Turn Internet Access off to keep the chat local."
+            ) : platform === "win32" ? (
+              `Runs in ${shell?.cwd ?? "the project"} without a sandbox. It can change any file your account can and use the internet. It stops after 2 minutes.`
             ) : (
               `Runs in ${shell?.cwd ?? "the project"}. It can change files only in Read & write folders${shell?.network ? "" : " and has no internet"}, and stops after 2 minutes.`
             )}

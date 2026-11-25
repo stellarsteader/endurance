@@ -3,7 +3,7 @@
  * a project and sends keystrokes, sizes and acknowledgements; the shell, its folder, sandbox and environment are
  * chosen here (src/harness/terminal), and the PTY runs in the terminal process (terminal-host). Output goes only to
  * the window that opened the terminal. Whether a project's terminals run with full access is kept here and only
- * turned on after the person confirms in a macOS dialog.
+ * turned on after the person confirms in a dialog. Windows has no sandbox, so it is always on there.
  */
 import { app, BrowserWindow, dialog, ipcMain, utilityProcess } from "electron";
 import type { IpcMainEvent, IpcMainInvokeEvent, UtilityProcess, WebContents } from "electron";
@@ -13,9 +13,12 @@ import os from "node:os";
 import path from "node:path";
 import { history } from "./history-ipc";
 import { projectPolicy } from "./workspace-ipc";
-import { loginPath, realAccess } from "../src/harness/shell";
+import { findCovers, linuxSandbox, makePlaceholders, releasePlaceholders } from "../src/harness/bwrap";
+import { loginPath, powershell, privateFolders, realAccess } from "../src/harness/shell";
+import { secretFiles } from "../src/harness/secret-files";
 import {
   ackBytes,
+  defaultShell,
   openOptions,
   pickShell,
   refusalReader,
@@ -74,6 +77,7 @@ async function saveAccess(projects: Set<string>) {
 }
 /** A project's mode. A removed project's switch is forgotten, so a project restored later starts sandboxed. */
 async function modeOf(projectId: string): Promise<TerminalMode> {
+  if (process.platform === "win32") return "full";
   const projects = await loadAccess();
   if (!projects.has(projectId)) return "sandboxed";
   if (await history("project", projectId)) return "full";
@@ -88,7 +92,9 @@ const toOwner = (open: Open, event: TerminalEvent) => {
   if (!open.owner.isDestroyed()) open.owner.send("terminal:event", event);
 };
 const removeTemp = (tmp: string | undefined) => {
-  if (tmp) void rm(tmp, { recursive: true, force: true });
+  if (!tmp) return;
+  releasePlaceholders(tmp);
+  void rm(tmp, { recursive: true, force: true });
 };
 
 function terminalHost() {
@@ -194,8 +200,11 @@ export function stopTerminals() {
   return new Promise<void>((resolve) => {
     const finish = () => {
       clearTimeout(timer);
-      for (const open of terminals.values()) if (open.tmp) rmSync(open.tmp, { recursive: true, force: true });
-      for (const tmp of ending.values()) rmSync(tmp, { recursive: true, force: true });
+      for (const tmp of [...[...terminals.values()].map((open) => open.tmp), ...ending.values()]) {
+        if (!tmp) continue;
+        releasePlaceholders(tmp);
+        rmSync(tmp, { recursive: true, force: true });
+      }
       resolve();
     };
     const timer = setTimeout(() => {
@@ -216,7 +225,6 @@ function owned(event: IpcMainInvokeEvent | IpcMainEvent, id: unknown) {
 }
 
 async function openTerminal(event: IpcMainInvokeEvent, projectId: unknown, value: unknown): Promise<TerminalInfo> {
-  if (process.platform !== "darwin") throw new Error("The terminal is available on macOS only for now.");
   if (!validProjectId(projectId)) throw new Error("Invalid project");
   const options = openOptions(value);
   const policy = await projectPolicy(projectId);
@@ -225,16 +233,26 @@ async function openTerminal(event: IpcMainInvokeEvent, projectId: unknown, value
   const full = () => !roomFor([...terminals.values()].filter((open) => open.info.projectId === projectId && open.info.exitCode === undefined).length);
   if (full()) throw new Error("Close a terminal in this project to open another.");
   const mode = await modeOf(projectId);
-  const shell = pickShell(process.env.SHELL, os.userInfo().shell ?? undefined);
+  const platform = process.platform;
+  const shell = platform === "win32" ? powershell() : pickShell(process.env.SHELL, os.userInfo().shell ?? undefined, defaultShell(platform));
   const home = os.homedir();
-  const base = { mode, shell, cwd, network: options.network, home, user: os.userInfo().username, path: loginPath(), inherited: process.env };
+  const base = { platform, mode, shell, cwd, network: options.network, home, user: os.userInfo().username, path: loginPath(), inherited: process.env };
   let tmp: string | undefined;
   let launch: Launch;
   if (mode === "sandboxed") {
+    const bwrap = platform === "linux" ? await linuxSandbox() : undefined;
     tmp = await realpath(await mkdtemp(path.join(os.tmpdir(), "endurance-terminal-")));
-    if (path.basename(shell) === "zsh")
-      for (const [name, text] of Object.entries(zshStartup(process.env.ZDOTDIR || home, tmp))) await writeFile(path.join(tmp, name), text, { mode: 0o600 });
-    launch = terminalLaunch({ ...base, tmp, access: await realAccess(policy) });
+    try {
+      if (path.basename(shell) === "zsh")
+        for (const [name, text] of Object.entries(zshStartup(process.env.ZDOTDIR || home, tmp))) await writeFile(path.join(tmp, name), text, { mode: 0o600 });
+      const found = await realAccess(policy);
+      const linux = bwrap ? { bwrap, ...(await findCovers({ ...found, tmp, home, network: options.network }, privateFolders(home), [])), placeholders: await makePlaceholders(tmp) } : undefined;
+      const access = { ...found, certificates: linux ? linux.certificates : (await secretFiles(found.projects, found.blocked)).certificates };
+      launch = terminalLaunch({ ...base, tmp, access, linux });
+    } catch (error) {
+      removeTemp(tmp);
+      throw error;
+    }
   } else launch = terminalLaunch(base);
   // Counted again: another request may have opened one while this one was preparing.
   if (full()) {
@@ -242,7 +260,7 @@ async function openTerminal(event: IpcMainInvokeEvent, projectId: unknown, value
     throw new Error("Close a terminal in this project to open another.");
   }
   const id = crypto.randomUUID();
-  const info: TerminalInfo = { id, projectId, title: path.basename(shell), cwd, mode, network: mode === "full" || options.network };
+  const info: TerminalInfo = { id, projectId, title: path.basename(shell).replace(/\.exe$/i, ""), cwd, mode, network: mode === "full" || options.network };
   const child = terminalHost();
   watch(event.sender);
   terminals.set(id, { info, owner: event.sender, attached: false, tmp, ...(mode === "sandboxed" ? { refusals: refusalReader(home, options.network) } : {}) });
@@ -300,6 +318,7 @@ export function registerTerminalIPC(trusted: Trusted) {
   ipcMain.handle("terminal:use-sandbox", async (event, projectId: unknown) => {
     trusted(event);
     if (!validProjectId(projectId)) throw new Error("Invalid project");
+    if (process.platform === "win32") return "full";
     const projects = await loadAccess();
     if (projects.delete(projectId)) await saveAccess(projects);
     return "sandboxed";

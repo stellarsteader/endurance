@@ -10,7 +10,7 @@
  *   the chat's messages are the history of decisions (decisionsIn).
  * Pure, shared by the renderer (the request body, Project settings) and the history store (cleanRules).
  */
-import { commandKeys } from "./command-key";
+import { MAX_KEY, commandKeys } from "./command-key";
 import type { AppUIMessage } from "./types";
 
 /** How a card was answered: Run once (or Allow), Always allow, Deny, or passed over by sending a new message. */
@@ -122,8 +122,15 @@ export function cleanRules(value: unknown): AllowRule[] | undefined {
     const when = typeof at === "number" && Number.isFinite(at) && at > 0 ? Math.round(at) : 0;
     const chat = typeof chatId === "string" && ID.test(chatId) ? { chatId } : {};
     if (kind === "web") return [{ kind, at: when, ...chat }];
-    if (kind !== "command" || typeof key !== "string" || !key || key.length > 300) return [];
-    return [{ kind, key, command: typeof command === "string" ? command.slice(0, MAX_COMMAND) : key, at: when, ...chat }];
+    if (kind !== "command" || typeof key !== "string" || !key || key.length > MAX_KEY) return [];
+    const given = typeof command === "string" ? command : key;
+    const keys = commandKeys(given);
+    // A key that is still a key as it stands stays, even when the rest of its command (`export CI=1 && …`) has none.
+    if (keys.includes(key) || commandKeys(key).join("\n") === key) return [{ kind, key, command: given.slice(0, MAX_COMMAND), at: when, ...chat }];
+    // Otherwise an older, broader rule made it (`python3` for `python3 build.py`); it becomes the command's keys. A
+    // command cut short when stored is not read for keys, as its keys could name one nobody allowed.
+    if (given.length >= MAX_COMMAND) return [];
+    return keys.map((each) => ({ kind, key: each, command: given, at: when, ...chat }));
   });
   const kept = withRules([], rules);
   return kept.length ? kept : undefined;

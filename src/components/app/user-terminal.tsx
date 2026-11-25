@@ -20,8 +20,11 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { toast } from "sonner";
 import { useSession } from "./session-context";
 
-/** The terminal bridge; only on macOS, where the sandbox is. */
+/** The terminal bridge, in the desktop app. */
 export const terminalApi = () => (typeof window === "undefined" ? undefined : window.enduranceTerminal);
+
+/** Windows has no sandbox for the terminal: it is the person's own PowerShell, with full access (electron/terminal-ipc). */
+const fullAccessOnly = () => typeof window !== "undefined" && window.endurance?.platform === "win32";
 
 /** The folder a project's terminal starts in, as the main process picks it: first Read & write, else first readable. */
 const startFolder = (project: Project | undefined) => {
@@ -238,7 +241,11 @@ function ProjectShells({ projectId, network, visible }: { projectId: string; net
   const running = terminals.filter((item) => item.exitCode === undefined).length;
   if (!current) {
     return (
-      <Note hint="Your login shell, in this project's folder. It runs sandboxed unless the project settings say otherwise." icon={<SquareTerminalIcon className="size-6" />} title="No terminal open">
+      <Note
+        hint={fullAccessOnly() ? "PowerShell, in this project's folder. It runs with your full permissions." : "Your login shell, in this project's folder. It runs sandboxed unless the project settings say otherwise."}
+        icon={<SquareTerminalIcon className="size-6" />}
+        title="No terminal open"
+      >
         <Button className="mt-1 h-7 rounded-[6px] text-[12px]" disabled={opening} onClick={() => void open()} variant="outline">
           Open terminal
         </Button>
@@ -355,8 +362,9 @@ export function ShellView() {
 }
 
 /**
- * The project setting. Off (the default), terminals are sandboxed; turning it on asks in a macOS dialog shown by the
- * main process, which is the only place it can be turned on. It applies to terminals opened afterwards.
+ * The project setting. Off (the default), terminals are sandboxed; turning it on asks in a dialog shown by the main
+ * process, which is the only place it can be turned on. It applies to terminals opened afterwards. Not shown on
+ * Windows, where there is no sandbox to choose.
  */
 export function TerminalAccessSetting({ projectId }: { projectId: string }) {
   const [mode, setMode] = useState<TerminalMode>();
@@ -374,7 +382,7 @@ export function TerminalAccessSetting({ projectId }: { projectId: string }) {
     };
   }, [projectId]);
   const api = terminalApi();
-  if (!api) return null;
+  if (!api || fullAccessOnly()) return null;
   return (
     <div className="flex items-start justify-between gap-4">
       <div>
