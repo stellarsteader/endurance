@@ -490,6 +490,21 @@ export interface PromptInputMessage {
   files: FileUIPart[];
 }
 
+/**
+ * Every chat stays mounted while hidden, so a document-level drop reaches each composer. Only a visible one takes it:
+ * the one whose chat the drop landed in, or for a drop outside any chat, the main chat's, or the side chat's when it
+ * fills the window.
+ */
+function ownsDrop(form: HTMLFormElement | null, target: EventTarget | null) {
+  if (!form?.checkVisibility()) return false;
+  const zone = form.closest<HTMLElement>("[data-drop-zone]");
+  if (!zone) return true;
+  const landed = target instanceof Element ? target.closest<HTMLElement>("[data-drop-zone]") : null;
+  if (landed) return landed === zone;
+  if (zone.dataset.dropZone === "main") return true;
+  return ![...document.querySelectorAll<HTMLElement>('[data-drop-zone="main"]')].some((main) => main.checkVisibility());
+}
+
 export type PromptInputProps = Omit<
   HTMLAttributes<HTMLFormElement>,
   "onSubmit" | "onError"
@@ -791,6 +806,9 @@ export const PromptInput = ({
     const onDrop = (e: DragEvent) => {
       if (e.dataTransfer?.types?.includes("Files")) {
         e.preventDefault();
+      }
+      if (!ownsDrop(formRef.current, e.target)) {
+        return;
       }
       if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
         add(e.dataTransfer.files);
