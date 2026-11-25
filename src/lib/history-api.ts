@@ -68,6 +68,8 @@ export interface HistoryAPI {
   recoverVault(recoveryKey: string): Promise<VaultStatus>;
   /** A new recovery key, shown once; the previous one stops working. */
   newRecoveryKey(): Promise<string>;
+  /** Saves the key just shown as a text file where the person chooses; only whether it was saved comes back. */
+  saveRecoveryKey(recoveryKey: string): Promise<"saved" | "canceled">;
   /** Encrypts the history and attachments again with a new key; the recovery key stops working. */
   rotateKey(): Promise<VaultStatus>;
   /** Only while locked: deletes the history that cannot be opened and starts a new one. */
