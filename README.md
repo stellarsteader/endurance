@@ -15,22 +15,29 @@
   <img src="https://img.shields.io/badge/Python-000000?style=flat&amp;logo=python&amp;logoColor=white" height="20" alt="Python" title="Python" />&nbsp;
 </p>
 
-ENDURANCE is an agent harness and chat app built for self-hosted models, including small ones down to 1B parameters. It runs on macOS, Windows and Linux. Connect the runtime that hosts your models, such as Ollama, LM Studio, llama.cpp or vLLM, on your computer or on a server you operate. Your models can then work in project folders, use tools and search the web. Chats and projects stay on your computer, encrypted.
+ENDURANCE is an agent harness and chat app built for self-hosted models, including small ones down to 1B parameters. It runs on macOS, Windows and Linux. Connect the runtime that hosts your models, such as Ollama, LM Studio, llama.cpp or vLLM, on your computer or on a server you operate. Your models can then work in project folders, use tools and search the web. ENDURANCE provides encryption for chat session histories and projects.
+
+You can download [Orbital](https://github.com/stellarsteader/orbital), our runtime and model manager, that works seamlessly with ENDURANCE. Orbital helps you manage runtimes and serve your models through one authenticated, OpenAI-compatible endpoint, on your own machine or remote servers.
 
 ## What it does
 
-- **Chat with your own models.** Use a runtime on your computer or on any server you can reach, and pick the model per chat.
-- **Models.** Set each model's name, context length, thinking and sampling.
-- **Projects.** Organize chats around the folders they work in. Every chat in a project shares its folders, instructions and permissions.
-- **Agent.** Works directly in your project, from code exploration to test runs, with every change tracked as a reviewable, reversible diff.
-- **Plans and to-dos.** The agent proposes a plan for you to approve and keeps a to-do list as it works. Turn on Plan first to make it plan before changing anything.
-- **Questions.** When a decision is yours to make, the agent asks and offers options, as single or multiple choice.
+- **Chat with your own models, and any models.** ENDURANCE handles models with different context lengths, input modalities, parameter sizes, etc.
+
+- **Encrypted chats and projects.** Everything is encrypted on your computer, with the key kept in your system's secure storage. Save a recovery key as a file in case that storage loses it, and change the key anytime.
+
+- **Manage runtimes in one place.** With [Orbital](https://github.com/stellarsteader/orbital), pick a runtime, load models and watch GPU, CPU and RAM, on your machine or a remote server.
+
+- **Customization at its peak.** Set each model's context length, thinking and sampling values. Customize model names. Connect any runtimes you want. Turn On/Off and change order of runtimes and models so that you only see and use what you want. 
+
+- **Hide files by easy settings.** All projects get their own project settings, where you can switch between Read & Write / Read only / No Access of files.
+
+- **All the tools an agent needs.** Plans and to-dos, questions with options, subagents, skills, and web search with sources. Long chats are compacted to fit each model's context length.
+
 - **Subagents.** Large tasks are split among subagents, each working in a fresh context. Explorers only read, and workers change only the files they are given.
-- **Skills.** Add skill folders in Library; the agent uses one when a request matches it, or when you name it.
-- **Web.** With Internet Access on, the model searches the web, reads pages and cites its sources.
-- **Attachments.** Images, PDF, Word, Excel, CSV and text files. Scanned pages are read by a vision model you choose, even when the chat model reads only text.
-- **Long chats.** A context meter shows how full the model's window is. Older messages are summarized once a chat outgrows it.
-- **Your own GPU server.** Deploy the Endurance server manager on your GPU machine and connect it to Endurance. It serves every vLLM model on the machine through one address, at the context length you choose. See `server/README.md`.
+
+- **Skills.** Connect as many skill directori**es** as you use. Turn each skill on or off, and name one in a message to use it.
+
+- **Any file, any model.** Images, PDF, Word, Excel, CSV and text files. Scanned pages are read by a vision model you choose, even when the chat model reads only text.
 
 <p align="center">
   <picture>
@@ -49,7 +56,7 @@ Get the latest version from [Releases](https://github.com/stellarsteader/enduran
 | Windows | `.exe` |
 | Linux | `.AppImage`, `.deb` or `.rpm` |
 
-Then start a model runtime such as Ollama or LM Studio. Endurance finds local runtimes by itself. Connect any other server with **Add server**.
+Then start a model runtime such as Ollama or LM Studio. Endurance finds local runtimes by itself. Connect any other server with **Add server**. To manage runtimes and models on a machine in one place, connect [Orbital](https://github.com/stellarsteader/orbital) the same way.
 
 Endurance updates itself from **Settings → General → Updates**. On Linux, deb and rpm packages update through your package manager.
 
@@ -74,7 +81,7 @@ npm ci
 npm run dev
 ```
 
-`npm run dev` updates UI changes in place and restarts the app when main-process or worker code changes. A restart stops a reply in progress. It uses its own profile, `Endurance Dev`, beside the app's data folder. On macOS its history key is "Endurance Dev Safe Storage" in the Keychain, and macOS asks for it until you choose **Always Allow**, and again after the repo moves or Electron is reinstalled.
+`npm run dev` updates UI changes in place and restarts the app when main-process or worker code changes. A restart stops a reply in progress. It uses its own profile, `Endurance Dev`, so it never touches your installed app's data. See [Building](docs/building.md#development-profile) for how each system stores its history key.
 
 | Work | Command |
 | --- | --- |

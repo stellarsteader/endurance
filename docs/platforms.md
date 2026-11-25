@@ -3,7 +3,7 @@
 |  | macOS | Windows | Linux |
 | --- | --- | --- | --- |
 | Installer | `.dmg` (Apple silicon or Intel) | `.exe` | `.AppImage`, `.deb` or `.rpm` |
-| Updates | In the app | In the app | AppImage in the app, deb and rpm by package |
+| Updates | In the app | In the app | AppImage in the app, deb and rpm through the package manager |
 | Agent commands | Sandboxed | Not sandboxed, each one asks first | Sandboxed with bubblewrap |
 | Terminal | Sandboxed or full access | Full access | Sandboxed or full access |
 | Data folder | `~/Library/Application Support/Endurance` | `%APPDATA%\Endurance` | `~/.config/Endurance` |
@@ -11,6 +11,7 @@
 ## macOS
 
 Releases are signed and notarized.  
+Copies built from source or from a fork may be unsigned.  
 If macOS blocks an unsigned copy, open it once, then choose **Open Anyway** in **System Settings → Privacy & Security**.
 
 If macOS reports that the app is damaged, clear the download flag on a copy you trust:
@@ -66,4 +67,4 @@ PROFILE
 sudo apparmor_parser -r /etc/apparmor.d/bwrap
 ```
 
-On Linux, secrets files such as `.env` are hidden from a command only if they exist when it starts.
+On Linux, secret files such as `.env` are hidden from a command only if they exist when it starts.

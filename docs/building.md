@@ -8,8 +8,9 @@ Install [Node 24 LTS](https://nodejs.org) (npm comes with it) and Git, then:
 git clone https://github.com/stellarsteader/endurance.git
 cd endurance
 npm ci
-npm run package:mac:dir -- --arm64
 ```
+
+Then package for your system:
 
 | System | Command | Result |
 | --- | --- | --- |
@@ -36,6 +37,14 @@ ENDURANCE_SIGNING_IDENTITY="Apple Development" npm run package:mac:local -- --ar
 - **Self-signed, without an Apple ID.** Run `sh scripts/create-signing-identity.sh` once and trust the certificate as it explains. The microphone permission then survives rebuilds, but the Keychain still asks after each one, because Keychain access is tied to an Apple-issued Team ID.
 
 These builds are for your own Mac. Copies for other people come from the [release workflow](releasing.md).
+
+## Development profile
+
+`npm run dev` keeps its data in an `Endurance Dev` folder beside the app's data folder. Its history key is protected by the system's secure storage, separately from the app's.
+
+- **macOS.** The key is "Endurance Dev Safe Storage" in the Keychain. The Keychain asks for the key until you choose **Always Allow**, and asks again after the repository moves or Electron is reinstalled.
+- **Windows.** The key is protected for your Windows account, and nothing asks.
+- **Linux.** The key is kept in the Secret Service keyring, such as GNOME Keyring or KWallet. The keyring may ask you to unlock it.
 
 ## Make your own version
 
