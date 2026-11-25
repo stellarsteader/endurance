@@ -1,11 +1,13 @@
 import type { App } from "electron";
 import { existsSync, mkdirSync, renameSync } from "node:fs";
 import { join, resolve } from "node:path";
+import distribution from "../distribution.json";
 
-export const PACKAGED = { name: "Endurance", id: "dev.stellarsteader.endurance" } as const;
-export const DEVELOPMENT = { name: "Endurance Dev", id: "dev.stellarsteader.endurance-dev" } as const;
-/** The packaged app's earlier name; its profile moves to the new name once. */
+export const PACKAGED = { name: distribution.name, id: distribution.id } as const;
+export const DEVELOPMENT = { name: distribution.development.name, id: distribution.development.id } as const;
+/** Endurance's earlier name; its profile moves to Endurance once. A fork with its own name leaves it alone. */
 const LEGACY_PACKAGED = "Endurance Demo";
+const LEGACY_TARGET = "Endurance";
 
 /**
  * Moves the packaged profile from its earlier name when only the old folder exists. Never merges: if both
@@ -24,7 +26,7 @@ export function configureIdentity(app: App) {
   const override = app.commandLine.getSwitchValue("user-data-dir");
   const profile = override
     ? resolve(override)
-    : app.isPackaged
+    : app.isPackaged && name === LEGACY_TARGET
       ? moveLegacyProfile(app.getPath("appData"))
       : join(app.getPath("appData"), name);
   mkdirSync(profile, { recursive: true });

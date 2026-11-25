@@ -1,0 +1,9 @@
+{
+  "name": "Endurance",
+  "id": "dev.stellarsteader.endurance",
+  "development": {
+    "name": "Endurance Dev",
+    "id": "dev.stellarsteader.endurance-dev"
+  },
+  "repository": "stellarsteader/endurance"
+}
