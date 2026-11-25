@@ -51,7 +51,7 @@ function action(state: UpdateState): { label: string; onClick: () => void } | un
 function describe(state: UpdateState) {
   switch (state.status) {
     case "off":
-      return "Updates are turned off in development builds.";
+      return "This build doesn't check for updates.";
     case "idle":
       return "Endurance checks for a new version every hour.";
     case "checking":

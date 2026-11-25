@@ -16,6 +16,8 @@ export function installUpdatesBridge() {
     download: () => ipcRenderer.invoke("updates:download"),
     install: () => ipcRenderer.send("updates:install"),
     openRelease: () => ipcRenderer.send("updates:open-release"),
+    autoDownload: () => ipcRenderer.invoke("updates:auto-download"),
+    setAutoDownload: (on) => ipcRenderer.invoke("updates:set-auto-download", on),
   };
   contextBridge.exposeInMainWorld("enduranceUpdates", api);
 }

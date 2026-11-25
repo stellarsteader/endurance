@@ -9,8 +9,11 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { DEFAULT_GENERAL, useStore, type GeneralSettings as General } from "@/lib/store";
 import { cn } from "@/lib/utils";
+import { ipcMessage } from "@/lib/desktop";
+import type { AutoDownload } from "@/lib/updates-api";
 import { ChevronDownIcon } from "lucide-react";
-import type { ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
+import { toast } from "sonner";
 import { PageScroll } from "./page-scroll";
 import { UpdateRow } from "./updates";
 
@@ -52,6 +55,29 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
       <h2 className="mb-2 px-2 text-[12px] leading-[1.35] text-muted-foreground">{title}</h2>
       <section className="divide-y overflow-hidden rounded-[12px] border bg-card">{children}</section>
     </div>
+  );
+}
+
+function AutoDownloadRow() {
+  const [value, setValue] = useState<AutoDownload>();
+  useEffect(() => {
+    let live = true;
+    void window.enduranceUpdates?.autoDownload().then((next) => live && setValue(next));
+    return () => {
+      live = false;
+    };
+  }, []);
+  const api = window.enduranceUpdates;
+  if (!api || !value?.available) return null;
+  const change = (on: boolean) =>
+    api
+      .setAutoDownload(on)
+      .then(setValue)
+      .catch((error: Error) => toast.error(ipcMessage(error)));
+  return (
+    <Row hint="Download new versions in the background. You choose when to restart." label="Download Automatically">
+      <Switch checked={value.on} label="Download Automatically" onChange={(on) => void change(on)} />
+    </Row>
   );
 }
 
@@ -118,6 +144,7 @@ export function GeneralSettings() {
 
         <Section title="Updates">
           <UpdateRow />
+          <AutoDownloadRow />
         </Section>
       </div>
     </PageScroll>
