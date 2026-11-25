@@ -71,21 +71,45 @@ export function publicHost(hostname: string) {
 }
 
 const entities: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " " };
-export function htmlToText(html: string) {
-  return html
+const decode = (text: string) =>
+  text.replace(/&(#x?[0-9a-f]+|\w+);/gi, (match, code: string) =>
+    code.startsWith("#") ? String.fromCodePoint(parseInt(code.slice(code[1].toLowerCase() === "x" ? 2 : 1), code[1].toLowerCase() === "x" ? 16 : 10)) : (entities[code.toLowerCase()] ?? match)
+  );
+
+/** A link's absolute http(s) address, or none. */
+function linkOf(href: string, base: string | undefined) {
+  if (href.trim().startsWith("#")) return undefined;
+  try {
+    const url = new URL(decode(href.trim()), base);
+    return /^https?:$/.test(url.protocol) ? url.href : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Links stay as markdown links with absolute addresses, so the model can follow them (agent fetchNeedsApproval). */
+export function htmlToText(html: string, base?: string) {
+  const text = html
     .replace(/<(script|style|noscript|svg|head)[\s\S]*?<\/\1>/gi, "")
+    .replace(/<a\b[^>]*?\bhref\s*=\s*(?:"([^"]*)"|'([^']*)')[^>]*>([\s\S]*?)<\/a>/gi, (match, double: string | undefined, single: string | undefined, inner: string) => {
+      const link = linkOf(double ?? single ?? "", base);
+      const label = inner.replace(/<[^>]+>/g, "").trim();
+      return link ? (label ? `[${label}](${link})` : link) : inner;
+    })
     .replace(/<(br|\/p|\/div|\/li|\/h[1-6]|\/tr|\/section|\/article)\s*\/?>/gi, "\n")
-    .replace(/<[^>]+>/g, "")
-    .replace(/&(#x?[0-9a-f]+|\w+);/gi, (match, code: string) =>
-      code.startsWith("#") ? String.fromCodePoint(parseInt(code.slice(code[1].toLowerCase() === "x" ? 2 : 1), code[1].toLowerCase() === "x" ? 16 : 10)) : (entities[code.toLowerCase()] ?? match)
-    )
+    .replace(/<[^>]+>/g, "");
+  return decode(text)
     .replace(/[ \t]+/g, " ")
     .replace(/\n\s*\n\s*/g, "\n\n")
     .trim();
 }
 
-/** A public page as text, whole; the caller takes as much of it as its context has room for. */
-export async function webFetch(input: string, signal: AbortSignal, transport: typeof fetch = fetch, redirects = 0): Promise<{ url: string; title: string; text: string }> {
+/**
+ * A public page as text, whole; the caller takes as much of it as its context has room for. `acrossSites` follows
+ * redirects to other sites: safe only for an address the model did not write, since an open redirect passes on
+ * whatever the address carries.
+ */
+export async function webFetch(input: string, signal: AbortSignal, transport: typeof fetch = fetch, redirects = 0, acrossSites = false): Promise<{ url: string; title: string; text: string }> {
   let url: URL;
   try {
     url = new URL(String(input ?? "").trim());
@@ -102,11 +126,12 @@ export async function webFetch(input: string, signal: AbortSignal, transport: ty
     redirect: "manual",
     signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
   });
-  // Follow redirects only to public hosts.
   if (response.status >= 300 && response.status < 400) {
     const next = response.headers.get("location");
     if (!next || redirects >= 5) throw new Error("The page redirected too many times.");
-    return webFetch(new URL(next, url).href, signal, transport, redirects + 1);
+    const target = new URL(next, url);
+    if (!acrossSites && target.hostname.toLowerCase() !== url.hostname.toLowerCase()) throw new Error(`The page moved to ${target.href}, on another site. Fetch that address to open it there.`);
+    return webFetch(target.href, signal, transport, redirects + 1, acrossSites);
   }
   if (!response.ok) throw new Error(`The page returned HTTP ${response.status}.`);
   const buffer = await response.arrayBuffer();
@@ -114,7 +139,7 @@ export async function webFetch(input: string, signal: AbortSignal, transport: ty
   const type = response.headers.get("content-type") ?? "";
   if (!/text|json|xml|markdown/.test(type)) throw new Error(`This address returns ${type || "binary data"}, not a page.`);
   const raw = new TextDecoder().decode(buffer);
-  const text = /html/.test(type) ? htmlToText(raw) : raw;
+  const text = /html/.test(type) ? htmlToText(raw, url.href) : raw;
   const title = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(raw)?.[1]?.trim().slice(0, 200) ?? url.hostname;
   return { url: url.href, title: htmlToText(title), text };
 }

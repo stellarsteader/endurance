@@ -261,16 +261,21 @@ async function textOf(format: DocumentFormat, files: AttachmentFiles, id: string
   if (saved !== undefined) return saved;
   const stored = await files.read(id);
   if (!stored) throw new Error(`${name} is no longer in the app's data folder. Attach it again.`);
-  const bytes = Buffer.from(stored.buffer, stored.byteOffset, stored.byteLength);
-  let text: string;
-  let complete = true;
-  if (format === "pdf") ({ text, complete } = await pdf(bytes, name, options));
-  else if (format === "docx") text = await word(bytes);
-  else if (format === "xlsx") text = await spreadsheet(bytes);
-  else if (format === "csv") text = markdownTable(parseCsv(bytes.toString("utf8").replace(/^\uFEFF/, "")));
-  else text = bytes.toString("utf8").replace(/^\uFEFF/, "");
+  const { text, complete } = await extractText(format, Buffer.from(stored.buffer, stored.byteOffset, stored.byteLength), name, options);
   if (complete) await files.writeText(id, VERSION, text).catch(() => undefined);
   return text;
+}
+
+/**
+ * A document's text as this module takes it out, for an attachment or a project file the agent reads (tools read).
+ * `complete` is false when a scanned page could not be read, so the text is not kept.
+ */
+export async function extractText(format: DocumentFormat, bytes: Buffer, name: string, options: ReadOptions): Promise<{ text: string; complete: boolean }> {
+  if (format === "pdf") return await pdf(bytes, name, options);
+  if (format === "docx") return { text: await word(bytes), complete: true };
+  if (format === "xlsx") return { text: await spreadsheet(bytes), complete: true };
+  if (format === "csv") return { text: markdownTable(parseCsv(bytes.toString("utf8").replace(/^\uFEFF/, ""))), complete: true };
+  return { text: bytes.toString("utf8").replace(/^\uFEFF/, ""), complete: true };
 }
 
 /**

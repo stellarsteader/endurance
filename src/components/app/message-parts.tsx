@@ -50,6 +50,7 @@ import {
   CircleDotIcon,
   FileMinusIcon,
   FilePenLineIcon,
+  FileWarningIcon,
   FolderOpenIcon,
   FoldVerticalIcon,
   RepeatIcon,
@@ -953,6 +954,7 @@ const TOOL_TITLES: Record<string, string> = {
   run_tests: "Run tests",
   web_search: "Web search",
   web_access: "Web access",
+  fetch_access: "Open pages",
 };
 
 function textOf(output: unknown, key: string) {
@@ -1026,6 +1028,8 @@ function ToolBlock({ part, live, expired }: { part: ToolPartLike; live: boolean;
   const running = live && (part.state === "input-streaming" || part.state === "input-available" || (name === "run_shell" && part.state === "output-available" && Boolean((part.output as ShellOutput | undefined)?.running)));
 
   const web = name === "web_access";
+  // A fetch of an address the model wrote asks once per site in a chat (harness/agent fetchNeedsApproval).
+  const site = name === "fetch_access" ? (part.input as { host?: string; url?: string } | undefined) : undefined;
   // What Always allow remembers for a command (lib/command-key): each part's key. A command with none always asks.
   const keys = name === "run_shell" ? commandKeys((part.input as { command?: string } | undefined)?.command ?? "") : [];
   // Always allow holds for the chat's project, or for the chat alone when it has none, such as a side chat.
@@ -1054,7 +1058,9 @@ function ToolBlock({ part, live, expired }: { part: ToolPartLike; live: boolean;
     );
   }
 
-  const shell = name === "run_shell" ? (part.input as { command?: string; cwd?: string; network?: boolean } | undefined) : undefined;
+  const shell = name === "run_shell" ? (part.input as { command?: string; cwd?: string; network?: boolean; untrusted?: string[] } | undefined) : undefined;
+  // Parts of the command that came from a file or page the agent read (harness/untrusted), asked about in every mode.
+  const untrusted = Array.isArray(shell?.untrusted) ? shell.untrusted.filter((item): item is string => typeof item === "string") : [];
   const command = shell?.command;
   const ran = name === "run_shell" && part.state === "output-available" ? (part.output as ShellOutput) : undefined;
   const readText = name === "read_file" ? textOf(part.output, "content") : null;
@@ -1065,11 +1071,13 @@ function ToolBlock({ part, live, expired }: { part: ToolPartLike; live: boolean;
   let icon = <TerminalSquareIcon />;
   if (name === "read_file") icon = <BookOpenIcon />;
   if (name === "grep" || name === "web_search") icon = <SearchIcon />;
-  if (web) icon = <GlobeIcon />;
+  if (web || site) icon = <GlobeIcon />;
 
   const purpose = web ? (part.input as { purpose?: string } | undefined)?.purpose : undefined;
   const label = command ? (
     <span className="font-mono text-[12px] leading-[1.35]">{command}</span>
+  ) : site ? (
+    `Open pages on ${site.host ?? "a site"}`
   ) : web ? (
     purpose ?? title
   ) : running ? (
@@ -1082,9 +1090,9 @@ function ToolBlock({ part, live, expired }: { part: ToolPartLike; live: boolean;
     ? "Denied"
     : shell
       ? shellDetail(ran, asking, unknown, lapsed)
-      : web && part.state === "output-available"
+      : (web || site) && part.state === "output-available"
         ? "Allowed"
-        : web && asking
+        : (web || site) && asking
           ? "Needs approval"
           : lapsed
             ? "Expired"
@@ -1105,7 +1113,9 @@ function ToolBlock({ part, live, expired }: { part: ToolPartLike; live: boolean;
       {asking && (
         <div className="flex flex-col gap-2 py-1">
           <p className="text-[13px] leading-[1.4]">
-            {web ? (
+            {site ? (
+              `This sends a page address to ${site.host ?? "the site"}. An address can carry what the agent has read. If you allow it, the agent can open pages on this site for the rest of the chat.`
+            ) : web ? (
               elsewhere
                 ? "This sends search terms and page addresses to the internet. Turn Internet Access off to stop web requests from this chat."
                 : "This sends search terms and page addresses to the internet. Turn Internet Access off to keep the chat local."
@@ -1113,6 +1123,22 @@ function ToolBlock({ part, live, expired }: { part: ToolPartLike; live: boolean;
               `Runs in ${shell?.cwd ?? "the project"}. It can change files only in Read & write folders${shell?.network ? "" : " and has no internet"}, and stops after 2 minutes.`
             )}
           </p>
+          {site?.url && <QuietPre>{site.url}</QuietPre>}
+          {untrusted.length > 0 && (
+            <p className="flex items-start gap-1.5 text-[13px] leading-[1.4] text-amber-700 dark:text-amber-400">
+              <FileWarningIcon className="mt-[2px] size-3.5 shrink-0" />
+              <span>
+                {untrusted.length === 1 ? "This part came" : "These parts came"} from a file or web page the agent read:{" "}
+                {untrusted.map((item, index) => (
+                  <span key={item}>
+                    {index > 0 && ", "}
+                    <span className="font-mono">{item}</span>
+                  </span>
+                ))}
+                . Check {untrusted.length === 1 ? "it" : "them"} before running the command.
+              </span>
+            </p>
+          )}
           {/* A command that goes online can send what it has read anywhere, so it says so plainly and is asked about each time. */}
           {shell?.network && (
             <p className="flex items-start gap-1.5 text-[13px] leading-[1.4] text-amber-700 dark:text-amber-400">
@@ -1125,13 +1151,13 @@ function ToolBlock({ part, live, expired }: { part: ToolPartLike; live: boolean;
             <Button className="h-7 rounded-[6px] text-[12px]" onClick={() => respond(false)} size="sm" variant="outline">
               Deny
             </Button>
-            {(web || (keys.length > 0 && !shell?.network)) && (
+            {(web || (keys.length > 0 && !shell?.network && !untrusted.length)) && (
               <Button className="h-7 max-w-full min-w-0 rounded-[6px] text-[12px]" onClick={() => respond(true, true)} size="sm" variant="outline">
                 {web ? `Always allow in this ${scope}` : <AllowKeys keys={keys} scope={scope} />}
               </Button>
             )}
             <Button className="h-7 rounded-[6px] text-[12px]" onClick={() => respond(true)} size="sm">
-              {web ? "Allow once" : "Run once"}
+              {site ? `Allow ${site.host ?? "site"}` : web ? "Allow once" : "Run once"}
             </Button>
           </div>
         </div>

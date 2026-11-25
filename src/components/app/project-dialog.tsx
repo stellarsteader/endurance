@@ -164,7 +164,7 @@ function Children({
 }) {
   const [entries, setEntries] = useState<FolderEntry[] | null>(null);
   const [more, setMore] = useState(false);
-  const [failed, setFailed] = useState(false);
+  const [failed, setFailed] = useState<string | null>(null);
   useEffect(() => {
     let cancelled = false;
     window.enduranceWorkspace
@@ -174,7 +174,7 @@ function Children({
         setEntries(value.entries);
         setMore(value.more);
       })
-      .catch(() => !cancelled && setFailed(true));
+      .catch((error: Error) => !cancelled && setFailed(ipcMessage(error)));
     return () => {
       cancelled = true;
     };
@@ -186,7 +186,7 @@ function Children({
         className="h-7 text-[12px] leading-7 text-muted-foreground"
         style={inset}
       >
-        This folder is unavailable.
+        {failed}
       </p>
     );
   if (!entries)

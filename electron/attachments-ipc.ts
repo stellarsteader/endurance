@@ -1,8 +1,8 @@
 /**
- * Documents attached to chats, kept encrypted by the history thread (src/history/attachment-folder). The renderer
- * hands the bytes over once and never learns a path; the chat worker asks this process for a document's bytes or
- * its kept text (answerAttachment) and never holds the key. The window can ask for a sent document by name to show
- * it, or to have a copy saved where the person chooses.
+ * Documents attached to chats, kept encrypted by the history thread (src/history/attachment-folder).
+ * The renderer hands the bytes over once and never learns a path;
+ * the chat worker asks this process for a document's bytes or its kept text (answerAttachment) and never holds the key.
+ * The window can ask for a sent document by name to show it, or to have a copy saved where the person chooses.
  */
 import { app, BrowserWindow, dialog, ipcMain, type IpcMainEvent, type IpcMainInvokeEvent } from "electron";
 import { execFile } from "node:child_process";

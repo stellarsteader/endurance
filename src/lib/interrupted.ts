@@ -117,6 +117,7 @@ export function unansweredApprovals(messages: AppUIMessage[]) {
     const input = part.input as { command?: string; question?: string; title?: string } | undefined;
     if (name === "run_shell") return [`running \`${input?.command ?? "a command"}\``];
     if (name === "web_access") return ["going online"];
+    if (name === "fetch_access") return [`opening pages on ${(input as { host?: string } | undefined)?.host ?? "a site"}`];
     if (name === "plan_approval") return [`the plan${input?.title ? ` "${input.title}"` : ""}`];
     if (name === "user_question") return [`your question${input?.question ? ` "${input.question}"` : ""}`];
     return [name];
