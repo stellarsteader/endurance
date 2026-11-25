@@ -15,7 +15,7 @@
   <img src="https://img.shields.io/badge/Python-000000?style=flat&amp;logo=python&amp;logoColor=white" height="20" alt="Python" title="Python" />&nbsp;
 </p>
 
-ENDURANCE is a desktop chat app for AI models you run yourself. Connect Ollama, LM Studio, llama.cpp, vLLM or another compatible runtime, on your computer or on a server you operate, and let your models work in project folders, use tools and search the web. Chats and projects stay on your computer, encrypted.
+ENDURANCE is an agent harness and chat app built for self-hosted models, including small ones down to 1B parameters. It runs on macOS, Windows and Linux. Connect the runtime that hosts your models, such as Ollama, LM Studio, llama.cpp or vLLM, on your computer or on a server you operate. Your models can then work in project folders, use tools and search the web. Chats and projects stay on your computer, encrypted.
 
 <p align="center">
   <img src="docs/assets/architecture.svg" width="960" alt="Endurance architecture: the app sends prompts through the main process to the agent harness, which calls local model runtimes or your GPU server and streams events back to the chat thread" />
@@ -36,64 +36,31 @@ ENDURANCE is a desktop chat app for AI models you run yourself. Connect Ollama, 
 - **Long chats.** A context meter shows how full the model's window is. Older messages are summarized once a chat outgrows it.
 - **Your own GPU server.** Deploy the Endurance server manager on your GPU machine and connect it to Endurance. It serves every vLLM model on the machine through one address, at the context length you choose. See `server/README.md`.
 
+## Download
+
+Get the latest version from [Releases](https://github.com/stellarsteader/endurance/releases/latest).
+
+| System | File |
+| --- | --- |
+| macOS | `.dmg`, for Apple silicon (`arm64`) or Intel (`x64`) |
+| Windows | `.exe` |
+| Linux | `.AppImage`, `.deb` or `.rpm` |
+
+Then start a model runtime such as Ollama or LM Studio. Endurance finds local runtimes by itself. Connect any other server with **Add server**.
+
+Endurance updates itself from **Settings → General → Updates**. On Linux, deb and rpm packages update through your package manager.
+
+- [Platforms](docs/platforms.md): what differs on macOS, Windows and Linux, first launch, and Linux setup
+- [Building](docs/building.md): build from source, or make your own version
+
 ## Security
 
 - **Encrypted history.** Chats and projects are stored encrypted on your computer, with the key in your system keychain.
 - **Project access.** In Project settings, set each folder, subfolder or file to Read & write, Read only or No access, and manage the commands the agent may run without asking in one list.
 - **Approvals and Internet Access.** Each chat sets how much the agent does without asking, from Ask for approval to Approve for me or Full access. Internet Access turns the web on or off.
-- **Sandboxed commands.** Commands run inside your project folders and can change files only where you allowed writing.
+- **Sandboxed commands.** Commands run inside your project folders and can change files only where you allowed writing. Windows has no sandbox yet, so there every command asks first.
 - **Secrets stay closed.** Files such as `.env` and private keys can be listed but never opened or changed.
 - **Content is labelled by source.** Notes the app adds to a chat carry the app's mark, which text from files, web pages or tools cannot carry.
-
-## Install
-
-There are no prebuilt downloads yet. Build the app on your Mac:
-
-1. Install [Node 24 LTS](https://nodejs.org) (npm comes with it) and Git.
-2. Build the app:
-
-   ```sh
-   git clone https://github.com/stellarsteader/endurance.git
-   cd endurance
-   npm ci
-   npm run package:mac:dir -- --arm64
-   ```
-
-   On an Intel Mac, use `--x64` instead of `--arm64`.
-3. Open `release/mac-arm64/Endurance.app` (Intel: `release/mac/Endurance.app`). Drag it to Applications to keep it. From then on the app runs without a terminal or Node.
-4. Start a model runtime such as Ollama or LM Studio. Endurance finds local runtimes by itself; connect any other server with **Add server**.
-
-Your chats, projects, settings and connections are kept in `~/Library/Application Support/Endurance` on your Mac.
-
-### Opening a downloaded build
-
-Builds are not signed or notarized by Apple. An app you built yourself opens normally. A copy downloaded from GitHub Actions or shared by someone else is blocked on first launch:
-
-1. Open Endurance once and close the warning.
-2. Open **System Settings → Privacy & Security**, find the message that Endurance was blocked, click **Open Anyway** and confirm.
-
-If macOS instead says the app "is damaged and can't be opened", remove the download flag from a copy you trust, then open it again:
-
-```sh
-xattr -dr com.apple.quarantine /Applications/Endurance.app
-```
-
-On Windows, SmartScreen asks first: choose **More info → Run anyway**. Windows and Linux builds have not been tested on real installations yet.
-
-### Signing your own builds
-
-`npm run package:mac:dir` gives each build a new throwaway signature, so macOS treats every rebuild as a different app: it asks again before Endurance can read its history key ("Endurance Safe Storage" in the Keychain) and again for the microphone. To keep one identity across rebuilds, sign with a certificate from your login keychain:
-
-```sh
-ENDURANCE_SIGNING_IDENTITY="Apple Development" npm run package:mac:local -- --arm64
-```
-
-`package:mac:local` builds the same app as `package:mac:dir`, signed with `ENDURANCE_SIGNING_IDENTITY` (default `Endurance Local Signing`). It stops with an error if that certificate is missing, and skips Apple's timestamp and notarization. Pick a certificate:
-
-- **Apple Development** (recommended; a free Apple ID is enough). In Xcode, open **Settings → Accounts**, add your Apple ID, then **Manage Certificates → + → Apple Development**. If you have more than one, set the variable to the full name shown by `security find-identity -v -p codesigning`. macOS asks once more for the Keychain after you switch, and not again on later rebuilds.
-- **Self-signed**, without an Apple ID. Run `sh scripts/create-signing-identity.sh` once and trust the certificate as it explains, then run `npm run package:mac:local -- --arm64`. The first build may ask whether `codesign` may use the new key. This keeps the microphone permission across rebuilds, but the Keychain still asks after each rebuild: macOS ties Keychain access to an Apple-issued Team ID, which a self-signed certificate does not have.
-
-`npm run dev` and the other package scripts are not affected, and CI and release builds stay unsigned. Both kinds of certificate are for builds on your own Mac. A copy for other people needs a Developer ID Application certificate from the paid Apple Developer Program, plus notarization.
 
 ## Development
 
@@ -104,12 +71,14 @@ npm ci
 npm run dev
 ```
 
-`npm run dev` updates UI changes in place and restarts the app when main-process or worker code changes. A restart stops a reply in progress. It uses its own profile, `~/Library/Application Support/Endurance Dev`, and its history key is "Endurance Dev Safe Storage" in the Keychain. macOS asks for that key until you choose **Always Allow**, and again after the repo moves or Electron is reinstalled.
+`npm run dev` updates UI changes in place and restarts the app when main-process or worker code changes. A restart stops a reply in progress. It uses its own profile, `Endurance Dev`, beside the app's data folder. On macOS its history key is "Endurance Dev Safe Storage" in the Keychain, and macOS asks for it until you choose **Always Allow**, and again after the repo moves or Electron is reinstalled.
 
 | Work | Command |
 | --- | --- |
 | Desktop app with live reload | `npm run dev` |
 | Production build | `npm run build` then `npm start` |
+
+To publish a release, see [Releasing](docs/releasing.md).
 
 ## Checks
 
