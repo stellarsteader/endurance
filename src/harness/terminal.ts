@@ -2,18 +2,20 @@
  * The person's own terminal in a project: what the main process decides before a shell starts,
  * and what the terminal process keeps while it runs. Pure functions; nothing here starts a process.
  * - The renderer sends only a project ID, Internet Access as it is in the chat, and the window size. The shell is the
- *   person's login shell, in the project's first Read & write folder, else its first readable one.
- * - Sandboxed (the default) uses the agent's shell profile (./shell): writes only in Read & write folders and a
+ *   person's login shell (PowerShell on Windows), in the project's first Read & write folder, else its first readable one.
+ * - Sandboxed (the default) uses the agent's sandbox (./shell, ./bwrap): writes only in Read & write folders and a
  *   temporary folder of the terminal's own, No access folders, secrets and credentials unreadable, network only with
  *   Internet Access. Its environment is the agent's, not the app's, and shell history goes to the temporary folder.
- * - Full access runs the shell as the person's own, with the app's environment (less Electron's own variables).
+ * - Full access runs the shell as the person's own, with the app's environment (less Electron's own variables). Windows
+ *   has only this mode.
  * - Output is kept (the last megabyte) for when a window shows the terminal again, and the shell is paused while a
  *   window has more than a megabyte it has not drawn.
  */
 import path from "node:path";
 import { MAX_TERMINALS, MAX_WRITE, type TerminalBlock, type TerminalMode } from "../lib/terminal-api";
 import type { WorkspacePolicy } from "../lib/workspace-policy";
-import { refusedHomePaths, sandboxProfile, triedNetwork, type SandboxPaths } from "./shell";
+import { bwrapArgs, type Cover, type Placeholders } from "./bwrap";
+import { personEnv, refusedHomePaths, sandboxProfile, triedNetwork, type SandboxPaths } from "./shell";
 
 export { MAX_TERMINALS, MAX_WRITE };
 /** Output kept per terminal and replayed when a window attaches again. */
@@ -98,10 +100,10 @@ export function pickShell(...candidates: (string | undefined)[]) {
   return candidates.find((item) => typeof item === "string" && path.isAbsolute(item) && !/\s/.test(item)) ?? "/bin/zsh";
 }
 
-/** Variables of the app itself (Electron, Vite, Node), which a shell of the person's should not inherit. */
-const APP_VARIABLE = /^(ELECTRON_|ENDURANCE_|VITE_|NODE_OPTIONS$|NODE_ENV$|NO_COLOR$)/;
+export const defaultShell = (platform: NodeJS.Platform) => (platform === "linux" ? "/bin/bash" : "/bin/zsh");
 
 export interface LaunchInput {
+  platform: NodeJS.Platform;
   mode: TerminalMode;
   shell: string;
   cwd: string;
@@ -115,6 +117,7 @@ export interface LaunchInput {
   /** Sandboxed: the terminal's own temporary folder (a real path) and the project's access as real paths. */
   tmp?: string;
   access?: Omit<SandboxPaths, "tmp" | "home" | "network">;
+  linux?: { bwrap: string; covers: Cover[]; certificates?: string[]; placeholders: Placeholders };
 }
 
 export interface Launch {
@@ -124,16 +127,19 @@ export interface Launch {
   env: Record<string, string>;
 }
 
-/** What starts: the login shell, under sandbox-exec when sandboxed, with its environment. */
+/** What starts: the login shell, under sandbox-exec or bubblewrap when sandboxed. Windows gets no TERM, which ConPTY handles. */
 export function terminalLaunch(input: LaunchInput): Launch {
   const terminal = { TERM: "xterm-256color", COLORTERM: "truecolor", TERM_PROGRAM: "Endurance" };
+  if (input.platform === "win32") {
+    if (input.mode !== "full") throw new Error("Windows has no sandbox for the terminal.");
+    return { file: input.shell, args: ["-NoLogo"], cwd: input.cwd, env: { ...personEnv(input.inherited), COLORTERM: terminal.COLORTERM, TERM_PROGRAM: terminal.TERM_PROGRAM } };
+  }
   if (input.mode === "full") {
-    const env = Object.fromEntries(Object.entries(input.inherited).filter((entry): entry is [string, string] => typeof entry[1] === "string" && !APP_VARIABLE.test(entry[0])));
+    const env = personEnv(input.inherited);
     return { file: input.shell, args: ["-l"], cwd: input.cwd, env: { ...env, HOME: input.home, USER: input.user, LOGNAME: input.user, SHELL: input.shell, LANG: env.LANG ?? "en_US.UTF-8", PATH: input.path, ...terminal } };
   }
   if (!input.tmp || !input.access) throw new Error("A sandboxed terminal needs its temporary folder and the project's access.");
   const tmp = input.tmp;
-  const profile = sandboxProfile({ ...input.access, tmp, home: input.home, network: input.network });
   const env: Record<string, string> = {
     HOME: input.home,
     USER: input.user,
@@ -151,7 +157,12 @@ export function terminalLaunch(input: LaunchInput): Launch {
     ...(path.basename(input.shell) === "zsh" ? { ZDOTDIR: tmp } : {}),
     ...terminal,
   };
-  return { file: "/usr/bin/sandbox-exec", args: ["-p", profile, input.shell, "-l"], cwd: input.cwd, env };
+  if (input.platform === "linux") {
+    if (!input.linux) throw new Error("A sandboxed terminal on Linux needs bubblewrap and what it covers.");
+    const args = bwrapArgs({ ...input.access, tmp, home: input.home, network: input.network, ...input.linux, cwd: input.cwd, terminal: true });
+    return { file: input.linux.bwrap, args: [...args, "--", input.shell, "-l"], cwd: input.cwd, env };
+  }
+  return { file: "/usr/bin/sandbox-exec", args: ["-p", sandboxProfile({ ...input.access, tmp, home: input.home, network: input.network }), input.shell, "-l"], cwd: input.cwd, env };
 }
 
 const shQuote = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`;

@@ -48,7 +48,7 @@ export interface TerminalAttach {
 export interface TerminalAPI {
   /** How new terminals in the project run. */
   access(projectId: string): Promise<TerminalMode>;
-  /** Asks the person in a macOS dialog to let new terminals run with their full permissions; resolves to the mode after. */
+  /** Asks the person in a dialog to let new terminals run with their full permissions; resolves to the mode after. */
   requestFullAccess(projectId: string): Promise<TerminalMode>;
   /** New terminals run sandboxed again. Terminals already open keep how they started. */
   useSandbox(projectId: string): Promise<TerminalMode>;
@@ -69,7 +69,6 @@ export interface TerminalAPI {
 }
 declare global {
   interface Window {
-    /** Only on macOS, where the terminal's sandbox is available. */
     enduranceTerminal?: TerminalAPI;
   }
 }

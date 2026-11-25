@@ -65,9 +65,18 @@ function signal(pids: number[], group: number, name: NodeJS.Signals) {
  * are listed now, while the terminal is still open, so a terminal name used again later is never signalled.
  */
 function end(session: Session) {
+  drop(session);
+  // No process groups on Windows; closing the pseudoconsole ends what is attached to it.
+  if (process.platform === "win32") {
+    try {
+      session.pty.kill();
+    } catch {
+      // Already gone.
+    }
+    return Promise.resolve();
+  }
   const pids = members(session);
   const group = session.pty.pid;
-  drop(session);
   signal(pids, group, "SIGHUP");
   return new Promise<void>((resolve) => {
     setTimeout(() => {

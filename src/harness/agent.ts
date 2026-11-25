@@ -25,9 +25,9 @@ import { thinkingRequest } from "./thinking";
 import { learnOutput, learnRatio, measure, modelProfile, nextReserve, recheckWindow, windowFromError, withLiveWindow } from "./profile/models";
 import { findSkill, readSkill, skillBudget, skillCatalog } from "./skills";
 import { AccessDenied, Workspace } from "./workspace-tools";
-import { checkOnly, needsApproval, refusedHomePaths, runShell, shellAvailable, TIMEOUT_MS, triedNetwork } from "./shell";
+import { checkOnly, needsApproval, refusedHomePaths, runShell, sandboxed, shellAvailable, TIMEOUT_MS, triedNetwork } from "./shell";
 import os from "node:os";
-import { commandKeys } from "../lib/command-key";
+import { MAX_KEY, commandKeys } from "../lib/command-key";
 import { applyStored, carryCounts, compactHistory, compactSteps, stateNote, summaryMessage, type State } from "./compaction";
 import { earlierState, noteChars, openPlanFromLastReply, planText } from "./earlier";
 import { APP_NOTE_GUIDE, appNote, quoteTags } from "./app-note";
@@ -407,14 +407,14 @@ const paused = new Map<string, Pending>();
 const alwaysOnline = new Set<string>();
 /**
  * Commands the person chose Always allow for, by chat, as the chat's latest request said: each a program and its
- * subcommand (lib/command-key), so allowing `npm test` does not let every later command through, as Codex and Claude
- * Code remember a command, not a chat.
+ * subcommand, or the script it runs (lib/command-key), so allowing `npm test` does not let every later command
+ * through, as Codex and Claude Code remember a command, not a chat.
  */
 const alwaysShell = new Map<string, Set<string>>();
 const allowedIn = (chatId: string): ReadonlySet<string> => alwaysShell.get(chatId) ?? new Set();
 /** The request's standing rules, as far as they are well formed. */
 function allowedOf(value: AgentRequest["allowed"]) {
-  const keys = Array.isArray(value?.commands) ? value.commands.filter((key): key is string => typeof key === "string" && key.length > 0 && key.length <= 300) : [];
+  const keys = Array.isArray(value?.commands) ? value.commands.filter((key): key is string => typeof key === "string" && key.length > 0 && key.length <= MAX_KEY) : [];
   return { commands: new Set(keys.slice(0, 1000)), web: value?.web === true };
 }
 const PAUSE_MS = 30 * 60_000;
@@ -683,7 +683,7 @@ async function shellCall(run: Run, env: Env, call: StreamedToolCall, args: Args,
   const refused = refusedHomePaths(result.output, os.homedir());
   const notes = [
     refused.length ? `The sandbox does not let commands read these, outside the project in the home folder: ${refused.join(", ")}. Ask the user if the work needs them.` : "",
-    !network && result.exitCode !== 0 && triedNetwork(result.output) ? "This command ran without network. To reach the internet, call run_shell again with network set to true; the user approves it on a card. Internet Access does not affect commands." : "",
+    sandboxed() && !network && result.exitCode !== 0 && triedNetwork(result.output) ? "This command ran without network. To reach the internet, call run_shell again with network set to true; the user approves it on a card. Internet Access does not affect commands." : "",
   ].filter(Boolean);
   // At most one document piece of output, however much room is free: a recursive listing or a verbose install
   // costs a few thousand tokens, not half the window. Codex (10 KB) and Claude Code (30,000 characters) cap what the
@@ -1478,8 +1478,9 @@ async function runSubagent(parent: Run, env: Env, agent: SubagentData, assignmen
     documents: env.abilities.documents,
     readOnly: explore,
     // A subagent cannot ask: in Ask mode it gets the shell only when some commands are allowed, and any other command
-    // is refused with a note that it needs the main agent to ask (shellCall). An explore subagent has none.
-    shell: !explore && env.abilities.shell && (env.body.approval !== "ask" || allowedIn(parent.chatId).size > 0),
+    // is refused with a note that it needs the main agent to ask (shellCall). On Windows only Full access gives it one.
+    // An explore subagent has none.
+    shell: !explore && env.abilities.shell && (sandboxed() ? env.body.approval !== "ask" || allowedIn(parent.chatId).size > 0 : env.body.approval === "full"),
   };
   const system = [
     SUBAGENT_ROLE,

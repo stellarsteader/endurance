@@ -1,9 +1,8 @@
 import { contextBridge, ipcRenderer } from "electron";
 import type { TerminalAPI, TerminalEvent } from "../src/lib/terminal-api";
 
-/** The person's terminal (terminal-ipc). Only on macOS, where its sandbox is; elsewhere the Shell view is not shown. */
+/** The person's terminal (terminal-ipc). */
 export function installTerminalBridge() {
-  if (process.platform !== "darwin") return;
   const api: TerminalAPI = {
     access: (projectId) => ipcRenderer.invoke("terminal:access", projectId),
     requestFullAccess: (projectId) => ipcRenderer.invoke("terminal:request-full-access", projectId),
