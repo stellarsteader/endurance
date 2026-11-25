@@ -522,7 +522,7 @@ function SideChat({
 
   return (
     <SessionProviders {...core}>
-      <div className={cn("flex h-full min-h-0 flex-col", !active && "hidden")}>
+      <div className={cn("flex h-full min-h-0 flex-col", !active && "hidden")} data-drop-zone="side">
         <ThreadView compact empty={<SideChatEmpty />} />
         <Composer compact={core.compact} />
       </div>
@@ -718,7 +718,7 @@ export function ChatSession({ thread, active }: { thread: Thread; active: boolea
         <ResizablePanelGroup className="h-full gap-0" orientation="horizontal">
           {showChat && (
             <ResizablePanel defaultSize="60%" id="chat" minSize="420px">
-              <div className="flex h-full flex-col overflow-hidden">
+              <div className="flex h-full flex-col overflow-hidden" data-drop-zone="main">
                 <ChatTitleBar end={showRight ? undefined : <WorkspaceToggle />} showWindowControls={!sidebarOpen} thread={thread} />
                 <ThreadView />
                 <Composer compact={core.compact} />
