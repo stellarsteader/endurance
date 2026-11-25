@@ -1,7 +1,7 @@
 # Releasing
 
 Pushing a tag such as `v0.2.0` runs `.github/workflows/release.yml`.  
-The tag must match `version` in `package.json`. The workflow builds macOS (Apple silicon and Intel), Windows and Linux, and publishes them as one GitHub Release. Installed copies find the new version there.
+The tag must match `version` in `package.json`. The workflow builds macOS (Apple silicon and Intel), Windows and Linux, and publishes them as one GitHub Release. Installed copies update from there.
 
 To release, set the version and push its tag:
 
@@ -30,7 +30,7 @@ To create them, with a paid Apple Developer Program membership:
 1. In Xcode, open **Settings → Accounts → Manage Certificates → + → Developer ID Application**. Only the account holder can create one.
 2. In Keychain Access, under **My Certificates**, export "Developer ID Application: …" as a `.p12` with a password.
 3. In App Store Connect, open **Users and Access → Integrations → Team Keys** and create a key with **App Manager** access. The `.p8` file downloads only once.
-4. Set the secrets. Each command without input asks for the value.
+4. Set the secrets. Commands without input ask for the value.
 
 ```sh
 base64 -i DeveloperID.p12 | gh secret set MAC_CERTIFICATE
