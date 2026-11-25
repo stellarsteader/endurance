@@ -17,10 +17,6 @@
 
 ENDURANCE is an agent harness and chat app built for self-hosted models, including small ones down to 1B parameters. It runs on macOS, Windows and Linux. Connect the runtime that hosts your models, such as Ollama, LM Studio, llama.cpp or vLLM, on your computer or on a server you operate. Your models can then work in project folders, use tools and search the web. Chats and projects stay on your computer, encrypted.
 
-<p align="center">
-  <img src="docs/assets/architecture.svg" width="960" alt="Endurance architecture: the app sends prompts through the main process to the agent harness, which calls local model runtimes or your GPU server and streams events back to the chat thread" />
-</p>
-
 ## What it does
 
 - **Chat with your own models.** Use a runtime on your computer or on any server you can reach, and pick the model per chat.
@@ -35,6 +31,13 @@ ENDURANCE is an agent harness and chat app built for self-hosted models, includi
 - **Attachments.** Images, PDF, Word, Excel, CSV and text files. Scanned pages are read by a vision model you choose, even when the chat model reads only text.
 - **Long chats.** A context meter shows how full the model's window is. Older messages are summarized once a chat outgrows it.
 - **Your own GPU server.** Deploy the Endurance server manager on your GPU machine and connect it to Endurance. It serves every vLLM model on the machine through one address, at the context length you choose. See `server/README.md`.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg" />
+    <img src="docs/assets/architecture-light.svg" width="960" alt="Endurance architecture: the app sends prompts through the main process to the agent harness, which calls local model runtimes or your Orbital server and streams events back to the chat thread" />
+  </picture>
+</p>
 
 ## Download
 
