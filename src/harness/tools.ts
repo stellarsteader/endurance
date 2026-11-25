@@ -17,8 +17,8 @@ import { sandboxed, shellName } from "./shell";
 import { documentFormat, MAX_DOCUMENT } from "../lib/attachments";
 import type { AppUIMessage, CotKind } from "../lib/types";
 
-export type ToolName = "list" | "search" | "read" | "edit" | "write" | "delete" | "run_shell" | "web_search" | "fetch" | "read_document" | "search_document" | "update_todos" | "propose_plan" | "ask_user" | "use_skill" | "delegate_task";
-export const TOOL_NAMES: readonly ToolName[] = ["list", "search", "read", "edit", "write", "delete", "run_shell", "web_search", "fetch", "read_document", "search_document", "update_todos", "propose_plan", "ask_user", "use_skill", "delegate_task"];
+export type ToolName = "list_files" | "search_files" | "read_files" | "edit" | "write" | "delete" | "run_shell" | "web_search" | "web_fetch" | "read_document" | "search_document" | "update_todos" | "propose_plan" | "ask_user" | "use_skill" | "delegate_task";
+export const TOOL_NAMES: readonly ToolName[] = ["list_files", "search_files", "read_files", "edit", "write", "delete", "run_shell", "web_search", "web_fetch", "read_document", "search_document", "update_todos", "propose_plan", "ask_user", "use_skill", "delegate_task"];
 export const isTool = (value: unknown): value is ToolName => TOOL_NAMES.includes(value as ToolName);
 /** Subagents one delegate_task call may start. */
 export const MAX_SUBAGENTS = 3;
@@ -33,17 +33,23 @@ const TODO_STATES = ["pending", "in_progress", "completed"] as const;
 const text = (description: string) => ({ type: "string", description });
 const object = (properties: Record<string, object>, required: string[]) => ({ type: "object", properties, required });
 const PATH = "Path as listed, starting with the folder name.";
+/** Results one web search returns at most: Exa's default, and the most its base price covers. */
+const MOST_RESULTS = 10;
+/** Room one search result takes when the model does not say how many: a title, an address and a short excerpt. A guess, not measured. */
+const RESULT_CHARS = 800;
+/** The least excerpt a result keeps, as search results were cut before counts could be chosen. */
+const LEAST_SHARE = 200;
 
 const SPECS: Record<ToolName, { description: string; parameters: object }> = {
-  list: { description: "List a folder in the project.", parameters: object({ path: text(PATH) }, ["path"]) },
-  search: {
-    description: "Find files by name or contents. Use a few words or code names; files with more of them come first.",
+  list_files: { description: "List a folder in the project.", parameters: object({ path: text(PATH) }, ["path"]) },
+  search_files: {
+    description: "Find project files by name or contents. Use a few words or code names; files with more of them come first. It searches the project only, not the internet.",
     parameters: object({ query: text("A few words or code names the files would contain."), path: text("Optional folder or file to search in.") }, ["query"]),
   },
   // Several paths in one call: a model that thinks plans its reads one by one and asks for one file per response even
   // when told to batch, but fills a list when the tool takes one (Gemma4 and Nemotron e4b, 8 of 8 with thinking on).
-  read: {
-    description: "Read files. List every file you need in paths at once. A long file comes in parts; the result says which line to continue from.",
+  read_files: {
+    description: "Read project files. List every file you need in paths at once. A long file comes in parts; the result says which line to continue from. Project files only, not web pages.",
     parameters: object(
       {
         paths: { type: "array", minItems: 1, items: text(PATH), description: "The files to read." },
@@ -79,14 +85,17 @@ const SPECS: Record<ToolName, { description: string; parameters: object }> = {
       }
     : {
         description:
-          "Run a PowerShell command in a project folder, for builds, tests, git and checks. For reading, finding, changing or deleting files, the file tools work better: they follow each folder's access, and the user can undo their changes, which is not possible for a command's changes. There is no sandbox on Windows: a command can read and change anything the user's account can and reach the internet, so the user approves each one. It stops after 2 minutes.",
+          "Run a PowerShell command in a project folder, for builds, tests, git and checks. For reading, finding, changing or deleting files, the file tools work better: they follow each folder's access, and the user can undo their changes, which is not possible for a command's changes. There is no sandbox on Windows: a command can read and change anything the user's account can and reach the internet, so the user is asked first unless they gave full access. It stops after 2 minutes.",
         parameters: object({ command: text("The command."), cwd: text("Folder to run in, as listed; the first project folder when left out.") }, ["command"]),
       },
   web_search: {
-    description: `Search the internet. Results are numbered sources. For recent topics include the year (${new Date().getFullYear()}).`,
-    parameters: object({ query: text("Specific keywords.") }, ["query"]),
+    description: `Search the internet. Results are numbered sources with titles and short excerpts; read a page in full with web_fetch. For recent topics include the year (${new Date().getFullYear()}).`,
+    parameters: object(
+      { query: text("Specific keywords."), count: { type: "integer", minimum: 1, maximum: MOST_RESULTS, description: `How many results, 1 to ${MOST_RESULTS}. Leave it out for as many as fit.` } },
+      ["query"]
+    ),
   },
-  fetch: {
+  web_fetch: {
     description: "Read a web page, usually one from the search results or a link on a page you read. A long page comes in parts; the result says where to continue. An address you write yourself, rather than copy, may need the user's approval.",
     parameters: object({ url: text("The full https:// address."), start: { type: "integer", minimum: 0, description: "Character to continue a long page from." } }, ["url"]),
   },
@@ -183,6 +192,7 @@ export interface Args {
   path?: string;
   paths?: string[];
   query?: string;
+  count?: number;
   line?: number;
   find?: string;
   replace?: string;
@@ -238,6 +248,7 @@ export function argsOf(input: unknown): Args {
     path: string(raw.path)?.trim(),
     paths,
     query: string(raw.query)?.trim(),
+    count: whole(raw.count),
     line: whole(raw.line),
     find: string(raw.find),
     replace: string(raw.replace),
@@ -274,11 +285,19 @@ export function argsOf(input: unknown): Args {
   };
 }
 
-/** What a call is missing to run, said as a fact; undefined when it can run. */
-export function missing(name: ToolName, args: Args) {
-  if ((name === "search" || name === "web_search" || name === "search_document") && !args.query) return "Not run: a search needs a query.";
-  if (name === "fetch" && !/^https?:\/\//.test(args.url ?? "")) return "Not run: fetch needs a full https:// address.";
-  if (name === "read" && !args.paths?.length) return "Not run: read needs the paths of the files to read.";
+const FILE_TOOLS: ReadonlySet<ToolName> = new Set(["list_files", "search_files", "read_files", "edit", "write", "delete"]);
+
+/** What a call is missing to run, said as a fact; undefined when it can run. `web` is whether web tools are offered. */
+export function missing(name: ToolName, args: Args, web = false) {
+  // A web address given to a file tool: the result names the tool that reads it, whatever led the model there.
+  const address = FILE_TOOLS.has(name) ? [args.path, ...(args.paths ?? [])].find((item) => /^https?:\/\//i.test(item?.trim() ?? "")) : undefined;
+  if (address)
+    return web
+      ? `Not run: ${address} is a web address, not a project path. Read web pages with web_fetch.`
+      : `Not run: ${address} is a web address, not a project path. Internet Access is off, so web pages cannot be read in this chat.`;
+  if ((name === "search_files" || name === "web_search" || name === "search_document") && !args.query) return "Not run: a search needs a query.";
+  if (name === "web_fetch" && !/^https?:\/\//.test(args.url ?? "")) return "Not run: web_fetch needs a full https:// address.";
+  if (name === "read_files" && !args.paths?.length) return "Not run: read_files needs the paths of the files to read.";
   if ((name === "edit" || name === "write") && !args.path) return `Not run: ${name} needs a path.`;
   if (name === "delete" && !args.paths?.length) return "Not run: delete needs the paths of the files to delete.";
   if (name === "edit" && (!args.find || args.replace === undefined)) return "Not run: edit needs the exact text to find and its replacement.";
@@ -339,15 +358,15 @@ export function mergeTodos(current: readonly TodoArg[] | undefined, update: read
 
 /** How each tool appears in the trace: its kind, and its verb while running, once done, and when it failed. */
 const TRACE: Record<ToolName, { kind: CotKind; verbs: readonly [active: string, done: string, failed: string] }> = {
-  list: { kind: "list", verbs: ["Looking in", "Looked in", "look in"] },
-  search: { kind: "search", verbs: ["Searching for", "Searched for", "search for"] },
-  read: { kind: "read", verbs: ["Reading", "Read", "read"] },
+  list_files: { kind: "list", verbs: ["Looking in", "Looked in", "look in"] },
+  search_files: { kind: "search", verbs: ["Searching for", "Searched for", "search for"] },
+  read_files: { kind: "read", verbs: ["Reading", "Read", "read"] },
   edit: { kind: "write", verbs: ["Editing", "Edited", "edit"] },
   write: { kind: "write", verbs: ["Writing", "Wrote", "write"] },
   delete: { kind: "write", verbs: ["Deleting", "Deleted", "delete"] },
   run_shell: { kind: "verify", verbs: ["Running", "Ran", "run"] },
   web_search: { kind: "web", verbs: ["Searching the web for", "Searched the web for", "search the web for"] },
-  fetch: { kind: "page", verbs: ["Reading", "Read", "read"] },
+  web_fetch: { kind: "page", verbs: ["Reading", "Read", "read"] },
   read_document: { kind: "read", verbs: ["Reading", "Read", "read"] },
   update_todos: { kind: "think", verbs: ["Updating", "Updated", "update"] },
   propose_plan: { kind: "think", verbs: ["Proposing", "Proposed", "propose"] },
@@ -358,10 +377,10 @@ const TRACE: Record<ToolName, { kind: CotKind; verbs: readonly [active: string, 
 };
 
 function subject(name: ToolName, args: Args) {
-  if (name === "list") return args.path || "the project";
-  if (name === "search") return `“${args.query ?? ""}”${args.path ? ` in ${args.path}` : ""}`;
+  if (name === "list_files") return args.path || "the project";
+  if (name === "search_files") return `“${args.query ?? ""}”${args.path ? ` in ${args.path}` : ""}`;
   if (name === "web_search") return `“${args.query ?? ""}”`;
-  if (name === "fetch") return args.url?.replace(/^https?:\/\//, "").slice(0, 80) || "a page";
+  if (name === "web_fetch") return args.url?.replace(/^https?:\/\//, "").slice(0, 80) || "a page";
   if (name === "use_skill") return args.skill || "a skill";
   if (name === "run_shell") return `\`${(args.command ?? "").replace(/\s+/g, " ").slice(0, 80)}\``;
   if (name === "update_todos") return "the to-do list";
@@ -370,9 +389,9 @@ function subject(name: ToolName, args: Args) {
   if (name === "read_document") return `${args.document || "the document"}${args.piece && args.piece > 1 ? ` from piece ${args.piece}` : ""}`;
   if (name === "search_document") return `${args.document || "the documents"} for “${args.query ?? ""}”`;
   if (name === "delegate_task") return (args.assignments ?? []).map((item) => item.name).filter(Boolean).join(", ") || "subagents";
-  if (name === "delete" || (name === "read" && (args.paths?.length ?? 0) > 1))
+  if (name === "delete" || (name === "read_files" && (args.paths?.length ?? 0) > 1))
     return args.paths?.length ? `${args.paths[0]}${args.paths.length > 1 ? ` and ${args.paths.length - 1} more` : ""}` : "files";
-  if (name === "read") return `${args.paths?.[0] || args.path || "a file"}${args.line && args.line > 1 ? ` from line ${args.line}` : ""}`;
+  if (name === "read_files") return `${args.paths?.[0] || args.path || "a file"}${args.line && args.line > 1 ? ` from line ${args.line}` : ""}`;
   return args.path || "a file";
 }
 
@@ -469,6 +488,8 @@ export interface Outcome {
   failed?: string;
   /** The whole failure when `failed` is only its start, such as an edit's hint with the closest lines. */
   detail?: string;
+  /** Web addresses the result showed: search results, and a fetched page with its links (agent fetchNeedsApproval). */
+  links?: string[];
 }
 
 function cite(context: ToolContext, url: string, title: string) {
@@ -560,18 +581,29 @@ async function deleteFiles(context: ToolContext, paths: string[]): Promise<Outco
 export async function runTool(context: ToolContext, name: ToolName, args: Args): Promise<Outcome> {
   const { workspace, writer } = context;
   const size = charsFor(context.room, context.ratio);
-  const reads = name === "read" || name === "list" || name === "search" || name === "web_search" || name === "fetch" || name === "read_document" || name === "search_document";
+  const reads = name === "read_files" || name === "list_files" || name === "search_files" || name === "web_search" || name === "web_fetch" || name === "read_document" || name === "search_document";
   if (reads && context.room < LEAST_RESULT) return { text: "Not run: the context has no room left for another result. Answer with what you have.", failed: "No room left" };
   try {
     if (name === "web_search") {
-      const found = await webSearch(args.query ?? "", context.signal);
+      // As many as the room holds at the smallest share each result gets below, and never more than asked.
+      const fit = Math.max(1, Math.floor(size / (LEAST_SHARE + 120)));
+      const count = Math.min(MOST_RESULTS, fit, args.count || Math.max(3, Math.floor(size / RESULT_CHARS)));
+      const found = await webSearch(args.query ?? "", context.signal, fetch, count);
       if (!found.results.length) return { text: found.raw ? fromWeb(found.raw.slice(0, size)) : `No web results for "${found.query}".` };
+      const fresh = found.results.filter((result) => !context.sources.some((source) => source.url === result.url)).length;
       // Each result gets an equal share, so the last ones are not dropped for the first one's length.
-      const share = Math.max(200, Math.floor(size / found.results.length) - 120);
+      const share = Math.max(LEAST_SHARE, Math.floor(size / found.results.length) - 120);
       const lines = found.results.map((result) => `[${cite(context, result.url, result.title)}] ${result.title} — ${result.url}\n${result.text.length > share ? `${result.text.slice(0, share)}…` : result.text}`);
-      return { text: fromWeb(lines.join("\n\n")), files: [...new Set(found.results.map((result) => domain(result.url)))].slice(0, 6) };
+      // The result says what a search gives, so a reply does not claim a page was opened when none was.
+      const head = "Titles and excerpts only. No page was opened. Read a page in full with web_fetch.";
+      const stale = fresh ? "" : "\nNo new sources: every result is already among this request's sources. Read one with web_fetch, or answer with what you have.";
+      return {
+        text: `${head}\n${fromWeb(lines.join("\n\n"))}${stale}`,
+        files: [...new Set(found.results.map((result) => domain(result.url)))].slice(0, 6),
+        links: found.results.map((result) => result.url),
+      };
     }
-    if (name === "fetch") {
+    if (name === "web_fetch") {
       const page = await webFetch(args.url ?? "", context.signal, fetch, 0, context.acrossSites);
       const n = cite(context, page.url, page.title);
       const start = Math.min(args.start ?? 0, page.text.length);
@@ -619,7 +651,7 @@ export async function runTool(context: ToolContext, name: ToolName, args: Args):
         files: [...new Set(found.map(({ document }) => document.name))],
       };
     }
-    if (name === "list") {
+    if (name === "list_files") {
       const folder = args.path || workspace.label(workspace.policy.folders[0].path);
       const listed = await workspace.list(folder);
       const names = listed.entries.map(
@@ -631,9 +663,9 @@ export async function runTool(context: ToolContext, name: ToolName, args: Args):
       const body = fitBlocks(names, size - head.length, (left) => `… ${left} more entries.`);
       return { text: `${head}${body}${listed.more ? "\n… more entries not shown. Search by name to find one." : ""}`, files: listed.entries.slice(0, 8).map((entry) => entry.name) };
     }
-    if (name === "search") {
+    if (name === "search_files") {
       const found = await workspace.search(args.query ?? "", args.path || undefined);
-      if (!found.files.length) return { text: `No file contains any of: ${found.terms.join(", ")}.` };
+      if (!found.files.length) return { text: `No project file contains any of: ${found.terms.join(", ")}. This searched the project's files, not the internet.` };
       const blocks = found.files.map((file) =>
         [`${file.path}${file.count ? ` (${file.count} matching line${file.count === 1 ? "" : "s"})` : " (name matches)"}`, ...file.lines.map((line) => `  ${line.line}: ${line.text}`)].join("\n")
       );
@@ -642,7 +674,7 @@ export async function runTool(context: ToolContext, name: ToolName, args: Args):
       const listed = fitBlocks(blocks, size - words.length, (left) => `… ${left + total} more files.`);
       return { text: `${words}${fromFile(listed)}${total && !listed.includes("more files") ? `\n… ${total} more files.` : ""}`, files: found.files.map((file) => file.path).slice(0, 8) };
     }
-    if (name === "read") {
+    if (name === "read_files") {
       // Each file gets an equal share of the result's room; `line` continues one long file.
       const paths = [...new Set(args.paths ?? [])];
       const share = Math.floor(size / paths.length);
