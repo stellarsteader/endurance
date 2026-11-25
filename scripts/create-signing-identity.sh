@@ -6,7 +6,7 @@
 # It never deletes or replaces keychain items, and does nothing if the certificate already exists.
 # The only thing it removes is its own temporary folder (which holds the new private key until it is imported).
 #
-# What this does and does not fix (see README "Signing your own builds"):
+# What this does and does not fix (see docs/building.md, "Sign your own Mac builds"):
 # - The app keeps one designated requirement across rebuilds, so macOS privacy grants such as the microphone stay.
 # - It does NOT stop the Keychain prompt for "Endurance Safe Storage" on each rebuild: macOS ties keychain items to
 #   the Team ID of an Apple-issued certificate, and a self-signed one has none, so each build still counts as new.
