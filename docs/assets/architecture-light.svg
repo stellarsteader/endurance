@@ -38,7 +38,7 @@
   <text class="sub" x="220" y="126">Answers · tool steps · cards · diffs</text>
   <rect class="box blue" x="410" y="72" width="290" height="70" rx="10"/>
   <text class="title" x="555" y="102">Workspace panel</text>
-  <text class="sub" x="555" y="126">Agents · to-dos · changes · terminal</text>
+  <text class="sub" x="555" y="126">Agents · tasks · changes · terminal</text>
   <rect class="box blue" x="740" y="72" width="390" height="70" rx="10"/>
   <text class="title" x="935" y="102">Composer</text>
   <text class="sub" x="935" y="126">Attachments · file mentions · Plan first · approvals</text>
@@ -74,7 +74,7 @@
   <text class="sub" x="965" y="546">Ollama native · OpenAI-compatible</text>
   <rect class="box yellow" x="410" y="602" width="280" height="70" rx="10"/>
   <text class="title" x="550" y="632">Tools + permissions</text>
-  <text class="sub" x="550" y="656">Folder access · sandbox · web</text>
+  <text class="sub" x="550" y="656">Folder access · OS sandbox · web</text>
   <rect class="box green" x="70" y="702" width="670" height="60" rx="10"/>
   <text class="title" x="405" y="728">Streamed events → thread</text>
   <text class="sub" x="405" y="750">Text · reasoning · tool steps · cards · usage</text>
@@ -94,19 +94,20 @@
   <!-- Model runtimes -->
 
   <rect class="group" x="70" y="880" width="500" height="146" rx="12"/>
-  <text class="group-title" x="88" y="906">This computer</text>
+  <text class="group-title" x="88" y="906">Direct connection</text>
   <rect class="box yellow" x="90" y="926" width="140" height="70" rx="10"/>
   <text class="title" x="160" y="967">Ollama</text>
   <rect class="box yellow" x="245" y="926" width="140" height="70" rx="10"/>
   <text class="title" x="315" y="967">LM Studio</text>
   <rect class="box yellow" x="400" y="926" width="150" height="70" rx="10"/>
-  <text class="title" x="475" y="967">llama.cpp</text>
+  <text class="title" x="475" y="956">OpenAI-</text>
+  <text class="title" x="475" y="979">compatible</text>
 
   <rect class="group" x="620" y="880" width="510" height="146" rx="12"/>
-  <text class="group-title" x="638" y="906">Your GPU server</text>
+  <text class="group-title" x="638" y="906">Orbital, local or remote</text>
   <rect class="box blue" x="640" y="926" width="160" height="70" rx="10"/>
-  <text class="title" x="720" y="956">Manager</text>
-  <text class="sub" x="720" y="980">One address</text>
+  <text class="title" x="720" y="956">Orbital</text>
+  <text class="sub" x="720" y="980">Runtime manager</text>
   <rect class="container" x="830" y="916" width="135" height="94" rx="8"/>
   <text class="small" x="842" y="934">Container</text>
   <rect class="box yellow" x="842" y="944" width="111" height="52" rx="8"/>
