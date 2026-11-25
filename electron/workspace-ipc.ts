@@ -171,7 +171,12 @@ export function registerWorkspaceIPC(
       throw new Error("This folder is not part of a project.");
     // Settings show the real tree: access rules are applied by the tree, not by hiding rows here.
     const tools = new Workspace({ folders: [{ path: root, access: "read" }], rules: [] });
-    const listed = await tools.list(directory);
+    const listed = await tools.list(directory).catch(async (error: NodeJS.ErrnoException) => {
+      // The tree shows why, in the user's terms: the harness's own messages are written for the model.
+      if (error.code === "EACCES" || error.code === "EPERM") throw new Error("You don't have permission to open this folder.");
+      if (!(await fs.stat(directory).catch(() => undefined))) throw new Error("This folder was moved or deleted.");
+      throw new Error(`This folder can't be opened${error.code ? ` (${error.code})` : ""}.`);
+    });
     return { more: listed.more, entries: listed.entries.map((entry) => ({ ...entry, path: path.join(directory, entry.name) })) };
   });
   // @ mentions: names of files the agent could open in this project, as it accepts them (folder label/path).

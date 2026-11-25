@@ -32,6 +32,11 @@ import type { SamplingSets } from "../lib/sampling";
 import { runtimeName, type RuntimeConnection, type RuntimeId, type ServerLocation } from "../lib/models";
 import { noteChars, replyNote } from "./earlier";
 import { APP_NOTE_GUIDE, appNote, builtPart, isBuilt, quoteTags } from "./app-note";
+import { FILE_CONTENT_NOTE, fromFile } from "./untrusted";
+
+/** Whether the chat carries a document or text file, whose text goes to the model in its tag (./untrusted). */
+export const hasFileText = (messages: AppUIMessage[]) =>
+  messages.some((message) => message.parts.some((part) => part.type === "file" && !part.mediaType.startsWith("image/") && !part.mediaType.startsWith("audio/")));
 
 export interface ChatRequest extends Omit<ChatSettings, "defaultApproval"> {
   /** The chat's ID; a side chat has its own. Requests for the chat on screen go first (see ./limit). */
@@ -316,7 +321,7 @@ export function toMessages(input: AppUIMessage[], options: { vision?: boolean; w
       if (part.mediaType.startsWith("text/") && part.url.startsWith("data:")) {
         const match = /^data:[^,]*;base64,(.*)$/.exec(part.url);
         if (!match) throw new Error("Unsupported text attachment encoding.");
-        return [{ type: "text", text: `${appNote(`Attached text file: ${part.filename ?? "Attachment"}`)}\n${quoteTags(Buffer.from(match[1], "base64").toString("utf8"))}` }];
+        return [{ type: "text", text: `${appNote(`Attached text file: ${part.filename ?? "Attachment"}`)}\n${fromFile(quoteTags(Buffer.from(match[1], "base64").toString("utf8")))}` }];
       }
       // The composer refuses other formats; one already in the chat stands as a note, so the chat can go on.
       return [{ type: "text", text: appNote(`${part.filename ?? "A file"} (${part.mediaType || "unknown type"}) was attached; this format can't be read, so its content is not included.`) }];
@@ -374,7 +379,7 @@ export async function chatResponse(request: Request) {
       );
       const instructions = fitInstructions(body.projectInstructions, body.contextWindow);
       if (instructions.cut) writer.write({ type: "data-instructions", data: instructions.cut });
-      const system = [identity(body), instructions.text, plainChatNote(body), APP_NOTE_GUIDE, imageNote(body), skills, todayNote()].filter(Boolean).join("\n\n");
+      const system = [identity(body), instructions.text, plainChatNote(body), APP_NOTE_GUIDE, imageNote(body), hasFileText(body.messages) ? FILE_CONTENT_NOTE : "", skills, todayNote()].filter(Boolean).join("\n\n");
       // What the request sent, for the context meter's parts (./breakdown).
       let sent: { messages: Message[]; summary?: Message } = { messages: [] };
       const send = async (window: number | undefined) => {
@@ -436,7 +441,7 @@ export async function chatResponse(request: Request) {
       // Where the meter warns that older turns will be summarized, as the next request will plan it.
       const reserve = joined ? await nextReserve(body, Boolean(body.reasoningSupported) && !thinkingOff(body)) : undefined;
       const usage = joined && reserve ? { ...joined, reserve } : joined;
-      const breakdown = breakdownOf({ system: [identity(body), plainChatNote(body), APP_NOTE_GUIDE, imageNote(body), todayNote()].filter(Boolean).join("\n\n"), instructions: instructions.text, skills }, 0, sent.messages, sent.messages.length, sent.summary);
+      const breakdown = breakdownOf({ system: [identity(body), plainChatNote(body), APP_NOTE_GUIDE, imageNote(body), hasFileText(body.messages) ? FILE_CONTENT_NOTE : "", todayNote()].filter(Boolean).join("\n\n"), instructions: instructions.text, skills }, 0, sent.messages, sent.messages.length, sent.summary);
       if (usage?.output) breakdown.reply = usage.output;
       writer.write({ type: "finish", finishReason, messageMetadata: { model: body.model, durationMs: Date.now() - started, usage, breakdown } });
     }),

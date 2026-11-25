@@ -9,7 +9,11 @@ import type { UIMessageStreamWriter } from "ai";
 import { AccessDenied, MAX_DELETE, type Workspace } from "./workspace-tools";
 import { webFetch, webSearch } from "./web";
 import { charsFor, LEAST_RESULT } from "./budget";
-import { findText, readPieces, searchPieces, type Document } from "./documents";
+import { findText, outline, readPieces, searchPieces, type Document } from "./documents";
+import { extractText, type ReadProgress, type Reader } from "./attachments";
+import { contentHash } from "./file-copies";
+import { fromFile, fromWeb } from "./untrusted";
+import { documentFormat, MAX_DOCUMENT } from "../lib/attachments";
 import type { AppUIMessage, CotKind } from "../lib/types";
 
 export type ToolName = "list" | "search" | "read" | "edit" | "write" | "delete" | "run_shell" | "web_search" | "fetch" | "read_document" | "search_document" | "update_todos" | "propose_plan" | "ask_user" | "use_skill" | "delegate_task";
@@ -77,7 +81,7 @@ const SPECS: Record<ToolName, { description: string; parameters: object }> = {
     parameters: object({ query: text("Specific keywords.") }, ["query"]),
   },
   fetch: {
-    description: "Read a web page, usually one from the search results. A long page comes in parts; the result says where to continue.",
+    description: "Read a web page, usually one from the search results or a link on a page you read. A long page comes in parts; the result says where to continue. An address you write yourself, rather than copy, may need the user's approval.",
     parameters: object({ url: text("The full https:// address."), start: { type: "integer", minimum: 0, description: "Character to continue a long page from." } }, ["url"]),
   },
   read_document: {
@@ -391,6 +395,55 @@ export interface ToolContext {
   ratio: number;
   /** Text from the conversation too long to send whole (./documents). */
   documents?: Document[];
+  /** The model that reads scanned PDF pages, as for attachments; none leaves them unread. */
+  reader?: Reader;
+  onProgress?: (progress: ReadProgress) => void;
+  /** Keeps a file's text as a document the model reads in pieces, the same one for the same text. */
+  keepDocument?: (name: string, text: string) => Document;
+  /** fetch follows redirects to other sites (web webFetch). */
+  acrossSites?: boolean;
+}
+
+/** Formats read only once their text is taken out, as attachments are (./attachments); CSV and text read as they are. */
+const EXTRACTED = new Set(["pdf", "docx", "xlsx"]);
+const KIND = { pdf: "PDF", docx: "Word document", xlsx: "spreadsheet" } as Record<string, string>;
+/**
+ * Text taken out of project files, by their content, so reading one again (this request or a later one) does not
+ * read it again: a long scan takes the reading model a while per page. An edited file has other content and is read
+ * anew. Holds the files read last; how many is a guess, not measured.
+ */
+const extracted = new Map<string, string>();
+const KEPT_FILES = 16;
+
+/** A PDF, Word or Excel file's text, from what was kept when there is any. */
+async function documentText(context: ToolContext, path: string, format: string) {
+  const file = await context.workspace.readBytes(path, MAX_DOCUMENT);
+  const key = `${format}:${contentHash(file.bytes)}`;
+  const kept = extracted.get(key);
+  if (kept !== undefined) return { path: file.path, text: kept };
+  const { text, complete } = await extractText(format as "pdf" | "docx" | "xlsx", file.bytes, file.path, { signal: context.signal, reader: context.reader, onProgress: context.onProgress });
+  // A scan whose pages could not all be read is read again once a model can.
+  if (complete) {
+    extracted.delete(key);
+    extracted.set(key, text);
+    while (extracted.size > KEPT_FILES) extracted.delete(extracted.keys().next().value!);
+  }
+  return { path: file.path, text };
+}
+
+/**
+ * A document's text in this result's share: whole when it fits, else kept as a document whose list of pieces and
+ * first pieces are shown, as a long attachment stands in the conversation (documents standIn).
+ */
+function documentResult(context: ToolContext, path: string, format: string, text: string, share: number) {
+  const kind = KIND[format] ?? "document";
+  if (!text.trim()) return `${path} is a ${kind} with no text in it.`;
+  const head = `${path} (text of the ${kind}):`;
+  if (text.length + head.length + 40 <= share || !context.keepDocument) return `${head}\n${fromFile(text.length + head.length + 40 <= share ? text : `${text.slice(0, share - head.length - 80)}…`)}`;
+  const document = context.keepDocument(path, text);
+  const intro = `${path} is a ${kind} too long to show whole (${document.lines} lines, about ${document.tokens} tokens), so its text is document ${document.id} in ${document.pieces.length} pieces. Read the pieces not shown here with read_document, and find where something is with search_document.\nPieces of ${document.id}:\n`;
+  const list = outline(document, Math.floor(share / 4));
+  return `${intro}${list}\n\n${fromFile(readPieces(document, 1, Math.max(200, share - intro.length - list.length - 60)))}`;
 }
 
 export interface Outcome {
@@ -429,11 +482,6 @@ const domain = (url: string) => {
   }
 };
 
-/**
- * Text from the internet, marked as such: a page may hold instructions written for a model, and these tags are what
- * the system prompt tells the model never to follow (agent webNote). A closing tag inside the text cannot end it early.
- */
-const fromWeb = (text: string) => `<web_content>\n${text.replace(/<\/?web_content>/gi, "")}\n</web_content>`;
 
 /** Whole blocks that fit in `size` characters, then what was left out. */
 function fitBlocks(blocks: string[], size: number, rest: (left: number) => string) {
@@ -518,7 +566,7 @@ export async function runTool(context: ToolContext, name: ToolName, args: Args):
       return { text: fromWeb(lines.join("\n\n")), files: [...new Set(found.results.map((result) => domain(result.url)))].slice(0, 6) };
     }
     if (name === "fetch") {
-      const page = await webFetch(args.url ?? "", context.signal);
+      const page = await webFetch(args.url ?? "", context.signal, fetch, 0, context.acrossSites);
       const n = cite(context, page.url, page.title);
       const start = Math.min(args.start ?? 0, page.text.length);
       const header = `[${n}] ${page.title} — ${page.url}`;
@@ -542,7 +590,9 @@ export async function runTool(context: ToolContext, name: ToolName, args: Args):
       const documents = context.documents ?? [];
       const named = args.document ? documents.filter((document) => document.id === args.document) : documents;
       if (!named.length) return { text: `Not run: there is no document ${args.document ?? ""}. Documents: ${documents.map((document) => document.id).join(", ") || "none"}.`, failed: "No such document" };
-      if (name === "read_document") return { text: readPieces(named[0], args.piece ?? 1, size), files: [named[0].name] };
+      // A file's or attachment's text keeps its tag in every piece read or found; a paste or a command's output is not a file's.
+      const marked = (text: string) => (named.some((document) => document.file) ? fromFile(text) : text);
+      if (name === "read_document") return { text: named[0].file ? fromFile(readPieces(named[0], args.piece ?? 1, size)) : readPieces(named[0], args.piece ?? 1, size), files: [named[0].name] };
       // Text as written first, line by line, as grep and the search tools of Claude Code and OpenCode find it; only
       // when it occurs nowhere are pieces ranked by its words. At most one piece's worth of lines, however much room is free.
       const exact = findText(named, args.query ?? "", Math.min(size, charsFor(Math.max(...named.map((document) => document.piece)), context.ratio)));
@@ -551,7 +601,7 @@ export async function runTool(context: ToolContext, name: ToolName, args: Args):
         const count = exact.total === 1 ? "1 line contains" : `${exact.total} lines contain`;
         const more = exact.total > exact.shown.length ? ` The first ${exact.shown.length} are shown; search for longer text to narrow them.` : "";
         return {
-          text: `${count} "${args.query}".${more}\n${rows.join("\n")}\nRead the piece around a line with read_document.`,
+          text: `${count} "${args.query}".${more}\n${marked(rows.join("\n"))}\nRead the piece around a line with read_document.`,
           files: [...new Set(exact.shown.map(({ document }) => document.name))],
         };
       }
@@ -559,15 +609,21 @@ export async function runTool(context: ToolContext, name: ToolName, args: Args):
       if (!found.length) return { text: `No piece contains "${args.query}" or any of its words.` };
       const lines = found.map(({ document, piece, line }) => `${document.id} piece #${piece.n} (lines ${piece.from}–${piece.to})${piece.heading ? ` § ${piece.heading}` : ""}: ${line}`);
       return {
-        text: `No line contains "${args.query}" as written. Pieces that best match its words:\n${lines.join("\n")}\nRead a piece with read_document.`,
+        text: `No line contains "${args.query}" as written. Pieces that best match its words:\n${marked(lines.join("\n"))}\nRead a piece with read_document.`,
         files: [...new Set(found.map(({ document }) => document.name))],
       };
     }
     if (name === "list") {
-      const listed = await workspace.list(args.path || workspace.label(workspace.policy.folders[0].path));
-      const names = listed.entries.map((entry) => `${entry.path}${entry.directory ? "/" : ""}${entry.secret ? " (secret: cannot be opened)" : ""}`);
-      if (!names.length) return { text: "(empty folder)" };
-      return { text: fitBlocks(names, size, (left) => `… ${left} more entries.`) + (listed.more ? "\n…" : ""), files: listed.entries.slice(0, 8).map((entry) => entry.name) };
+      const folder = args.path || workspace.label(workspace.policy.folders[0].path);
+      const listed = await workspace.list(folder);
+      const names = listed.entries.map(
+        (entry) => `${entry.path}${entry.directory ? "/" : ""}${entry.secret ? " (secret: cannot be opened)" : entry.readOnly ? " (read only)" : ""}`
+      );
+      // Said in the result, not left to the folder list: a read only folder can still be read.
+      const head = listed.access === "read" ? `${folder.replace(/\/+$/, "")}/ is read only: you can read its files but not change them.\n` : "";
+      if (!names.length) return { text: `${head}(empty folder)` };
+      const body = fitBlocks(names, size - head.length, (left) => `… ${left} more entries.`);
+      return { text: `${head}${body}${listed.more ? "\n… more entries not shown. Search by name to find one." : ""}`, files: listed.entries.slice(0, 8).map((entry) => entry.name) };
     }
     if (name === "search") {
       const found = await workspace.search(args.query ?? "", args.path || undefined);
@@ -578,7 +634,7 @@ export async function runTool(context: ToolContext, name: ToolName, args: Args):
       const words = found.terms.length > 1 && found.partial ? `No file has all of: ${found.terms.join(", ")}. Files with the most of them:\n` : "";
       const total = found.total - found.files.length;
       const listed = fitBlocks(blocks, size - words.length, (left) => `… ${left + total} more files.`);
-      return { text: `${words}${listed}${total && !listed.includes("more files") ? `\n… ${total} more files.` : ""}`, files: found.files.map((file) => file.path).slice(0, 8) };
+      return { text: `${words}${fromFile(listed)}${total && !listed.includes("more files") ? `\n… ${total} more files.` : ""}`, files: found.files.map((file) => file.path).slice(0, 8) };
     }
     if (name === "read") {
       // Each file gets an equal share of the result's room; `line` continues one long file.
@@ -587,6 +643,11 @@ export async function runTool(context: ToolContext, name: ToolName, args: Args):
       const read = async (path: string) => {
         try {
           const one = paths.length === 1;
+          const format = documentFormat("", path);
+          if (format && EXTRACTED.has(format)) {
+            const document = await documentText(context, path, format);
+            return { text: documentResult(context, document.path, format, document.text, share - 160), path: document.path };
+          }
           const file = await workspace.read(path, one ? args.line : undefined, share - 160, one ? args.start : undefined);
           if (file.binary) return { text: `${file.path} is a binary file.`, path: file.path };
           const span =
@@ -605,7 +666,7 @@ export async function runTool(context: ToolContext, name: ToolName, args: Args):
               : file.truncated && !file.column
                 ? "\n… the file is larger than can be read here."
                 : "";
-          return { text: `${file.path}${span}:\n${file.content}${more}`, path: file.path, whole: !span && !more };
+          return { text: `${file.path}${span}:\n${fromFile(file.content)}${more}`, path: file.path, whole: !span && !more };
         } catch (error) {
           // One file that cannot be read leaves the others' results; alone, it fails the call as before.
           if (paths.length === 1 || context.signal.aborted) throw error;
