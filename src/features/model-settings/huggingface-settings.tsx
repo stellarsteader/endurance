@@ -3,7 +3,8 @@ import { ArrowDownToLineIcon, CheckIcon, LoaderCircleIcon, SearchIcon } from "lu
 import { Button } from "../../components/ui/button";
 import { Input } from "../../components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../../components/ui/select";
-import { DOWNLOAD_RUNTIMES, type RuntimeId } from "../../lib/models";
+import { abilitiesOf } from "../../model-server/abilities";
+import type { ServerAbilities } from "../../model-server/types";
 import { useStore } from "../../lib/store";
 import { cn } from "../../lib/utils";
 import { downloadable, fileLabel, installable, modalities, projectorBytes } from "./huggingface";
@@ -32,11 +33,11 @@ export const suggestedName = (repository: string) =>
     .replace(/[-_]+/g, " ")
     .trim();
 
-function compatibility(model: HFModel, runtime: RuntimeId, choices: HFFile[]) {
+function compatibility(model: HFModel, selector: ServerAbilities["ggufSelector"], choices: HFFile[]) {
   if (model.gated) return "Requires access approval";
   if (!choices.length) return "No single-file GGUF";
-  if (runtime === "ollama" && !choices.some((file) => !file.name.includes("/"))) return "Files are in subfolders";
-  if (runtime !== "ollama" && !choices.some((file) => file.quantization && choices.filter((other) => other.quantization === file.quantization).length === 1))
+  if (selector === "root-file" && !choices.some((file) => !file.name.includes("/"))) return "Files are in subfolders";
+  if (selector === "quantization" && !choices.some((file) => file.quantization && choices.filter((other) => other.quantization === file.quantization).length === 1))
     return "No unique quantization";
   return null;
 }
@@ -178,17 +179,20 @@ export function HuggingFaceSettings() {
   const downloading = (key: string) => downloads.find((entry) => entry.key === key);
   const shown = library ? [library.id] : results.map((model) => model.id);
   // Any connected self-hosted server whose own API installs models, wherever it runs.
-  const targets = connections.filter((item) => item.selfHosted && DOWNLOAD_RUNTIMES.includes(item.kind) && runtimeCatalog.some((entry) => entry.connectionId === item.id && !entry.error));
+  const targets = connections.filter((item) => {
+    const entry = runtimeCatalog.find((value) => value.connectionId === item.id);
+    return item.selfHosted && entry && !entry.error && abilitiesOf(item.kind, entry.management?.status === "managed").ggufSelector;
+  });
   const destination = targets.find((item) => item.id === targetId) ?? targets[0];
   // Ollama tags go to the chosen server when it is Ollama, else to the first Ollama listed.
-  const ollama = destination?.kind === "ollama" ? destination : targets.find((item) => item.kind === "ollama");
+  const ollama = destination && abilitiesOf(destination.kind).download === "ollama-tag" ? destination : targets.find((item) => abilitiesOf(item.kind).download === "ollama-tag");
   const modelsOf = (id?: string) => runtimeCatalog.find((entry) => entry.connectionId === id)?.models.map((item) => item.runtimeModelId ?? item.name) ?? [];
   const ollamaModels = modelsOf(ollama?.id);
   // Decided as the person types, so the note below says where the query goes before it is sent.
   const tagQuery = Boolean(parseOllamaReference(query));
   // Installed means the runtime lists it now, so a deleted model can be downloaded again.
   const installedIn = (repository: string) =>
-    destination?.kind === "ollama" && modelsOf(destination.id).some((id) => id.toLowerCase().startsWith(`hf.co/${repository.toLowerCase()}:`));
+    destination && abilitiesOf(destination.kind).download === "ollama-tag" && modelsOf(destination.id).some((id) => id.toLowerCase().startsWith(`hf.co/${repository.toLowerCase()}:`));
 
   useEffect(() => {
     lastSearch = { query, results, library, files };
@@ -248,7 +252,7 @@ export function HuggingFaceSettings() {
         label: `${model.id.split("/").at(-1) ?? model.id} · ${fileLabel(model, file)}`,
         name: suggestedName(model.id),
         // Ollama pulls the projector with the weights.
-        expected: (file.bytes ?? 0) + (destination.kind === "ollama" ? projectorBytes(model, file) : 0),
+        expected: (file.bytes ?? 0) + (abilitiesOf(destination.kind).download === "ollama-tag" ? projectorBytes(model, file) : 0),
       },
     });
   };
@@ -286,13 +290,13 @@ export function HuggingFaceSettings() {
               />
             </div>
             {/* Ollama tags install only into Ollama, so a tag offers only Ollama servers. */}
-            {(tagQuery ? targets.filter((item) => item.kind === "ollama") : targets).length > 1 && (
+            {(tagQuery ? targets.filter((item) => abilitiesOf(item.kind).download === "ollama-tag") : targets).length > 1 && (
               <Select onValueChange={(value) => value && setTargetId(value)} value={tagQuery ? ollama?.id : destination?.id}>
                 <SelectTrigger aria-label="Download runtime" className="h-7 w-36 rounded-[6px] text-[13px]" size="sm">
                   <SelectValue>{(tagQuery ? ollama : destination)?.label}</SelectValue>
                 </SelectTrigger>
                 <SelectContent>
-                  {(tagQuery ? targets.filter((item) => item.kind === "ollama") : targets).map((item) => (
+                  {(tagQuery ? targets.filter((item) => abilitiesOf(item.kind).download === "ollama-tag") : targets).map((item) => (
                     <SelectItem key={item.id} value={item.id}>
                       {item.label}
                     </SelectItem>
@@ -358,15 +362,15 @@ export function HuggingFaceSettings() {
         {!searching &&
           destination &&
           results.map((model) => {
-            const blocked = compatibility(model, destination.kind, installable(model));
+            const blocked = compatibility(model, abilitiesOf(destination.kind).ggufSelector, installable(model));
             // Only what this runtime can download is offered, so a choice never fails on its file layout.
-            const choices = downloadable(model, destination.kind);
+            const choices = downloadable(model, abilitiesOf(destination.kind).ggufSelector);
             // The file the Hub itself serves for hf.co/<repository> without a tag: Q4_K_M, else the first one.
             const choice =
               choices.find((file) => file.name === files[model.id]) ?? choices.find((file) => file.quantization === "Q4_K_M") ?? choices[0];
             const kinds = modalities(model);
             const shown = (file: HFFile) =>
-              file.bytes === undefined ? undefined : file.bytes + (destination.kind === "ollama" ? projectorBytes(model, file) : 0);
+              file.bytes === undefined ? undefined : file.bytes + (abilitiesOf(destination.kind).download === "ollama-tag" ? projectorBytes(model, file) : 0);
             const active = downloading(model.id);
             return (
               <div className="space-y-2.5 p-3" key={model.id}>

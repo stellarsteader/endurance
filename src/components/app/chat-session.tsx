@@ -1,5 +1,6 @@
 "use client";
 
+import { abilitiesOf } from "@/model-server/abilities";
 import { PromptInputProvider } from "@/components/ai-elements/prompt-input";
 import { Button } from "@/components/ui/button";
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable";
@@ -88,7 +89,7 @@ function currentRuntime(run: ChatRun, project?: { id: string; name: string }) {
     reader: readerFor(raw),
     contextWindow: runtimeContext(raw).tokens,
     // Ollama stores its window with the model; other runtimes take the person's window from here.
-    contextLimit: raw.runtime === "ollama" ? undefined : modelPreferences(raw).contextLimit,
+    contextLimit: raw.runtime && abilitiesOf(raw.runtime).contextStore === "runtime" ? undefined : modelPreferences(raw).contextLimit,
     // The main process replaces this ID with the folder access it saved for the project.
     ...(project ? { projectId: project.id, projectName: project.name } : {}),
   };

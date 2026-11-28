@@ -2,6 +2,7 @@
  * Connections IPC. The main process owns every saved connection: the renderer names one by ID, sees only
  * whether secrets exist, and receives the list and catalog as pushed snapshots.
  */
+import { abilitiesOf } from "../src/model-server/abilities";
 import { app, BrowserWindow, ipcMain } from "electron";
 import type { IpcMainEvent, IpcMainInvokeEvent } from "electron";
 import { discoverModels, inspectServer, probeRuntime } from "../src/harness/runtime";
@@ -25,6 +26,8 @@ import type { Connection } from "../src/lib/connections";
 import { validHeaders, validQuery, vault } from "./connection-secrets";
 import { book } from "./connection-store";
 import { vllmServerInfo, type ServerInfo } from "../src/harness/server-info";
+import { probeManagement } from "../src/model-server/vllm-manager";
+import type { ManagedProbe } from "../src/model-server/types";
 import { measuredOn } from "../src/harness/ollama-parallel";
 
 type Trust = (event: IpcMainInvokeEvent | IpcMainEvent) => void;
@@ -34,18 +37,37 @@ const catalog = new Map<string, CatalogResult>();
 const RECHECK_SECONDS = [5, 10, 20, 30, 60];
 const rechecks = new Map<string, { timer: ReturnType<typeof setTimeout>; attempt: number }>();
 /** What each server named itself as, and at which address. Asked again only when that may have changed. */
-const identities = new Map<string, { baseUrl: string; identified: RuntimeId | "unknown" }>();
+interface ServerIdentity {
+  baseUrl: string;
+  identified: RuntimeId | "unknown";
+  management: ManagedProbe;
+}
+const identities = new Map<string, ServerIdentity>();
+const identityChecks = new Map<string, { baseUrl: string; result: Promise<ServerIdentity> }>();
 
 /**
  * The runtime the server's own endpoints name. Asked when it answers at a new address or answers again after
  * being away, since another runtime may have taken the port in between; otherwise the last answer stands.
  */
 async function identityOf(id: string, resolved: NonNullable<ReturnType<typeof book.resolve>>, answeredBefore: boolean) {
+  const baseUrl = resolved.connection.baseUrl;
   const known = identities.get(id);
-  if (known && answeredBefore && sameAddress(known.baseUrl, resolved.connection.baseUrl)) return known.identified;
-  const identified = (await identifyServer(resolved.value)) ?? "unknown";
-  identities.set(id, { baseUrl: resolved.connection.baseUrl, identified });
-  return identified;
+  if (known && answeredBefore && sameAddress(known.baseUrl, baseUrl)) return known;
+  const checking = identityChecks.get(id);
+  if (checking && sameAddress(checking.baseUrl, baseUrl)) return checking.result;
+  const result = (async (): Promise<ServerIdentity> => {
+    const management = await probeManagement(resolved.value);
+    const identified = (await identifyServer(resolved.value, fetch, management.status === "managed")) ?? "unknown";
+    return { baseUrl, identified, management };
+  })();
+  identityChecks.set(id, { baseUrl, result });
+  try {
+    const identity = await result;
+    if (identityChecks.get(id)?.result === result) identities.set(id, identity);
+    return identity;
+  } finally {
+    if (identityChecks.get(id)?.result === result) identityChecks.delete(id);
+  }
 }
 
 /** A found address only if it is one of the default addresses Endurance scans, never one the renderer made up. */
@@ -111,8 +133,9 @@ async function check(id: string, rescheduling = true) {
   // Ended compares with history from before this answer.
   const state = connectionState(result, resolved.connection);
   if (state === "connected") book.markConnected(id);
-  const identified = state === "connected" ? await identityOf(id, resolved, answeredBefore) : undefined;
-  catalog.set(id, { ...result, state, ...(identified ? { identified } : {}) });
+  const identity = state === "connected" ? await identityOf(id, resolved, answeredBefore) : undefined;
+  if (book.get(id)?.baseUrl !== resolved.connection.baseUrl || (identity && identities.get(id) !== identity)) return;
+  catalog.set(id, { ...result, state, ...(identity ? { identified: identity.identified, management: identity.management } : {}) });
   if (rescheduling) schedule(id, state === "starting");
 }
 
@@ -266,6 +289,7 @@ export function registerConnectionsIPC(trusted: Trust) {
       schedule(current.id, false);
     }
     identities.delete(current.id);
+    identityChecks.delete(current.id);
     await pushConnections();
     await refresh([next.id]);
     return book.view(book.get(next.id)!);
@@ -318,6 +342,10 @@ export function registerConnectionsIPC(trusted: Trust) {
     const updated = book.update(id, patch);
     if (moved && edit.moveSecrets) vault.rebind(id, updated.baseUrl);
     if (edit.apiKey || edit.headers) vault.save(id, updated.baseUrl, edit.apiKey ?? { keep: true }, edit.headers ?? { keep: true });
+    if (moved || edit.apiKey || edit.headers) {
+      identities.delete(id);
+      identityChecks.delete(id);
+    }
     await pushConnections();
     void refresh([id]);
     return book.view(book.get(id)!);
@@ -326,15 +354,15 @@ export function registerConnectionsIPC(trusted: Trust) {
   ipcMain.handle("connections:server-info", async (event, id: unknown): Promise<ServerInfo | undefined> => {
     trusted(event);
     // A refused address has no details to show; its row already says why.
-    const resolved = validConnectionId(id) && !plainHttpRefusal(book.get(id)?.baseUrl ?? "") ? book.resolve(id) : undefined;
-    if (!resolved || resolved.runtime !== "vllm") return undefined;
+    const resolved = validConnectionId(id) && !plainHttpRefusal(book.get(id)?.baseUrl ?? "") ? resolveConnection(id) : undefined;
+    if (!resolved || !abilitiesOf(resolved.runtime, resolved.value.managed).metrics) return undefined;
     return vllmServerInfo(resolved.value, book.view(resolved.connection).selfHosted);
   });
   // The worker keeps these in the app's data folder (src/harness/ollama-parallel); read here for the settings.
   ipcMain.handle("connections:ollama-measured", (event, id: unknown) => {
     trusted(event);
     const connection = validConnectionId(id) ? book.get(id) : undefined;
-    if (connection?.kind !== "ollama") return [];
+    if (!connection || !abilitiesOf(connection.kind).measuresParallel) return [];
     return measuredOn(app.getPath("userData"), connection.baseUrl);
   });
   ipcMain.handle("connections:reorder", async (event, ids: unknown) => {
@@ -350,6 +378,7 @@ export function registerConnectionsIPC(trusted: Trust) {
     book.remove(id);
     catalog.delete(id);
     identities.delete(id);
+    identityChecks.delete(id);
     schedule(id, false);
     await pushConnections();
     broadcast("catalog:changed", ordered());
@@ -386,5 +415,11 @@ export function registerConnectionsIPC(trusted: Trust) {
  */
 export function resolveConnection(id: string) {
   const resolved = book.resolve(id);
-  return resolved ? { ...resolved, location: book.location(resolved.connection.baseUrl) } : undefined;
+  if (!resolved) return undefined;
+  const { baseUrl } = resolved.connection;
+  const identity = identities.get(id);
+  const management = identity && sameAddress(identity.baseUrl, baseUrl) && catalog.get(id)?.state === "connected"
+    ? identity.management
+    : undefined;
+  return { ...resolved, value: { ...resolved.value, ...(management?.status === "managed" ? { managed: true } : {}) }, location: book.location(baseUrl), management };
 }

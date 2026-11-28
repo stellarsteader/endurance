@@ -1,3 +1,4 @@
+import { abilitiesOf } from "../../model-server/abilities";
 import { MODEL_KINDS, type ModelCapability, type ModelInfo, type ModelKind } from "../../lib/models";
 import type { Effort } from "../../lib/types";
 import type { ModelPreferences } from "./types";
@@ -131,17 +132,17 @@ export function modelPreferences(model: ModelInfo): ModelPreferences {
 /** The window a runtime model's requests run with, from what its runtime reported and the person's cap. */
 export function runtimeContext(model: ModelInfo): ResolvedWindow {
   if (!model.runtime) return {};
-  const ollama = model.runtime === "ollama";
+  const storesContext = abilitiesOf(model.runtime).contextStore === "runtime";
   return resolveWindow(
     model.runtime,
     {
       // Ollama reports what is loaded and what is stored separately; other runtimes report the window they serve.
-      loaded: ollama ? model.loadedContext : model.context,
+      loaded: storesContext ? model.loadedContext : model.context,
       configured: model.configuredContext,
       max: model.maxContext,
       runtimeDefault: model.runtimeDefaultContext,
     },
-    { limit: ollama ? undefined : modelPreferences(model).contextLimit }
+    { limit: storesContext ? undefined : modelPreferences(model).contextLimit }
   );
 }
 /**

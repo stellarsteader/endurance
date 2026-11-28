@@ -3,11 +3,11 @@
  * reasoning_effort to the model themselves; template runtimes pass chat_template_kwargs to the model's chat
  * template, whose variable name differs by model. Pure data, so the renderer can use it.
  */
+import { abilitiesOf } from "../model-server/abilities";
 import type { RuntimeId } from "./models";
 import type { Effort } from "./types";
 
-export const TEMPLATE_RUNTIMES: readonly RuntimeId[] = ["llamacpp", "vllm", "sglang", "lmstudio", "mlx", "jan", "docker"];
-export const switchesByTemplate = (runtime: RuntimeId) => TEMPLATE_RUNTIMES.includes(runtime);
+export const switchesByTemplate = (runtime: RuntimeId) => abilitiesOf(runtime).thinking === "template";
 
 /** The person's choice for a template runtime: found from the template, a named variable, or not switchable. */
 export type ThinkingSwitchChoice = "auto" | "none" | "enable_thinking" | "thinking" | "reasoning_effort";
@@ -56,7 +56,7 @@ export function controlFromValues(values: unknown): ThinkingControl | undefined 
 export function thinkingControl(model: { runtime?: RuntimeId; thinking?: ThinkingControl }): ThinkingControl {
   if (model.thinking) return model.thinking;
   if (!model.runtime) return { kind: "levels", levels: LEVELS, off: false };
-  if (model.runtime === "ollama" || switchesByTemplate(model.runtime)) return { kind: "toggle", off: true };
+  if (abilitiesOf(model.runtime).protocol === "ollama" || switchesByTemplate(model.runtime)) return { kind: "toggle", off: true };
   return { kind: "levels", levels: LEVELS, off: false };
 }
 

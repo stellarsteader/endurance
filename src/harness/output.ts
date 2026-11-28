@@ -9,6 +9,7 @@
  * When the window is not known, nothing is sent and nothing is cut by length: the runtime stops at its own
  * window, and the harness watches for loops and silence only.
  */
+import { abilitiesOf } from "../model-server/abilities";
 import type { RuntimeId } from "../lib/models";
 import type { Budget } from "./budget";
 import type { Caps } from "./guarded";
@@ -19,9 +20,6 @@ const THINKING = 0.75;
 const GUARD = 1.1;
 /** Room left for the estimate being off, as a share of the request. */
 const ESTIMATE_ERROR = 0.05;
-
-/** The thinking budget each runtime takes per request; runtimes not listed take none. */
-const BUDGET_FIELD: Partial<Record<RuntimeId, string>> = { vllm: "thinking_token_budget", llamacpp: "reasoning_budget_tokens" };
 
 export interface OutputPlan {
   /** What the harness itself stops at. */
@@ -39,11 +37,11 @@ const UNBOUNDED: Caps = { reasoning: Number.POSITIVE_INFINITY, text: Number.POSI
  * size in the runtime's tokens.
  * `retry` keeps the thinking of a call that is asked again after its thinking was stopped short.
  */
-export function outputPlan(runtime: RuntimeId, budget: Budget, input: number, cap: number | undefined, thinking: boolean, retry = false): OutputPlan {
+export function outputPlan(runtime: RuntimeId, budget: Budget, input: number, cap: number | undefined, thinking: boolean, retry = false, managed?: boolean): OutputPlan {
   if (!budget.window || !cap) return { caps: UNBOUNDED };
   const room = budget.window - input - Math.ceil(input * ESTIMATE_ERROR) - 16;
   const maxTokens = Math.max(64, Math.min(cap, room));
-  const field = thinking ? BUDGET_FIELD[runtime] : undefined;
+  const field = thinking ? abilitiesOf(runtime, managed).thinkingBudget : undefined;
   const thought = Math.floor(maxTokens * (retry ? 0.1 : THINKING));
   const guard = Math.ceil(maxTokens * GUARD);
   return {

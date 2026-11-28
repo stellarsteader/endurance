@@ -117,8 +117,6 @@ export const RUNTIME_IDS = RUNTIMES.map((runtime) => runtime.id) as RuntimeId[];
 export const PRIMARY_RUNTIMES = RUNTIMES.filter((runtime) => "primary" in runtime && runtime.primary).map((runtime) => runtime.id) as RuntimeId[];
 export const isRuntimeId = (value: unknown): value is RuntimeId => RUNTIME_IDS.includes(value as RuntimeId);
 export const runtimeName = (id: string) => RUNTIMES.find((runtime) => runtime.id === id)?.name ?? id;
-/** Runtimes whose own API can install models from Hugging Face. */
-export const DOWNLOAD_RUNTIMES: RuntimeId[] = ["ollama", "lmstudio", "llamacpp"];
 
 export interface ModelGroupInfo {
   id: ModelGroup;
@@ -152,6 +150,8 @@ export function modelGroups(models: ModelInfo[]): ModelGroupInfo[] {
 export interface RuntimeConnection {
   /** The API address without query or fragment. */
   baseUrl: string;
+  /** Set when main verified the connection exposes the management API. */
+  managed?: boolean;
   /** Empty in the desktop renderer: the main process keeps saved keys encrypted and adds them to requests. */
   apiKey: string;
   /** Extra request headers, such as a hosting provider's access token. Main process only. */
@@ -174,8 +174,6 @@ export interface ConnectionSecrets {
   /** Saved for a previous address, so they are not sent until the person moves them to this one. */
   elsewhere?: boolean;
 }
-
-export const DEFAULT_CONNECTIONS = Object.fromEntries(RUNTIMES.map((runtime) => [runtime.id, { baseUrl: runtime.baseUrl, apiKey: "" }])) as Record<RuntimeId, RuntimeConnection>;
 
 export function endpointLabel(baseUrl: string) {
   return baseUrl.trim().replace(/\/$/, "").replace(/^http:\/\//i, "");

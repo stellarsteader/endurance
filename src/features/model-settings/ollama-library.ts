@@ -10,15 +10,11 @@ import {
   fail,
   hasControl,
   json,
-  managementURL,
   parseJSON,
-  pullOllamaModel,
   record,
   request,
-  runtimeHeaders,
 } from "./huggingface";
-import { connectionTransport } from "../../harness/runtime";
-import type { HFProgress, OllamaHost, OllamaLibraryModel, OllamaPullInput, RuntimeTarget } from "./types";
+import type { OllamaHost, OllamaLibraryModel } from "./types";
 
 const REGISTRY = "https://registry.ollama.ai/v2";
 const MANIFEST = "application/vnd.docker.distribution.manifest.v2+json";
@@ -166,17 +162,6 @@ export function ollamaPreflight(model: OllamaLibraryModel): OllamaPreflight {
   return { notes };
 }
 
-async function ollamaVersion(target: RuntimeTarget, signal: AbortSignal, transport: typeof fetch) {
-  transport = connectionTransport(target.connection, transport);
-  const data = record(
-    await json(
-      await request(`${managementURL(target)}/api/version`, { headers: runtimeHeaders(target.connection), signal }, transport),
-      signal,
-    ),
-  );
-  return typeof data.version === "string" && /^\d+\.\d+\.\d+[\w.+-]{0,40}$/.test(data.version) ? data.version : undefined;
-}
-
 /** The config blob redirects to storage on another host, so it is accepted only over HTTPS and when it matches its digest. */
 async function config(base: string, digest: string, signal: AbortSignal, transport: typeof fetch) {
   let response: Response;
@@ -214,19 +199,13 @@ async function config(base: string, digest: string, signal: AbortSignal, transpo
 export async function lookupOllama(
   query: string,
   signal: AbortSignal,
-  options: { target?: RuntimeTarget; host?: OllamaHost } = {},
+  options: { serverVersion?: (signal: AbortSignal) => Promise<string | undefined>; host?: OllamaHost } = {},
   transport: typeof fetch = fetch,
 ): Promise<OllamaLibraryModel> {
   const reference = parseOllamaReference(query) ?? fail("Enter an Ollama model tag, such as name:tag.");
   const bounded = AbortSignal.any([signal, AbortSignal.timeout(25_000)]);
   const base = `${REGISTRY}/${reference.namespace}/${reference.name}`;
-  const version =
-    options.target?.runtime === "ollama"
-      ? ollamaVersion(options.target, bounded, transport).catch(() => {
-          cancelled(bounded);
-          return undefined;
-        })
-      : Promise.resolve(undefined);
+  const version = options.serverVersion?.(bounded).catch(() => undefined);
   const result: OllamaLibraryModel = {
     ...reference,
     id: ollamaModelId(reference),
@@ -295,27 +274,4 @@ export async function lookupOllama(
     ...(requires ? { requires } : {}),
     ...(reported ? { serverVersion: reported } : {}),
   };
-}
-
-/** Pulls a library tag into the connected Ollama. The main-process caller binds input.connection first. */
-export async function pullOllama(
-  input: OllamaPullInput,
-  progress: (p: HFProgress) => void,
-  signal: AbortSignal,
-  transport: typeof fetch = fetch,
-): Promise<void> {
-  cancelled(signal);
-  if (input.runtime !== "ollama") fail("Ollama library models install only in Ollama.");
-  const reference = typeof input.model === "string" ? parseOllamaReference(input.model) : undefined;
-  if (!reference) fail("Invalid Ollama model tag.");
-  transport = connectionTransport(input.connection, transport);
-  return pullOllamaModel(
-    managementURL(input),
-    runtimeHeaders(input.connection),
-    input.connection.apiKey,
-    ollamaModelId(reference),
-    progress,
-    signal,
-    transport,
-  );
 }

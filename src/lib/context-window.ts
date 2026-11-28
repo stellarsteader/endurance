@@ -11,6 +11,8 @@
  * the guess: the harness loads the model first and reads its window (profile/models loadFirst). Pure, shared by
  * both processes.
  */
+import { abilitiesOf } from "../model-server/abilities";
+import type { ContextStore } from "../model-server/types";
 import type { RuntimeId } from "./models";
 
 export type WindowSource =
@@ -47,11 +49,12 @@ export interface ResolvedWindow {
 
 const positive = (value: unknown) => (typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.floor(value) : undefined);
 
-function baseWindow(runtime: RuntimeId, facts: WindowFacts, limit?: number): ResolvedWindow {
+function baseWindow(runtime: RuntimeId, facts: WindowFacts, limit?: number, managed?: boolean): ResolvedWindow {
   const loaded = positive(facts.loaded);
   const max = positive(facts.max);
   const cap = positive(limit);
-  if (runtime === "ollama") {
+  const store = windowStore(runtime, managed);
+  if (store === "runtime") {
     // The next request loads at the stored setting even when another client loaded the model differently.
     const configured = positive(facts.configured);
     if (configured) return { tokens: configured, source: "setting" };
@@ -60,7 +63,7 @@ function baseWindow(runtime: RuntimeId, facts: WindowFacts, limit?: number): Res
     const fallback = positive(facts.runtimeDefault);
     return fallback ? { tokens: max ? Math.min(fallback, max) : fallback, source: "default" } : {};
   }
-  if (runtime === "lmstudio") {
+  if (store === "load") {
     if (loaded) return { tokens: loaded, source: "loaded" };
     if (cap) return { tokens: max ? Math.min(cap, max) : cap, source: "limit" };
     return max ? { tokens: max, source: "max" } : {};
@@ -71,8 +74,8 @@ function baseWindow(runtime: RuntimeId, facts: WindowFacts, limit?: number): Res
   return max ? { tokens: max, source: "max" } : {};
 }
 
-export function resolveWindow(runtime: RuntimeId, facts: WindowFacts, options: { limit?: number; reported?: number } = {}): ResolvedWindow {
-  const base = baseWindow(runtime, facts, options.limit);
+export function resolveWindow(runtime: RuntimeId, facts: WindowFacts, options: { limit?: number; reported?: number; managed?: boolean } = {}): ResolvedWindow {
+  const base = baseWindow(runtime, facts, options.limit, options.managed);
   const reported = positive(options.reported);
   return reported && (!base.tokens || reported < base.tokens) ? { tokens: reported, source: "reported" } : base;
 }
@@ -89,12 +92,6 @@ export function observedDefault(facts: WindowFacts): number | undefined {
 }
 
 /** Where a runtime keeps the window the person sets in Models settings. */
-export type WindowStore =
-  /** Written to the runtime with the model (Ollama). */
-  | "runtime"
-  /** Applied by loading the model at it before the first request (LM Studio). */
-  | "load"
-  /** A cap on what the app fills, within the server's fixed window (vLLM and other servers). */
-  | "cap";
+export type WindowStore = ContextStore;
 
-export const windowStore = (runtime: RuntimeId): WindowStore => (runtime === "ollama" ? "runtime" : runtime === "lmstudio" ? "load" : "cap");
+export const windowStore = (runtime: RuntimeId, managed?: boolean): WindowStore => abilitiesOf(runtime, managed).contextStore;

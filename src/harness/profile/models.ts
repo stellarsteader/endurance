@@ -7,7 +7,8 @@
 import type { ChatRequest } from "../chat";
 import { endpoint } from "../runtime";
 import { watchOllamaWait } from "../limit";
-import { runtimeProfile, type ModelFacts, type RuntimeProfile } from "./runtimes";
+import { modelServer } from "../../model-server";
+import type { ModelFacts, ModelServer } from "../../model-server/types";
 import { observedDefault, resolveWindow, type WindowSource } from "../../lib/context-window";
 import { knobNamed, thinkingKnob, type Knob } from "./template";
 import { budgetFor, countedTokens, outputCap, requestTokens, type Anchor } from "../budget";
@@ -31,7 +32,7 @@ const OUTPUTS = 20;
 const ENOUGH = 3;
 
 export interface ModelProfile {
-  runtime: RuntimeProfile;
+  server: ModelServer;
   facts: ModelFacts;
   /** The window requests have to fit, or undefined when nothing reports or names one. */
   window?: number;
@@ -55,12 +56,12 @@ export function resetProfiles() {
   defaults.clear();
 }
 
-function freshFacts(body: ChatRequest) {
+function freshFacts(body: ChatRequest, server: ModelServer) {
   const key = keyOf(body);
   const cached = facts.get(key);
   if (cached && Date.now() - cached.at < FRESH_MS) return cached.value;
-  const value = runtimeProfile(body.runtime)
-    .inspect({ runtime: body.runtime, connection: body.connection }, body.runtimeModelId)
+  const value = server
+    .facts(body.runtimeModelId)
     .catch((): ModelFacts => ({}));
   facts.set(key, { at: Date.now(), value });
   return value;
@@ -75,24 +76,26 @@ function knobFor(body: ChatRequest, reported: ModelFacts): Knob | null | undefin
 }
 
 /** The window from what the runtime reports and the person set, with a window learned from a refusal if given. */
-function windowOf(body: ChatRequest, reported: ModelFacts, learnedWindow?: number) {
-  const server = endpoint(body.connection);
-  const seen = body.runtime === "ollama" ? observedDefault(reported) : undefined;
-  if (seen) defaults.set(server, seen);
+function windowOf(body: ChatRequest, reported: ModelFacts, server: ModelServer, learnedWindow?: number) {
+  const address = endpoint(body.connection);
+  const storesContext = server.can.contextStore === "runtime";
+  const seen = storesContext ? observedDefault(reported) : undefined;
+  if (seen) defaults.set(address, seen);
   return resolveWindow(
     body.runtime,
-    { ...reported, runtimeDefault: body.runtime === "ollama" ? defaults.get(server) : undefined },
-    { limit: body.runtime === "ollama" ? undefined : body.contextLimit, reported: learnedWindow }
+    { ...reported, runtimeDefault: storesContext ? defaults.get(address) : undefined },
+    { limit: storesContext ? undefined : body.contextLimit, reported: learnedWindow, managed: body.connection.managed }
   );
 }
 
 export async function modelProfile(body: ChatRequest): Promise<ModelProfile> {
-  const reported = await freshFacts(body);
+  const server = modelServer(body);
+  const reported = await freshFacts(body, server);
   const known = learned.get(keyOf(body)) ?? {};
-  const resolved = windowOf(body, reported, known.window);
+  const resolved = windowOf(body, reported, server, known.window);
   // When the runtime could not be asked, the window the app last saw for the model stands in.
   const window = resolved.tokens ?? body.contextWindow;
-  return { runtime: runtimeProfile(body.runtime), facts: reported, window, source: resolved.source, ratio: known.ratio ?? 1, knob: knobFor(body, reported) };
+  return { server, facts: reported, window, source: resolved.source, ratio: known.ratio ?? 1, knob: knobFor(body, reported) };
 }
 
 const loading = new Map<string, Promise<void>>();
@@ -106,15 +109,16 @@ const loading = new Map<string, Promise<void>>();
  * so this costs a round trip, and a failure to load is reported as that rather than as a failed reply.
  */
 async function loadFirst(body: ChatRequest, profile: ModelProfile, onLoad?: () => void) {
-  const load = profile.runtime.load;
-  if (!load || profile.facts.loaded) return false;
-  const window = body.runtime === "ollama" ? undefined : body.contextLimit;
-  if (body.runtime === "ollama" ? profile.source && profile.source !== "default" : !window) return false;
+  const load = profile.server.prepare;
+  if (!profile.server.can.preload || !load || profile.facts.loaded) return false;
+  const storesContext = profile.server.can.contextStore === "runtime";
+  const window = storesContext ? undefined : body.contextLimit;
+  if (storesContext ? profile.source && profile.source !== "default" : !window) return false;
   const key = keyOf(body);
   let pending = loading.get(key);
   onLoad?.();
   if (!pending) {
-    pending = load({ runtime: body.runtime, connection: body.connection }, body.runtimeModelId, window).finally(() => loading.delete(key));
+    pending = load(body.runtimeModelId, window).finally(() => loading.delete(key));
     loading.set(key, pending);
   }
   // Ollama may keep the load waiting while another model holds the memory; the chat says which.
@@ -157,7 +161,8 @@ export function learnWindow(body: ChatRequest, window: number) {
  */
 export async function recheckWindow(body: ChatRequest, named: number): Promise<{ window: number; runtime?: number }> {
   learnWindow(body, named);
-  const reported = windowOf(body, await freshFacts(body)).tokens;
+  const server = modelServer(body);
+  const reported = windowOf(body, await freshFacts(body, server), server).tokens;
   if (reported && reported <= named) {
     const key = keyOf(body);
     learned.set(key, { ...learned.get(key), window: undefined });

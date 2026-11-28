@@ -13,6 +13,7 @@
  *
  * --generate also asks for three independent reads with the agent's batching sentence and counts the calls.
  */
+import { abilitiesOf } from "../src/model-server/abilities";
 import { parseArgs } from "node:util";
 import { Effect } from "effect";
 import { request as makeRequest } from "../src/harness/vendor/llm/llm";
@@ -21,7 +22,7 @@ import { OpenAIChat } from "../src/harness/vendor/llm/protocols/openai-chat";
 import { OllamaChat } from "../src/harness/ollama-chat";
 import { Ollama } from "../src/harness/vendor/schema/ollama";
 import { modelFor, type ChatRequest } from "../src/harness/chat";
-import { BATCHING, oneCallPerMessage, PARALLEL_FIELD } from "../src/harness/agent";
+import { BATCHING, oneCallPerMessage } from "../src/harness/agent";
 import { singleCallTemplate } from "../src/harness/tool-support";
 import { definitions } from "../src/harness/tools";
 import { RUNTIMES, isRuntimeId } from "../src/lib/models";
@@ -46,7 +47,7 @@ if (!base) {
   process.exit(2);
 }
 const apiKey = values["api-key"];
-const native = runtime === "ollama";
+const native = abilitiesOf(runtime).protocol === "ollama";
 const model = modelFor({ runtime, runtimeModelId: values.model, connection: { baseUrl: base, apiKey } } as unknown as ChatRequest);
 // The server's own endpoints (/api/chat, /tokenize, /apply-template) sit beside /v1, not under it.
 const root = Ollama.baseURL(base);
@@ -232,7 +233,7 @@ try {
 console.log(`Probing ${values.model} on ${runtime} at ${base} (${renders ? "rendering the prompt where it can" : "one short generation per request"})…`);
 
 // 1. parallel_tool_calls with tools.
-if (!PARALLEL_FIELD.has(runtime)) report(1, "parallel_tool_calls", "SKIP", `the harness does not send it to ${runtime}`);
+if (!abilitiesOf(runtime).parallelToolCalls) report(1, "parallel_tool_calls", "SKIP", `the harness does not send it to ${runtime}`);
 else {
   const messages = [Message.user("Read project/alpha.txt.")];
   const withField = await generate(await lowered(messages, { parallel: true }));

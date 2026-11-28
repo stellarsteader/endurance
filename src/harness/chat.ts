@@ -1,3 +1,4 @@
+import { modelServer } from "../model-server";
 import { createUIMessageStream, createUIMessageStreamResponse, type FinishReason } from "ai";
 import { Layer } from "effect";
 import { LLMClient } from "./vendor/llm/route/client";
@@ -207,7 +208,7 @@ const BOTH_FIELDS: ModelReasoningField[] = ["reasoning_content", "reasoning"];
  * permitted", "Unrecognized request argument", "unknown field"); if so, that field is not sent to this server again.
  */
 export function rejectedReasoningField(body: ChatRequest, message: string) {
-  if (body.runtime === "ollama" || !/extra inputs|not permitted|unrecogni[sz]ed|unknown (?:field|argument|parameter)|unexpected (?:field|keyword|argument)|additional propert/i.test(message)) return false;
+  if (modelServer(body).protocol === "ollama" || !/extra inputs|not permitted|unrecogni[sz]ed|unknown (?:field|argument|parameter)|unexpected (?:field|keyword|argument)|additional propert/i.test(message)) return false;
   const field: ModelReasoningField | undefined = /reasoning_content/.test(message) ? "reasoning_content" : /\breasoning\b(?!_)/.test(message) ? "reasoning" : undefined;
   const key = endpoint(body.connection);
   const sent = reasoningFields.get(key) ?? BOTH_FIELDS;
@@ -222,7 +223,7 @@ export function modelFor(body: ChatRequest) {
   const query = body.connection.query ? Object.fromEntries(new URLSearchParams(body.connection.query)) : undefined;
   const settings = { provider: body.runtime, auth: body.connection.apiKey ? Auth.bearer(body.connection.apiKey) : Auth.none, ...(body.connection.headers ? { headers: body.connection.headers } : {}) };
   const where = (baseURL: string) => ({ endpoint: { baseURL, ...(query ? { query } : {}) } });
-  const route = body.runtime === "ollama" ? OllamaChat.route.with({ ...settings, ...where(Ollama.baseURL(base)) }) : OpenAICompatibleChat.route.with({ ...settings, ...where(base) });
+  const route = modelServer(body).protocol === "ollama" ? OllamaChat.route.with({ ...settings, ...where(Ollama.baseURL(base)) }) : OpenAICompatibleChat.route.with({ ...settings, ...where(base) });
   const fields = reasoningFields.get(base);
   return route.model({ id: body.runtimeModelId, ...(fields ? { compatibility: { reasoningFields: fields } } : {}) });
 }

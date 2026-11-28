@@ -1,3 +1,4 @@
+import { probeManagement } from "../model-server/vllm-manager";
 import { Ollama } from "./vendor/schema/ollama";
 import { thinkingKnob } from "./profile/template";
 import {
@@ -14,8 +15,6 @@ import {
 } from "../lib/connections";
 import {
   modelIdFor,
-  PRIMARY_RUNTIMES,
-  RUNTIMES,
   runtimeName,
   type ModelInfo,
   type ModelKind,
@@ -843,6 +842,7 @@ export async function identify(
   connection: RuntimeConnection,
   transport: typeof fetch = fetch,
   models?: Record<string, unknown>[],
+  managed?: boolean,
 ): Promise<RuntimeId | undefined> {
   const look = (route: string) =>
     transport(runtimeUrl(connection, `${root}${route}`), {
@@ -865,7 +865,6 @@ export async function identify(
     sglang,
     localai,
     llama,
-    manager,
   ] = await Promise.all(
     [
       "/api/extra/version",
@@ -876,7 +875,6 @@ export async function identify(
       "/get_server_info",
       "/system",
       "/props",
-      "/manager/info",
     ].map(look),
   );
   if (kobold?.result === "KoboldCpp") return "koboldcpp";
@@ -901,56 +899,9 @@ export async function identify(
     return "llamacpp";
   if (models?.some((model) => model.owned_by === "vllm")) return "vllm";
   // The Endurance vLLM manager (server/) serves vLLM, also while all its models are stopped and none is listed.
-  if (typeof manager?.version === "string" && typeof manager.image === "string")
+  if (managed ?? ((await probeManagement({ ...connection, baseUrl: root }, transport)).status === "managed"))
     return "vllm";
   return undefined;
-}
-
-/**
- * Finds runtimes running at their default addresses that are not listed yet. A runtime that shares its
- * port with another is only reported when its own endpoints identify it.
- */
-export async function detectRuntimes(
-  listed: RuntimeId[],
-  transport: typeof fetch = fetch,
-): Promise<RuntimeId[]> {
-  const candidates = RUNTIMES.filter(
-    (runtime) => runtime.baseUrl && !listed.includes(runtime.id),
-  );
-  const addresses = [...new Set(candidates.map((runtime) => runtime.baseUrl))];
-  const found = await Promise.all(
-    addresses.map(async (baseUrl): Promise<RuntimeId | undefined> => {
-      const connection = { baseUrl, apiKey: "" };
-      const response = await transport(`${baseUrl}/models`, {
-        redirect: "error",
-        signal: AbortSignal.timeout(1000),
-      }).catch(() => undefined);
-      if (!response) return undefined;
-      const body = response.ok
-        ? record(await response.json().catch(() => undefined))
-        : {};
-      // 401 is a server asking for its API key; a 403 is as likely another service, such as AirPlay on 5000.
-      const answers = Array.isArray(body.data) || response.status === 401;
-      if (!answers) return undefined;
-      const known = await identify(
-        serverRoot(baseUrl),
-        connection,
-        transport,
-        Array.isArray(body.data) ? body.data.map(record) : [],
-      );
-      if (known)
-        return RUNTIMES.find((runtime) => runtime.id === known)?.baseUrl ===
-          baseUrl
-          ? known
-          : undefined;
-      const sharing = RUNTIMES.filter((runtime) => runtime.baseUrl === baseUrl);
-      return sharing.length === 1 ? sharing[0].id : undefined;
-    }),
-  );
-  return found.filter(
-    (id): id is RuntimeId =>
-      Boolean(id) && !listed.includes(id!) && !PRIMARY_RUNTIMES.includes(id!),
-  );
 }
 
 export interface ServerInspection {

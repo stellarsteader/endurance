@@ -71,7 +71,7 @@ async function guardedCall(call: Call) {
   // Only the sampling the person set for the model is sent; the rest stays the model's own or the runtime's.
   const thinks = call.think && wantsThinking(call.body) && Boolean(call.body.reasoningSupported);
   const measured = await measure(call.body, call.system, call.messages, thinks);
-  const output = outputPlan(call.body.runtime, measured.budget, measured.input, measured.cap, thinks);
+  const output = outputPlan(call.body.runtime, measured.budget, measured.input, measured.cap, thinks, false, call.body.connection.managed);
   const sent = tuned(call.body, thinks, output);
   const input = makeRequest(
     withBody(
