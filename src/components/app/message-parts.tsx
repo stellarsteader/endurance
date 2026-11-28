@@ -175,9 +175,11 @@ const INTERRUPTED: Record<InterruptCause, { title: string; detail?: string }> = 
 function InterruptedNotice({ message, interruption }: { message: AppUIMessage; interruption: Interruption }) {
   const { chat, busy, model } = useSession();
   const [checked, setChecked] = useState(false);
+  const { runtimeCatalog } = useStore();
   if (busy || chat.error || chat.messages.at(-1)?.id !== message.id) return null;
   // A reply that was only writing goes on in place; one that used tools goes on in a new turn that says what is unknown.
-  const inPlace = continuesInPlace(message, interruption, model.runtime);
+  const managed = runtimeCatalog.some((item) => item.connectionId === (model.connectionId ?? model.runtime) && item.management?.status === "managed");
+  const inPlace = continuesInPlace(message, interruption, model.runtime, managed);
   const { title, detail } = INTERRUPTED[interruption.cause];
   const unknown = interruption.unknown;
   const ready = unknown.length === 0 || checked;

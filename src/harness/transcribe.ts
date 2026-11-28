@@ -4,6 +4,7 @@
  * 16-bit WAV (src/components/app/voice-recorder.tsx) and is sent in pieces of at most 30 seconds, cut where it is
  * quietest, whose texts are joined in order. Portions derived from MIT-licensed code (notice: vendor/LICENSE).
  */
+import { modelServer } from "../model-server";
 import { Ollama } from "./vendor/schema/ollama";
 import { checkTimeout, classify, endpoint, headers, ollamaSpeech, runtimeUrl } from "./runtime";
 import { CHUNK_SECONDS, MAX_AUDIO_BYTES, SAMPLE_RATE, validLanguage } from "../lib/voice-api";
@@ -305,7 +306,7 @@ export async function transcribe(request: TranscribeRequest, wav: Uint8Array, si
   if (samples.byteLength < 2) throw new Error("Nothing was recorded.");
   const settings = { transport: options.transport ?? fetch, timeoutMs: options.timeoutMs ?? PIECE_TIMEOUT_MS };
   const texts: string[] = [];
-  if (request.runtime === "ollama") {
+  if (modelServer({ ...request, runtime: request.runtime ?? "openai" }).protocol === "ollama") {
     // Qwen3-ASR's prompt names the language; one it does not know is refused rather than sent as automatic.
     const language = validLanguage(request.language) ? QWEN_ASR_LANGUAGES[request.language] : undefined;
     if (validLanguage(request.language) && !language) throw new Error("Qwen3-ASR doesn't recognise the chosen language. Choose another, or Automatic, in Settings → Voice.");

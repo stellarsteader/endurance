@@ -17,6 +17,7 @@
  * for approval mode, the first online call pauses the reply; the approval resumes the same run. A plan, and a
  * shell command the approval mode does not let through (./shell), pause it the same way.
  */
+import { modelServer } from "../model-server";
 import { createUIMessageStream, createUIMessageStreamResponse, type FinishReason, type UIMessageStreamWriter } from "ai";
 import { Message, ToolCallPart, type ContentPart, type LLMEvent } from "./vendor/llm/schema";
 import { request as makeRequest } from "./vendor/llm/llm";
@@ -147,8 +148,8 @@ export const resetToolModes = () => {
 };
 async function nativeTools(body: ChatRequest) {
   if ((strikes.get(toolKey(body)) ?? 0) >= 2) return false;
-  const { facts } = await modelProfile(body);
-  return body.runtime === "ollama" && facts.capabilities ? facts.capabilities.includes("tools") : true;
+  const { facts, server } = await modelProfile(body);
+  return server.protocol === "ollama" && facts.capabilities ? facts.capabilities.includes("tools") : true;
 }
 
 const JSON_STEP = {
@@ -1150,9 +1151,6 @@ function asksForSite(run: Run, env: Env, call: StreamedToolCall) {
   return fetchNeedsApproval(env.body.approval, argsOf(call.input).url, run.chatId);
 }
 
-/** Runtimes that read `parallel_tool_calls`; llama.cpp up to b8500 takes one call per response unless it is sent. */
-export const PARALLEL_FIELD: ReadonlySet<string> = new Set(["vllm", "llamacpp", "sglang"]);
-
 /**
  * The history with each message of several tool calls written as one call and its result at a time, in the same
  * order, for a chat template that takes a single call per message. Text and thinking stay with the first call.
@@ -1201,7 +1199,7 @@ async function nativeTurn(
   const history = singleCall.has(toolKey(body)) ? oneCallPerMessage(run.history) : run.history;
   const messages = closing ? [...history, Message.user(closing)] : history;
   const plan = await measure(body, system, messages, thinks, extra, run.anchor);
-  const output = outputPlan(body.runtime, plan.budget, plan.input, plan.cap, thinks);
+  const output = outputPlan(body.runtime, plan.budget, plan.input, plan.cap, thinks, false, body.connection.managed);
   const sent = tuned(body, thinks, output);
   const input = makeRequest(
     withBody(
@@ -1213,7 +1211,7 @@ async function nativeTurn(
         ...(await thinkingRequest(body, thinks, run.thinkingOff)),
         ...(sent.generation ? { generation: sent.generation } : {}),
       },
-      tools && PARALLEL_FIELD.has(body.runtime) ? { ...sent.body, parallel_tool_calls: true } : sent.body
+      tools && modelServer(body).can.parallelToolCalls ? { ...sent.body, parallel_tool_calls: true } : sent.body
     )
   );
   let reasoning = "";

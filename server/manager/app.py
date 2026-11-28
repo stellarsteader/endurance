@@ -166,7 +166,7 @@ def create_app(settings: Settings, hub: Hub, containers: Containers, transport: 
         body = await request.json() if await request.body() else {}
         last = saved.get(repo)
         window = body.get("window", last.get("window"))
-        image = body.get("image") or last.get("image") or settings.image
+        image = settings.image if "image" in body and body["image"] is None else body.get("image") or last.get("image") or settings.image
         args = body.get("args", last.get("args", []))
         if window is not None and not isinstance(window, int):
             raise HTTPException(400, "window is a number of tokens.")

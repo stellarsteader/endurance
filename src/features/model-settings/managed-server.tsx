@@ -13,34 +13,36 @@ import { formatBytes } from "./download-progress";
 import { preferencesFor, savePreferences } from "./preferences";
 import { draftOf, invalidFields, SamplingFields, setsOf } from "./sampling-fields";
 import { RuntimeTitle } from "./runtime-title";
-import type { ManagedModel, ManagerDownload, ManagerInfo, ManagerPlan } from "./manager-client";
+import { abilitiesOf } from "../../model-server/abilities";
+import type { ManagedModel, ManagedDownload, ManagedServerInfo, StartPlan } from "../../model-server/types";
 
 const WINDOWS = [8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576];
 const STATUS = { ready: "Ready", starting: "Starting…", stopped: "Stopped" } as const;
-const manager = () => window.enduranceModels!.manager;
+const server = () => window.enduranceModels!.server;
 
 /** The editor for one model on a managed server: its window and image apply by restarting it there. */
-function ManagedEditor({ connection, model, info, onDone }: { connection: ConnectionView; model: ManagedModel; info: ManagerInfo; onDone: () => void }) {
+function ManagedEditor({ connection, model, info, onDone }: { connection: ConnectionView; model: ManagedModel; info: ManagedServerInfo; onDone: () => void }) {
   const { statuses } = useStore();
   const target = { connectionId: connection.id };
   const preference = preferencesFor(connection, model.id);
-  const running = model.status !== "stopped";
-  const current = model.status === "stopped" ? (model.saved.window ?? undefined) : model.window;
+  const { customImage } = abilitiesOf(connection.kind, true);
+  const running = model.state !== "stopped";
+  const current = model.state === "stopped" ? (model.saved.window ?? undefined) : model.window;
   const [displayName, setDisplayName] = useState(preference.displayName ?? model.id);
   // Unset is the most the model takes that fits beside the running models.
   const [window, setWindow] = useState<number | undefined>(model.saved.window ?? undefined);
   const [image, setImage] = useState(model.saved.image ?? "");
   const [kind, setKind] = useState<ModelKind | "auto">(preference.kind ?? "auto");
   const [sampling, setSampling] = useState(() => draftOf(preference.sampling));
-  const [plan, setPlan] = useState<ManagerPlan>();
+  const [plan, setPlan] = useState<StartPlan>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const generating = Object.values(statuses).some((status) => status === "streaming");
-  const restart = window !== (model.saved.window ?? undefined) || image.trim() !== (model.saved.image ?? "");
+  const restart = window !== (model.saved.window ?? undefined) || (customImage && image.trim() !== (model.saved.image ?? ""));
   // What the chosen window would take beside the running models, asked before anything restarts.
   useEffect(() => {
     let cancelled = false;
-    manager()
+    server()
       .plan(target, model.id, window)
       .then((value) => !cancelled && setPlan(value))
       .catch(() => !cancelled && setPlan(undefined));
@@ -64,7 +66,7 @@ function ManagedEditor({ connection, model, info, onDone }: { connection: Connec
         kind: kind === "auto" ? undefined : kind,
         sampling: setsOf(sampling, true),
       });
-      if (restart || !running) await manager().start(target, model.id, { ...(window ? { window } : {}), ...(image.trim() ? { image: image.trim() } : {}) });
+      if (restart || !running) await server().start(target, model.id, { window: window ?? "largest", ...(customImage ? { image: image.trim() || null } : {}) });
       onDone();
     } catch (cause) {
       setError(cause instanceof Error ? ipcMessage(cause) : "Could not apply the settings.");
@@ -83,7 +85,7 @@ function ManagedEditor({ connection, model, info, onDone }: { connection: Connec
         <div className="min-w-0 flex-1">
           <div className="text-[13px] leading-[1.4]">Context length</div>
           <div className="mt-1 text-[12px] leading-[1.35] text-muted-foreground">
-            {plan ? (plan.fits ? `About ${formatBytes(plan.needBytes)} of the GPU (${Math.round(plan.share * 100)}%)` : plan.message) : "Checking the server…"}
+            {plan ? (plan.fits ? `About ${formatBytes(plan.needBytes)} of the GPU (${Math.round(plan.memoryShare * 100)}%)` : plan.message) : "Checking the server…"}
           </div>
         </div>
         <Select disabled={busy} onValueChange={(value) => value !== null && setWindow(value === "auto" ? undefined : Number(value))} value={window === undefined ? "auto" : String(window)}>
@@ -108,13 +110,15 @@ function ManagedEditor({ connection, model, info, onDone }: { connection: Connec
           </button>
         </p>
       )}
-      <div className={field}>
-        <div className="min-w-0 flex-1">
-          <div className="text-[13px] leading-[1.4]">vLLM image</div>
-          <div className="mt-1 text-[12px] leading-[1.35] text-muted-foreground">Empty uses the server’s</div>
+      {customImage && (
+        <div className={field}>
+          <div className="min-w-0 flex-1">
+            <div className="text-[13px] leading-[1.4]">vLLM image</div>
+            <div className="mt-1 text-[12px] leading-[1.35] text-muted-foreground">Empty uses the server’s</div>
+          </div>
+          <Input aria-label={`vLLM image for ${model.id}`} className="h-7 w-52 rounded-[6px] font-mono text-[12px]" disabled={busy} onChange={(event) => setImage(event.target.value)} placeholder={info.defaultImage} value={image} />
         </div>
-        <Input aria-label={`vLLM image for ${model.id}`} className="h-7 w-52 rounded-[6px] font-mono text-[12px]" disabled={busy} onChange={(event) => setImage(event.target.value)} placeholder={info.image} value={image} />
-      </div>
+      )}
       <div className={field}>
         <div className="min-w-0 flex-1">
           <div className="text-[13px] leading-[1.4]">Model type</div>
@@ -162,11 +166,11 @@ function ManagedEditor({ connection, model, info, onDone }: { connection: Connec
 }
 
 /** A vLLM connection that is the Endurance manager (server/): its models, started and stopped from here. */
-export function ManagedServer({ connection, info }: { connection: ConnectionView; info: ManagerInfo }) {
+export function ManagedServer({ connection, info }: { connection: ConnectionView; info: ManagedServerInfo }) {
   const { refreshModels } = useStore();
   const target = { connectionId: connection.id };
   const [models, setModels] = useState<ManagedModel[]>([]);
-  const [downloads, setDownloads] = useState<ManagerDownload[]>([]);
+  const [downloads, setDownloads] = useState<ManagedDownload[]>([]);
   const [editing, setEditing] = useState<string>();
   const [logs, setLogs] = useState<{ id: string; text: string }>();
   const [confirm, setConfirm] = useState<string>();
@@ -176,7 +180,7 @@ export function ManagedServer({ connection, info }: { connection: ConnectionView
   const [token, setToken] = useState<{ set: boolean; editing: boolean; value: string }>({ set: false, editing: false, value: "" });
   const load = useCallback(async () => {
     try {
-      const [listed, active] = await Promise.all([manager().models(target), manager().downloads(target)]);
+      const [listed, active] = await Promise.all([server().models(target), server().downloads(target)]);
       setModels(listed);
       setDownloads(active);
     } catch (cause) {
@@ -191,7 +195,7 @@ export function ManagedServer({ connection, info }: { connection: ConnectionView
     void window.enduranceModels?.hfToken.status().then((value) => setToken((current) => ({ ...current, set: value.set })));
   }, [load]);
   // While a model starts or a download runs, the list follows it.
-  const moving = models.some((model) => model.status === "starting") || downloads.some((item) => item.state === "downloading");
+  const moving = models.some((model) => model.state === "starting") || downloads.some((item) => item.state === "downloading");
   useEffect(() => {
     if (!moving) return;
     const timer = setInterval(() => {
@@ -225,14 +229,14 @@ export function ManagedServer({ connection, info }: { connection: ConnectionView
               <div className="min-w-0 flex-1 space-y-1">
                 <div className="flex items-center gap-2 text-[13px] leading-[1.4]">
                   <span className="truncate">{name}</span>
-                  <span className={cn("shrink-0 rounded-[5px] px-1.5 text-[11px]", model.status === "ready" ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300" : "bg-muted text-muted-foreground")}>{STATUS[model.status]}</span>
+                  <span className={cn("shrink-0 rounded-[5px] px-1.5 text-[11px]", model.state === "ready" ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300" : "bg-muted text-muted-foreground")}>{STATUS[model.state]}</span>
                 </div>
                 <div className="truncate text-[12px] leading-[1.35] text-muted-foreground">
                   {model.id}
                 </div>
               </div>
-              <Button className="h-7 rounded-[6px] px-2.5 text-[12px]" disabled={busy === model.id} onClick={() => void act(model.id, () => (model.status === "stopped" ? manager().start(target, model.id, {}) : manager().stop(target, model.id)))} type="button" variant="secondary">
-                {model.status === "stopped" ? "Start" : "Stop"}
+              <Button className="h-7 rounded-[6px] px-2.5 text-[12px]" disabled={busy === model.id} onClick={() => void act(model.id, () => (model.state === "stopped" ? server().start(target, model.id, { window: model.saved.window ?? "largest" }) : server().stop(target, model.id)))} type="button" variant="secondary">
+                {model.state === "stopped" ? "Start" : "Stop"}
               </Button>
               <button aria-expanded={editing === model.id} aria-label={`${name} settings`} className={cn("-m-1 shrink-0 p-1 outline-none hover:text-foreground focus-visible:text-foreground", editing === model.id ? "text-foreground" : "text-muted-foreground")} onClick={() => setEditing(editing === model.id ? undefined : model.id)} type="button">
                 <SettingsIcon className="size-[15px]" />
@@ -251,7 +255,7 @@ export function ManagedServer({ connection, info }: { connection: ConnectionView
                   }}
                 />
                 <div className="flex items-center justify-between gap-2 px-3 pb-3 text-[12px]">
-                  <button className="text-muted-foreground outline-none hover:text-foreground focus-visible:text-foreground" onClick={() => void manager().logs(target, model.id).then((text) => setLogs({ id: model.id, text: text || "No output yet." }))} type="button">
+                  <button className="text-muted-foreground outline-none hover:text-foreground focus-visible:text-foreground" onClick={() => void server().logs(target, model.id).then((text) => setLogs({ id: model.id, text: text || "No output yet." }))} type="button">
                     Show logs
                   </button>
                   {confirm === model.id ? (
@@ -260,7 +264,7 @@ export function ManagedServer({ connection, info }: { connection: ConnectionView
                       <Button className="h-7 rounded-[6px] text-[12px]" onClick={() => setConfirm(undefined)} type="button" variant="ghost">
                         Cancel
                       </Button>
-                      <Button className="h-7 rounded-[6px] bg-destructive/15 text-[12px] text-destructive hover:bg-destructive/25" onClick={() => void act(model.id, () => manager().remove(target, model.id)).then(() => savePreferences(connection, model.id, {}))} type="button" variant="ghost">
+                      <Button className="h-7 rounded-[6px] bg-destructive/15 text-[12px] text-destructive hover:bg-destructive/25" onClick={() => void act(model.id, () => server().remove(target, model.id)).then(() => savePreferences(connection, model.id, {}))} type="button" variant="ghost">
                         Delete
                       </Button>
                     </span>
@@ -291,7 +295,7 @@ export function ManagedServer({ connection, info }: { connection: ConnectionView
         onSubmit={(event) => {
           event.preventDefault();
           const id = repo.trim();
-          if (id) void act(`download:${id}`, () => manager().download(target, id)).then(() => setRepo(""));
+          if (id) void act(`download:${id}`, () => server().download(target, id)).then(() => setRepo(""));
         }}
       >
         <Input aria-label="Model to download to this server" className="h-7 flex-1 rounded-[6px] font-mono text-[12px]" onChange={(event) => setRepo(event.target.value)} placeholder="owner/name, as on Hugging Face" value={repo} />

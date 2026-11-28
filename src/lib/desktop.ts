@@ -7,6 +7,8 @@ import type { ChatExportFormat } from "./chat-export";
 import type { ServerInfo } from "../harness/server-info";
 import type { ConnectionState, ConnectionView, LegacySettings, ServerHosting } from "./connections";
 
+import type { ManagedProbe } from "../model-server/types";
+
 export interface CatalogResult {
   connectionId: string;
   /** The connection's kind: the protocol and native endpoints used for it. */
@@ -23,6 +25,7 @@ export interface CatalogResult {
    * a new address or answers again after being away, since another runtime may have taken the port.
    */
   identified?: RuntimeId | "unknown";
+  management?: ManagedProbe;
 }
 /** A server answering at a runtime's default address on localhost that is not listed yet. */
 export interface FoundServer {
