@@ -52,7 +52,18 @@ const config: Configuration = {
     entitlementsInherit: "resources/entitlements.mac.plist",
     extendInfo: { NSMicrophoneUsageDescription: `Record voice messages in ${distribution.name}.` },
   },
-  dmg: { title: distribution.name },
+  dmg: {
+    title: distribution.name,
+    window: { width: 540, height: 380 },
+    iconSize: 128,
+    // electron-builder's own background, with its arrow moved up to the middle of what shows under the title bar.
+    background: "resources/dmg-background.tiff",
+    contents: [
+      { x: 130, y: 170 },
+      { x: 410, y: 170, type: "link", path: "/Applications" },
+    ],
+    sign: true,
+  },
   win: {
     icon: "resources/icons/icon.ico",
     target: [{ target: "nsis", arch: ["x64"] }],
