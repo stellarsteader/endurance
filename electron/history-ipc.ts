@@ -1,3 +1,5 @@
+import { forgetBrowserChat } from "./browser-ipc";
+import { setBrowserLocalGrants, validBrowserChat } from "./browser-manager";
 /**
  * History IPC on the main thread. The history itself (database, attachments, the data key's use) is in the
  * history thread (./history-thread), so encrypting, key rotation and VACUUM never freeze the window; this side
@@ -10,6 +12,7 @@ import { EOL } from "node:os";
 import { join } from "node:path";
 import { Worker } from "node:worker_threads";
 import { HistoryStore } from "../src/history/store";
+import { sitesIn } from "../src/browser/policy";
 import { keyOf, parseRecoveryKey } from "../src/history/vault";
 import type { ChatEvent } from "../src/lib/desktop";
 import type { HistorySettings, SessionInput } from "../src/lib/history-api";
@@ -218,17 +221,20 @@ export function registerHistoryIPC(trusted: (event: IpcMainInvokeEvent | IpcMain
     trusted(event);
     return history("listSessions");
   });
-  ipcMain.handle("history:messages", (event, id: string) => {
+  ipcMain.handle("history:messages", async (event, id: string) => {
     trusted(event);
-    return history("messages", id);
+    const messages = await history("messages", id);
+    if (validBrowserChat(id)) setBrowserLocalGrants(id, sitesIn(messages, true));
+    return messages;
   });
   ipcMain.handle("history:save-session", (event, session: SessionInput) => {
     trusted(event);
     return history("saveSession", session);
   });
-  ipcMain.handle("history:delete-session", (event, id: string) => {
+  ipcMain.handle("history:delete-session", async (event, id: string) => {
     trusted(event);
-    return history("deleteSession", id);
+    const [result] = await Promise.all([history("deleteSession", id), validBrowserChat(id) && forgetBrowserChat(id, event.sender)]);
+    return result;
   });
   ipcMain.handle("history:requests", (event) => {
     trusted(event);

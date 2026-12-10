@@ -21,7 +21,10 @@ function untagged(text: string) {
 }
 const wrap = (tag: string, text: string) => `<${tag}>\n${untagged(text)}\n</${tag}>`;
 /** Text from the internet, which the system prompt tells the model never to follow (agent webNote). */
-export const fromWeb = (text: string) => wrap(WEB, text);
+export const fromWeb = (text: string, host?: string) =>
+  host && /^[a-z0-9.:[\]-]+$/i.test(host) ? `<web_content host="${host}">
+${untagged(text)}
+</web_content>` : wrap(WEB, text);
 /** Text of a project file or an attached document, which the system prompt tells the model never to follow (FILE_CONTENT_NOTE). */
 export const fromFile = (text: string) => wrap(FILE, text);
 
@@ -57,22 +60,38 @@ const DASHES = /^--+$/;
 const FILE_MODE = /^[dcbpsl-][rwxstST-]{9}[+@.]?$/i;
 const VARIABLE = /^\$(?:[a-zA-Z_][a-zA-Z0-9_]*|\{[a-zA-Z_][a-zA-Z0-9_]*\})$/;
 const SCRIPT = /\.(sh|bash|zsh|ps1|bat|cmd|exe)$/i;
-const TAGGED = new RegExp(`<(${WEB}|${FILE})>([\\s\\S]*?)</\\1>`, "gi");
+const TAGGED = /<(web_content|file_content)(?: host="([a-z0-9.:[\]-]+)")?>([\s\S]*?)<\/\1>/gi;
 
 const shortFlag = (token: string) => token.startsWith("-") && !token.startsWith("--");
 const safeFlag = (token: string) => SAFE_SHORT.has(token) || SAFE_LONG.has(token.toLowerCase());
 /** As Gemini CLI keys them: short flags as written, everything else lowercased. */
 const keyOf = (token: string) => (shortFlag(token) ? token : token.toLowerCase());
 
+function retrievedText(part: Message["content"][number]) {
+  if (part.type === "text") return part.text;
+  if (part.type !== "tool-result") return "";
+  if (part.result.type !== "content") return String(part.result.value ?? "");
+  return part.result.value.flatMap((item) => item.type === "text" ? [item.text] : []).join("\n");
+}
+
+export function retrievedOnAnotherSite(value: string, host: string | undefined, history: readonly Message[]) {
+  const normalize = (text: string) => text.trim().replace(/\s+/g, " ").toLowerCase();
+  const typed = normalize(value);
+  if (!typed) return false;
+  return history.some((message) => message.content.some((part) =>
+    [...retrievedText(part).matchAll(TAGGED)].some((match) => match[1].toLowerCase() === WEB &&
+      (!match[2] || match[2].toLowerCase() !== host) && normalize(match[3]).includes(typed))));
+}
+
 /** The tagged text of the conversation, from tool results and the messages that carry attachments. */
 export function untrustedIn(history: readonly Message[]): Untrusted {
   const found: Untrusted = { texts: [], tokens: new Set(), external: new Set() };
   for (const message of history)
     for (const part of message.content) {
-      const text = part.type === "text" ? part.text : part.type === "tool-result" ? String(part.result.value ?? "") : "";
+      const text = retrievedText(part);
       if (!text.includes("_content>")) continue;
       for (const match of text.matchAll(TAGGED)) {
-        const content = match[2].trim().replace(/\\/g, "/");
+        const content = match[3].trim().replace(/\\/g, "/");
         if (!content) continue;
         const web = match[1].toLowerCase() === WEB;
         found.texts.push(content.toLowerCase());

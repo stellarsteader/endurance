@@ -65,7 +65,16 @@ export async function webSearch(query: string, signal: AbortSignal, transport: t
 }
 
 /** A host without a leading "www.", which a site adds or drops when it redirects to itself. */
-const siteName = (host: string) => host.toLowerCase().replace(/^www\./, "");
+export const siteName = (host: string) => host.toLowerCase().replace(/^www\./, "");
+
+export function urlKey(value: string | undefined) {
+  try {
+    const url = new URL((value ?? "").trim());
+    if (!/^https?:$/.test(url.protocol)) return undefined;
+    url.hash = "";
+    return url.href;
+  } catch { return undefined; }
+}
 
 /** Hosts a page fetch may not reach: localhost, private networks and link-local metadata services. */
 export function publicHost(hostname: string) {

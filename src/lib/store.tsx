@@ -122,7 +122,7 @@ const idList = (value: unknown) => (Array.isArray(value) ? value.filter((id): id
 
 export type ThreadStatus = "idle" | "streaming" | "awaiting" | "unread" | "error";
 
-export type WorkspaceTab = "agents" | "tasks" | "changes" | "terminal";
+export type WorkspaceTab = "agents" | "tasks" | "changes" | "terminal" | "browser";
 
 export interface AppearanceSettings {
   uiFontSize: number;
@@ -681,6 +681,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const deleteThread = useCallback((id: string) => {
+    window.enduranceBrowser?.closeChat(id);
     dropDraft(id);
     setState((s) => {
       const threads = s.threads.filter((t) => t.id !== id);

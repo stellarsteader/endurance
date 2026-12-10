@@ -1,3 +1,5 @@
+import { bindBrowserRun, browserMessage, closeBrowserRuns, endBrowserRun, registerBrowserIPC } from "./browser-ipc";
+import { browsersRunning, closeBrowsers } from "./browser-manager";
 import { app, BrowserWindow, ipcMain, Menu, nativeImage, net, Notification, protocol, shell, utilityProcess } from "electron";
 import type { IpcMainEvent, IpcMainInvokeEvent, UtilityProcess, WebContents } from "electron";
 import { join, resolve, sep } from "node:path";
@@ -45,6 +47,7 @@ function engine() {
   child.on("message", (event: ChatEvent | CompactEvent | TitleEvent | AttachmentAsk) => {
     // The worker asks for attached documents here: only this process holds the key that opens them.
     if (event.type === "attachment") { void answerAttachment(event).then((answer) => child.postMessage(answer)); return; }
+    if (browserMessage(event, child)) return;
     if (answerTranscription(event)) return;
     // Copies of files from before the agent's edits, and undoing those edits (file-undo-ipc).
     if (routeFileUndo(event, child)) return;
@@ -66,7 +69,7 @@ function engine() {
     recordEvent(event);
     const owner = clients.get(event.id);
     if (owner && !owner.isDestroyed()) owner.send("chat:event", event);
-    if (event.type === "done" || event.type === "error") clients.delete(event.id);
+    if (event.type === "done" || event.type === "error") { clients.delete(event.id); endBrowserRun(event.id); }
   });
   child.once("exit", () => {
     worker = undefined;
@@ -76,6 +79,7 @@ function engine() {
       if (!owner.isDestroyed()) owner.send("chat:event", { id, type: "error", message });
     }
     clients.clear();
+    closeBrowserRuns();
     for (const compaction of compactions.values()) compaction.reject(new Error("The local chat process stopped. Try /compact again."));
     compactions.clear();
     for (const title of titles.values()) title.resolve(undefined);
@@ -111,7 +115,7 @@ function prepareImages(request: Record<string, unknown>) {
     }
 }
 function cancelOwned(owner: WebContents) {
-  for (const [id, client] of clients) if (client === owner) { worker?.postMessage({ id, type: "cancel" }); recordCancel(id); clients.delete(id); }
+  for (const [id, client] of clients) if (client === owner) { worker?.postMessage({ id, type: "cancel" }); recordCancel(id); clients.delete(id); endBrowserRun(id); }
   for (const [id, compaction] of compactions)
     if (compaction.owner === owner) { worker?.postMessage({ id, type: "cancel" }); compaction.reject(new Error("Cancelled")); compactions.delete(id); }
   for (const [id, title] of titles)
@@ -198,8 +202,9 @@ else {
           prepareImages(request);
           recordStart(id, request);
         }
+        bindBrowserRun(id, event.sender, request);
         engine().postMessage({ id, type: "chat", body: JSON.stringify(request) });
-      } catch (error) { clients.delete(id); throw error; }
+      } catch (error) { clients.delete(id); endBrowserRun(id); throw error; }
     });
     // /compact for a runtime model: the worker summarizes with the chat's own model and returns the summary.
     ipcMain.handle("chat:compact", async (event, body: string) => {
@@ -252,7 +257,7 @@ else {
     ipcMain.on("chat:cancel", (event, id: string) => {
       trusted(event);
       if (clients.get(id) !== event.sender) return;
-      worker?.postMessage({ id, type: "cancel" }); recordCancel(id); clients.delete(id);
+      worker?.postMessage({ id, type: "cancel" }); recordCancel(id); clients.delete(id); endBrowserRun(id);
     });
     registerModelSettingsIPC(trusted, () => {
       if (clients.size || compactions.size) throw new Error("Stop active generations before changing runtime models.");
@@ -267,6 +272,7 @@ else {
     registerVoiceIPC(trusted, engine);
     registerExportIPC(trusted);
     registerTerminalIPC(trusted);
+    registerBrowserIPC(trusted);
     registerUpdatesIPC(trusted);
     await openWindow();
     app.on("activate", () => { if (BrowserWindow.getAllWindows().length === 0) void openWindow(); });
@@ -276,7 +282,7 @@ else {
   let quitting = false;
   app.on("before-quit", (event) => {
     const child = worker;
-    if ((!child && !terminalsRunning()) || quitting) return;
+    if ((!child && !terminalsRunning() && !browsersRunning()) || quitting) return;
     quitting = true;
     event.preventDefault();
     const chats = new Promise<void>((done) => {
@@ -285,7 +291,7 @@ else {
       child.once("exit", () => { clearTimeout(timer); done(); });
       child.postMessage({ type: "shutdown" });
     });
-    void Promise.all([chats, stopTerminals()]).then(() => app.quit());
+    void Promise.all([chats, stopTerminals(), closeBrowsers()]).then(() => app.quit());
   });
   app.on("window-all-closed", () => { if (process.platform !== "darwin") app.quit(); });
 }

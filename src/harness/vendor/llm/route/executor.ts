@@ -1,3 +1,4 @@
+import { CREDENTIAL_NAME_SOURCE as SENSITIVE_NAME_SOURCE } from "../../../../lib/credential-name";
 import { TransportPolicy } from "./network-policy"
 import { Cause, Context, Effect, Layer, Random } from "effect"
 import {
@@ -46,8 +47,6 @@ const REDACTED = "<redacted>"
 // names like `Authorization` / `X-API-Key`) and as the body-field alternation
 // list. `SHORT_QUERY_NAME` covers anchored short keys like `?key=…` / `?sig=…`
 // that are too generic to redact substring-style without false positives.
-const SENSITIVE_NAME_SOURCE =
-  "authorization|api[-_]?key|access[-_]?token|refresh[-_]?token|id[-_]?token|token|secret|credential|signature|x-amz-signature"
 const SENSITIVE_NAME = new RegExp(SENSITIVE_NAME_SOURCE, "i")
 const SHORT_QUERY_NAME = /^(key|sig)$/i
 const SENSITIVE_BODY_FIELD = new RegExp(`(?:${SENSITIVE_NAME_SOURCE}|key)`, "i")

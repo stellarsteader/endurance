@@ -5,6 +5,8 @@
  * file whole, one with a small window reads it in parts, told where to continue. File access goes through
  * Workspace, which enforces the project's folder permissions.
  */
+import { BROWSER_SPECS, BROWSER_WORDING } from "../browser/commands";
+import { BROWSER_TOOLS, isBrowserTool, type BrowserTool } from "../browser/types";
 import type { UIMessageStreamWriter } from "ai";
 import { AccessDenied, MAX_DELETE, type Workspace } from "./workspace-tools";
 import { webFetch, webSearch } from "./web";
@@ -17,8 +19,8 @@ import { sandboxed, shellName } from "./shell";
 import { documentFormat, MAX_DOCUMENT } from "../lib/attachments";
 import type { AppUIMessage, CotKind } from "../lib/types";
 
-export type ToolName = "list_files" | "search_files" | "read_files" | "edit" | "write" | "delete" | "run_shell" | "web_search" | "web_fetch" | "read_document" | "search_document" | "update_todos" | "propose_plan" | "ask_user" | "use_skill" | "delegate_task";
-export const TOOL_NAMES: readonly ToolName[] = ["list_files", "search_files", "read_files", "edit", "write", "delete", "run_shell", "web_search", "web_fetch", "read_document", "search_document", "update_todos", "propose_plan", "ask_user", "use_skill", "delegate_task"];
+export type ToolName = BrowserTool | "list_files" | "search_files" | "read_files" | "edit" | "write" | "delete" | "run_shell" | "web_search" | "web_fetch" | "read_document" | "search_document" | "update_todos" | "propose_plan" | "ask_user" | "use_skill" | "delegate_task";
+export const TOOL_NAMES: readonly ToolName[] = ["list_files", "search_files", "read_files", "edit", "write", "delete", "run_shell", "web_search", "web_fetch", "read_document", "search_document", "update_todos", "propose_plan", "ask_user", "use_skill", "delegate_task", ...BROWSER_TOOLS];
 export const isTool = (value: unknown): value is ToolName => TOOL_NAMES.includes(value as ToolName);
 /** Subagents one delegate_task call may start. */
 export const MAX_SUBAGENTS = 3;
@@ -41,6 +43,7 @@ const RESULT_CHARS = 800;
 const LEAST_SHARE = 200;
 
 const SPECS: Record<ToolName, { description: string; parameters: object }> = {
+  ...BROWSER_SPECS,
   list_files: { description: "List a folder in the project.", parameters: object({ path: text(PATH) }, ["path"]) },
   search_files: {
     description: "Find project files by name or contents. Use a few words or code names; files with more of them come first. It searches the project only, not the internet.",
@@ -357,7 +360,7 @@ export function mergeTodos(current: readonly TodoArg[] | undefined, update: read
 }
 
 /** How each tool appears in the trace: its kind, and its verb while running, once done, and when it failed. */
-const TRACE: Record<ToolName, { kind: CotKind; verbs: readonly [active: string, done: string, failed: string] }> = {
+const TRACE: Record<Exclude<ToolName, BrowserTool>, { kind: CotKind; verbs: readonly [active: string, done: string, failed: string] }> = {
   list_files: { kind: "list", verbs: ["Looking in", "Looked in", "look in"] },
   search_files: { kind: "search", verbs: ["Searching for", "Searched for", "search for"] },
   read_files: { kind: "read", verbs: ["Reading", "Read", "read"] },
@@ -395,10 +398,14 @@ function subject(name: ToolName, args: Args) {
   return args.path || "a file";
 }
 
-export const kindOf = (name: ToolName) => TRACE[name].kind;
+export const kindOf = (name: ToolName): CotKind => isBrowserTool(name) ? "page" : TRACE[name].kind;
 
 /** The trace's words for a call. */
 export function wording(name: ToolName, args: Args) {
+  if (isBrowserTool(name)) {
+    const [active, done, failed] = BROWSER_WORDING[name];
+    return { active, done, failed: `Couldn't ${failed}` };
+  }
   const [active, done, failed] = TRACE[name].verbs;
   const what = subject(name, args);
   return { active: `${active} ${what}`, done: `${done} ${what}`, failed: `Couldn't ${failed} ${what}` };
@@ -474,6 +481,7 @@ function documentResult(context: ToolContext, path: string, format: string, text
 export interface Outcome {
   /** What goes back to the model. */
   text: string;
+  image?: { mediaType: string; data: string };
   /** Short names for the trace. */
   files?: string[];
   /** Files a read showed from first line to last, which a write may then replace (agent seesFile). */
@@ -611,7 +619,7 @@ export async function runTool(context: ToolContext, name: ToolName, args: Args):
       const end = Math.min(page.text.length, start + Math.max(200, size - header.length - 120));
       const where = start > 0 || end < page.text.length ? ` (characters ${start}–${end} of ${page.text.length})` : "";
       const more = end < page.text.length ? `\n… more below. Fetch again with start ${end} to continue.` : "";
-      return { text: `${header}${where}\n${fromWeb(page.text.slice(start, end))}${more}`, files: [domain(page.url)] };
+      return { text: `${header}${where}\n${fromWeb(page.text.slice(start, end), new URL(page.url).hostname)}${more}`, files: [domain(page.url)] };
     }
     if (name === "update_todos") {
       // One list per reply, replaced in place each time; the result repeats it so the model sees where it is.
