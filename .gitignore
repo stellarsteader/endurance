@@ -35,6 +35,10 @@ yarn-error.log*
 # env files (can opt-in for committing if needed)
 .env*
 
+# signing keys
+*.p8
+*.p12
+
 # typescript
 *.tsbuildinfo
 

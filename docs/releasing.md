@@ -29,7 +29,7 @@ To create them, with a paid Apple Developer Program membership:
 
 1. In Xcode, open **Settings → Accounts → Manage Certificates → + → Developer ID Application**. Only the account holder can create one.
 2. In Keychain Access, under **My Certificates**, export "Developer ID Application: …" as a `.p12` with a password.
-3. In App Store Connect, open **Users and Access → Integrations → Team Keys** and create a key with **App Manager** access. The `.p8` file downloads only once.
+3. In App Store Connect, open **Users and Access → Integrations → Team Keys** and create a key with **Developer** access. The `.p8` file downloads only once.
 4. Set the secrets. Commands without input ask for the value.
 
 ```sh
