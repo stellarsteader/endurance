@@ -41,10 +41,8 @@ const config: Configuration = {
     category: "public.app-category.productivity",
     icon: "resources/icons/icon.icns",
     // The dmg is for first installs. The zip is what macOS's updater (Squirrel.Mac) installs from.
-    target: [
-      { target: "dmg", arch: ["arm64", "x64"] },
-      { target: "zip", arch: ["arm64", "x64"] },
-    ],
+    // No architecture here: one listed on a target is built even when the command asks for another.
+    target: ["dmg", "zip"],
     darkModeSupport: true,
     // Unsigned unless a command passes an identity: package:mac:local and release.yml do.
     identity: null,
