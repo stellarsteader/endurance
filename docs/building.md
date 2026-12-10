@@ -42,7 +42,7 @@ These builds are for your own Mac. Copies for other people come from the [releas
 
 `npm run dev` keeps its data in an `Endurance Dev` folder beside the app's data folder. Its history key is protected by the system's secure storage, separately from the app's.
 
-- **macOS.** The key is "Endurance Dev Safe Storage" in the Keychain. The Keychain asks for the key until you choose **Always Allow**, and asks again after the repository moves or Electron is reinstalled.
+- **macOS.** The key is "Endurance Dev Safe Storage" in the Keychain. The Keychain asks for the key until you choose **Always Allow**, and asks again after the repository moves or Electron is reinstalled. The development app appears as "Endurance Dev" in the Dock.
 - **Windows.** The key is protected for your Windows account, and nothing asks.
 - **Linux.** The key is kept in the Secret Service keyring, such as GNOME Keyring or KWallet. The keyring may ask you to unlock it.
 
