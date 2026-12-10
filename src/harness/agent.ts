@@ -1610,8 +1610,9 @@ export async function agentResponse(request: Request) {
   const chatId = typeof raw.id === "string" ? raw.id : "";
   for (const [key, value] of paused) if (value.expires < Date.now()) paused.delete(key);
   const response = approvalResponse(raw.messages);
-  const resumed = response ? paused.get(response.toolCallId) : undefined;
-  if (response) paused.delete(response.toolCallId);
+  const waiting = response ? paused.get(response.toolCallId) : undefined;
+  const resumed = waiting?.run.chatId === chatId ? waiting : undefined;
+  if (response && resumed) paused.delete(response.toolCallId);
   // What runs without asking is what this request says, so a removed rule asks again; an Always allow answered in
   // this request holds for the rest of it too.
   const allowed = allowedOf(raw.allowed);
