@@ -1,3 +1,4 @@
+import { installBrowserBridge } from "./browser-preload";
 import { contextBridge, ipcRenderer } from "electron";
 import { installModelSettingsBridge } from "./model-settings-preload";
 import { installWorkspaceBridge } from "./workspace-preload";
@@ -58,4 +59,5 @@ installWorkspaceBridge();
 installHistoryBridge();
 installVoiceBridge();
 installTerminalBridge();
+installBrowserBridge();
 installUpdatesBridge();

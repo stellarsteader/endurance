@@ -464,6 +464,12 @@ export class Workspace {
     return this.resolve(raw);
   }
 
+  async uploadPath(input: string) {
+    const { resolved, shown } = await this.check(input, "read");
+    if (!(await fs.stat(resolved)).isFile()) throw new AccessDenied("Choose a project file to upload.", shown);
+    return resolved;
+  }
+
   /** `contents` is false only for listing, which shows names inside a secrets folder but nothing in them. */
   private async check(input: string, need: "read" | "write", contents = true) {
     const absolute = await this.locate(input);

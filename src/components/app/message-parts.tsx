@@ -957,6 +957,8 @@ const TOOL_TITLES: Record<string, string> = {
   web_search: "Web search",
   web_access: "Web access",
   fetch_access: "Open pages",
+  browser_access: "Open pages",
+  browser_sensitive: "Control the page",
 };
 
 function textOf(output: unknown, key: string) {
@@ -1030,8 +1032,9 @@ function ToolBlock({ part, live, expired }: { part: ToolPartLike; live: boolean;
   const running = live && (part.state === "input-streaming" || part.state === "input-available" || (name === "run_shell" && part.state === "output-available" && Boolean((part.output as ShellOutput | undefined)?.running)));
 
   const web = name === "web_access";
-  // A fetch of an address the model wrote asks once per site in a chat (harness/agent fetchNeedsApproval).
-  const site = name === "fetch_access" ? (part.input as { host?: string; url?: string } | undefined) : undefined;
+  const browserSite = name === "browser_access";
+  const site = name === "fetch_access" || browserSite ? (part.input as { host?: string; url?: string } | undefined) : undefined;
+  const sensitive = name === "browser_sensitive" ? (part.input as { host?: string; action?: string } | undefined) : undefined;
   // What Always allow remembers for a command (lib/command-key): each part's key. A command with none always asks, as
   // every command does on Windows, where commands run without a sandbox.
   const platform = typeof window === "undefined" ? undefined : window.endurance?.platform;
@@ -1075,13 +1078,15 @@ function ToolBlock({ part, live, expired }: { part: ToolPartLike; live: boolean;
   let icon = <TerminalSquareIcon />;
   if (name === "read_file") icon = <BookOpenIcon />;
   if (name === "grep" || name === "web_search") icon = <SearchIcon />;
-  if (web || site) icon = <GlobeIcon />;
+  if (web || site || sensitive) icon = <GlobeIcon />;
 
   const purpose = web ? (part.input as { purpose?: string } | undefined)?.purpose : undefined;
   const label = command ? (
     <span className="font-mono text-[12px] leading-[1.35]">{command}</span>
   ) : site ? (
     `Open pages on ${site.host ?? "a site"}`
+  ) : sensitive ? (
+    `${sensitive.action ?? title} on ${sensitive.host ?? "the page"}`
   ) : web ? (
     purpose ?? title
   ) : running ? (
@@ -1096,7 +1101,7 @@ function ToolBlock({ part, live, expired }: { part: ToolPartLike; live: boolean;
       ? shellDetail(ran, asking, unknown, lapsed)
       : (web || site) && part.state === "output-available"
         ? "Allowed"
-        : (web || site) && asking
+        : (web || site || sensitive) && asking
           ? "Needs approval"
           : lapsed
             ? "Expired"
@@ -1117,7 +1122,11 @@ function ToolBlock({ part, live, expired }: { part: ToolPartLike; live: boolean;
       {asking && (
         <div className="flex flex-col gap-2 py-1">
           <p className="text-[13px] leading-[1.4]">
-            {site ? (
+            {sensitive ? (
+              "This action needs your approval each time."
+            ) : browserSite ? (
+              "If you allow it, the agent can open and use pages on this site for the rest of the chat."
+            ) : site ? (
               `This sends a page address to ${site.host ?? "the site"}. An address can carry what the agent has read. If you allow it, the agent can open pages on this site for the rest of the chat.`
             ) : web ? (
               elsewhere

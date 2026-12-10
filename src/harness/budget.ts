@@ -66,6 +66,8 @@ export function messageTokens(message: Message) {
     if (part.type === "text") return total + estimateText(part.text);
     if (part.type === "media") return total + IMAGE_TOKENS;
     if (part.type === "reasoning") return total + estimateText(part.text);
+    if (part.type === "tool-result" && part.result.type === "content") return total + estimateText(part.name) + part.result.value.reduce(
+      (size, item) => size + (item.type === "text" ? estimateText(item.text) : item.type === "file" && item.mime.startsWith("image/") ? IMAGE_TOKENS : estimateText(JSON.stringify(item))), 0);
     return total + estimateText(JSON.stringify(part));
   }, 4);
 }

@@ -1,3 +1,5 @@
+import { browserWorker } from "../src/harness/browser";
+import type { BrowserAnswer } from "../src/browser/bridge";
 import { chatResponse, compactChat } from "../src/harness/chat";
 import { titleChat } from "../src/harness/title";
 import { agentResponse, usesAgent } from "../src/harness/agent";
@@ -10,6 +12,7 @@ import { transcribeJob } from "../src/harness/transcribe";
 import type { TranscribeEvent } from "../src/lib/voice-api";
 import { fileUndoWorker } from "../src/harness/restore";
 
+const browser = browserWorker((message) => process.parentPort.postMessage(message));
 const active = new Map<string, AbortController>();
 const send = (event: ChatEvent | CompactEvent | TitleEvent | AttachmentAsk | TranscribeEvent) => process.parentPort.postMessage(event);
 
@@ -35,7 +38,8 @@ const fileUndo = fileUndoWorker((message) => process.parentPort.postMessage(mess
 
 process.on("SIGTERM", () => { stopAllShells(); process.exit(0); });
 
-process.parentPort.on("message", async ({ data }: { data: { id: string; type: string; body?: string; ids?: string[] } | AttachmentAnswer }) => {
+process.parentPort.on("message", async ({ data }: { data: { id: string; type: string; body?: string; ids?: string[] } | AttachmentAnswer | BrowserAnswer }) => {
+  if (data.type === "browser:answer") { browser.answer(data as BrowserAnswer); return; }
   if (data.type === "attachment") { const answer = data as AttachmentAnswer; asked.get(answer.request)?.(answer); asked.delete(answer.request); return; }
   if (fileUndo.handle(data)) return;
   // These two carry no chat ID.
@@ -79,24 +83,26 @@ process.parentPort.on("message", async ({ data }: { data: { id: string; type: st
   if (data.type !== "chat" || active.has(data.id)) return;
   const controller = new AbortController();
   active.set(data.id, controller);
-  try {
-    const body = JSON.parse(data.body ?? "{}");
-    const request = new Request("http://localhost/api/chat", { method: "POST", body: JSON.stringify(body), signal: controller.signal });
-    // A chat with no model from a connected runtime is refused by validate(), with what to do.
-    // An interrupted text reply goes on in place (src/harness/resume); everything else answers anew.
-    const response = body.resume ? await resumeResponse(request) : usesAgent(body) ? await agentResponse(request) : await chatResponse(request);
-    send({ id: data.id, type: "headers", status: response.status, headers: Object.fromEntries(response.headers) });
-    const reader = response.body?.getReader();
-    const decoder = new TextDecoder();
-    if (reader) while (true) {
-      const part = await reader.read();
-      if (part.done) break;
-      send({ id: data.id, type: "chunk", chunk: decoder.decode(part.value, { stream: true }) });
-    }
-    const last = decoder.decode();
-    if (last) send({ id: data.id, type: "chunk", chunk: last });
-    send({ id: data.id, type: "done" });
-  } catch (error) {
-    send({ id: data.id, type: "error", message: controller.signal.aborted ? "Cancelled" : error instanceof Error ? error.message : "Chat failed" });
-  } finally { active.delete(data.id); }
+  return browser.run(data.id, async () => {
+    try {
+      const body = JSON.parse(data.body ?? "{}");
+      const request = new Request("http://localhost/api/chat", { method: "POST", body: JSON.stringify(body), signal: controller.signal });
+      // A chat with no model from a connected runtime is refused by validate(), with what to do.
+      // An interrupted text reply goes on in place (src/harness/resume); everything else answers anew.
+      const response = body.resume ? await resumeResponse(request) : usesAgent(body) ? await agentResponse(request) : await chatResponse(request);
+      send({ id: data.id, type: "headers", status: response.status, headers: Object.fromEntries(response.headers) });
+      const reader = response.body?.getReader();
+      const decoder = new TextDecoder();
+      if (reader) while (true) {
+        const part = await reader.read();
+        if (part.done) break;
+        send({ id: data.id, type: "chunk", chunk: decoder.decode(part.value, { stream: true }) });
+      }
+      const last = decoder.decode();
+      if (last) send({ id: data.id, type: "chunk", chunk: last });
+      send({ id: data.id, type: "done" });
+    } catch (error) {
+      send({ id: data.id, type: "error", message: controller.signal.aborted ? "Cancelled" : error instanceof Error ? error.message : "Chat failed" });
+    } finally { active.delete(data.id); }
+  });
 });
