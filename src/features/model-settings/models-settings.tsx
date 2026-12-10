@@ -1,3 +1,4 @@
+import { abilitiesOf } from "../../model-server/abilities";
 import { useEffect, useRef, useState } from "react";
 import { SettingsIcon } from "lucide-react";
 import { Button } from "../../components/ui/button";
@@ -14,7 +15,6 @@ import { connectionKey, decorateModel, preferencesFor, recordReportedMemory, sav
 import { featureModels, readingModels, saveFeatureModels } from "./feature-models";
 import { ManagedServer } from "./managed-server";
 import { RuntimeTitle } from "./runtime-title";
-import type { ManagerInfo } from "./manager-client";
 import { usePreferenceRevision } from "./use-chat-models";
 import type { RuntimeModelDetails } from "./types";
 import { draftOf, invalidFields, SamplingFields, setsOf, type SamplingDraft } from "./sampling-fields";
@@ -141,7 +141,7 @@ function ModelEditor({
   const vision = reported ? Boolean(details?.capabilities.includes("vision") || model.capabilities.includes("vision")) : visionSet;
   // Ollama and LM Studio describe their models, so missing capabilities there mean this model's lookup failed.
   const capabilitySource =
-    runtime === "ollama" || runtime === "lmstudio"
+    abilitiesOf(runtime).reportsCapabilities
       ? `${runtimeName(runtime)} didn't return capabilities for this model`
       : `${runtimeName(runtime)} doesn't expose model capabilities`;
   // Template runtimes pass the switch to the model's chat template; the person can name the variable it reads.
@@ -533,23 +533,8 @@ export function ModelsSettings() {
     .filter((result) => !result.error)
     .flatMap((result) => {
       const connection = connections.find((item) => item.id === result.connectionId);
-      return connection ? [{ connection, models: result.models }] : [];
+      return connection ? [{ connection, models: result.models, management: result.management }] : [];
     });
-
-  // A self-hosted vLLM server may be the Endurance manager (server/), which runs its models from here.
-  const [managers, setManagers] = useState<Record<string, ManagerInfo | null>>({});
-  const owned = connected.filter(({ connection }) => connection.kind === "vllm" && connection.selfHosted).map(({ connection }) => connection.id);
-  useEffect(() => {
-    let cancelled = false;
-    for (const id of owned)
-      void window.enduranceModels?.manager
-        .info({ connectionId: id })
-        .catch(() => undefined)
-        .then((info) => !cancelled && setManagers((current) => (current[id] === (info ?? null) ? current : { ...current, [id]: info ?? null })));
-    return () => {
-      cancelled = true;
-    };
-  }, [owned.join("|")]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // A finished download opens its settings so it can be named and sized right away.
   useEffect(() => {
@@ -579,13 +564,14 @@ export function ModelsSettings() {
         ) : (
           <div className="flex flex-col gap-7">
             <ReadingModel />
-            {connected.map(({ connection, models }) => {
-              const managed = managers[connection.id];
-              if (managed) return <ManagedServer connection={connection} info={managed} key={connection.id} />;
+            {connected.map(({ connection, models, management }) => {
+              if (connection.selfHosted && management?.status === "managed")
+                return <ManagedServer connection={connection} info={management.info} key={connection.id} />;
               return (
                 // The runtime names its models' group; its address and refresh are in Connections.
                 <section aria-label={`${connection.label} models`} key={connection.id}>
                   <RuntimeTitle label={connection.label} />
+                  {connection.selfHosted && management?.status === "unknown" && <p className="mb-2 text-xs text-muted-foreground">Could not check model management for this server.</p>}
                   <div className="divide-y overflow-hidden rounded-[12px] border bg-card">
                   {models.map((model) => {
                     const id = connectionKey(connection, model.runtimeModelId ?? model.name);

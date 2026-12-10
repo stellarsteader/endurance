@@ -8,6 +8,7 @@ import { toast } from "sonner";
 import { Button } from "../../components/ui/button";
 import { ipcMessage } from "../../lib/desktop";
 import { useStore } from "../../lib/store";
+import { abilitiesOf } from "../../model-server/abilities";
 import { cn } from "../../lib/utils";
 import { downloadProgress, statusLine, type DownloadEntry } from "./download-progress";
 import type { DownloadDisplay, HFDownloadRequest, ModelDownload, OllamaPullRequest } from "./types";
@@ -139,7 +140,7 @@ export function DownloadProgress({ entry }: { entry: DownloadEntry }) {
         <ProgressBar className="flex-1" label={`${entry.label} download progress`} list={[entry]} />
         <Button className="-my-1 h-7 shrink-0 rounded-[6px] text-[12px]" onClick={() => cancelDownload(entry.id)} type="button" variant="ghost">
           {/* LM Studio has no cancel endpoint; it may keep downloading after we stop watching. */}
-          {entry.runtime === "lmstudio" ? "Stop tracking" : "Cancel"}
+          {abilitiesOf(entry.runtime).cancelDownload ? "Cancel" : "Stop tracking"}
         </Button>
       </div>
       <p className="text-[12px] leading-[1.35] text-muted-foreground tabular-nums" role="status">

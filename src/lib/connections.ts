@@ -44,7 +44,6 @@ export type ServerHosting = "self-hosted" | "third-party";
 export const isHosting = (value: unknown): value is ServerHosting => value === "self-hosted" || value === "third-party";
 export const hostingOf = (connection: Pick<Connection, "hosting">): ServerHosting => connection.hosting ?? "self-hosted";
 /** The runtimes this build supports fully; the others work through the shared OpenAI-compatible path. */
-export const SUPPORTED_RUNTIMES: readonly RuntimeId[] = ["ollama", "vllm"];
 
 /** What the renderer sees: never a key, header value or signed query, only that they exist. */
 export interface ConnectionView extends Connection {

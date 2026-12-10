@@ -16,11 +16,12 @@
  *
  * Which chat a call belongs to and what kind it is travel with it (runAs), so no signature carries them.
  */
+import { abilitiesOf } from "../model-server/abilities";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { parseMetrics } from "./server-info";
 import { endpoint, headers, runtimeUrl, serverRoot } from "./runtime";
 import { capOf, forget, identity, loadedModels, measure, remember, remembered, sameModel } from "./ollama-parallel";
-import type { RuntimeConnection } from "../lib/models";
+import { isRuntimeId, type RuntimeConnection } from "../lib/models";
 
 /** title: a chat's name, written by its own model after the first reply. Nothing waits on it, so it goes last. */
 export type CallKind = "chat" | "subagent" | "title";
@@ -206,8 +207,12 @@ export interface SlotTarget {
   model?: string;
 }
 
+function slotAbilities(target: SlotTarget) {
+  return abilitiesOf(isRuntimeId(target.runtime) ? target.runtime : "openai", target.connection.managed);
+}
+
 function queueFor(target: SlotTarget): Queue | undefined {
-  if (target.runtime === "ollama" && target.model) {
+  if (slotAbilities(target).measuresParallel && target.model) {
     // Ollama serves requests in parallel per model, as many as OLLAMA_NUM_PARALLEL and the model allow, and
     // never more than the connection's cap here.
     const key = `${origin(target.connection)}|${target.model}`;
@@ -262,7 +267,7 @@ async function waitingOn(connection: RuntimeConnection, model?: string) {
 
 /** On a busy vLLM server, a subagent waits for its queue to empty, briefly. */
 async function holdBack(target: SlotTarget, call: CallContext | undefined, signal: AbortSignal) {
-  if (target.runtime !== "vllm" || rank(call) < 2) return;
+  if (!slotAbilities(target).queueDepth || rank(call) < 2) return;
   const until = Date.now() + HOLD_MS;
   while (Date.now() < until && !signal.aborted && (await waitingOn(target.connection, target.model)) > 0) await new Promise((resolve) => setTimeout(resolve, LOOK_MS));
 }
@@ -283,7 +288,7 @@ const shortName = (model: string) => model.replace(/:latest$/, "");
 export function watchOllamaWait(target: SlotTarget): () => void {
   const call = currentCall();
   const model = target.model;
-  if (target.runtime !== "ollama" || !model || (!call?.wait && !call?.swapped)) return () => {};
+  if (!slotAbilities(target).measuresParallel || !model || (!call?.wait && !call?.swapped)) return () => {};
   const server = origin(target.connection);
   let stopped = false;
   let blocker: string | undefined;

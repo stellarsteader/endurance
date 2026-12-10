@@ -1,5 +1,6 @@
 "use client";
 
+import { BrowserPanel } from "./browser-panel";
 import { DiffView } from "./diff-view";
 import { FileTree, FileTreeFile, FileTreeFolder } from "@/components/ai-elements/file-tree";
 import {
@@ -23,6 +24,7 @@ import {
   CircleDashedIcon,
   CircleDotIcon,
   FileDiffIcon,
+  GlobeIcon,
   ListChecksIcon,
   SquareTerminalIcon,
 } from "lucide-react";
@@ -201,7 +203,7 @@ function ChangesTab({ ws }: { ws: WorkspaceData }) {
 /** The Terminal tab's view, kept while the tab is switched away from. */
 let terminalView: "agent" | "shell" = "agent";
 
-/** The agent's commands (Agent) beside the person's own shell (Shell, user-terminal), which is shown on macOS only. */
+/** The agent's commands (Agent) beside the person's own shell (Shell, user-terminal). */
 function TerminalTab({ ws }: { ws: WorkspaceData }) {
   const [view, setView] = useState(terminalView);
   if (!terminalApi()) return <AgentLog ws={ws} />;
@@ -275,6 +277,7 @@ const TABS: { id: WorkspaceTab; label: string; icon: typeof BotIcon }[] = [
   { id: "tasks", label: "Tasks", icon: ListChecksIcon },
   { id: "changes", label: "Changes", icon: FileDiffIcon },
   { id: "terminal", label: "Terminal", icon: SquareTerminalIcon },
+  { id: "browser", label: "Browser", icon: GlobeIcon },
 ];
 
 export function WorkspaceTabList() {
@@ -303,7 +306,7 @@ export function WorkspaceTabList() {
   );
 }
 
-export function WorkspacePanel() {
+export function WorkspacePanel({ browserChatId }: { browserChatId: string }) {
   const { agentId, chat, busy } = useSession();
   const ws = useMemo(() => deriveWorkspace(chat.messages, busy), [chat.messages, busy]);
 
@@ -328,6 +331,9 @@ export function WorkspacePanel() {
       </TabsContent>
       <TabsContent className="h-full" value="terminal">
         <TerminalTab ws={ws} />
+      </TabsContent>
+      <TabsContent className="h-full" value="browser">
+        <BrowserPanel id={browserChatId} key={browserChatId} />
       </TabsContent>
     </div>
   );

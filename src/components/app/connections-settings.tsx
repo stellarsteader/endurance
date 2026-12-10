@@ -1,5 +1,6 @@
 "use client";
 
+import { abilitiesOf } from "@/model-server/abilities";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -831,7 +832,7 @@ function ConnectionRow({
         </button>
       </div>
       {/* vLLM's load and setup hints only for a server that confirmed it is vLLM. */}
-      {connection.kind === "vllm" && connected && catalog?.identified === "vllm" && <ServerDetails connection={connection} />}
+      {connected && (catalog?.management?.status === "managed" || (abilitiesOf(connection.kind).metrics && catalog?.identified && catalog.identified !== "unknown" && abilitiesOf(catalog.identified).metrics)) && <ServerDetails connection={connection} />}
       {connection.builtin && (
         <Collapse open={setupOpen}>
           <div id={setupId}>
@@ -978,7 +979,7 @@ function ConnectionRow({
                       Signed address: {saved.queryNames!.join(", ")} saved in Keychain and added to each request to this server.
                     </p>
                   )}
-                  {connection.kind === "ollama" && (
+                  {abilitiesOf(connection.kind).measuresParallel && (
                     <div className="space-y-px">
                       <Row hint="Concurrent requests per model, each with its own KV cache" label="Requests at once">
                         <CountField fallback="1" onChange={(value) => edit(() => setConcurrency(value))} value={concurrency} />
@@ -986,7 +987,7 @@ function ConnectionRow({
                       <OllamaCapNote address={address} cap={concurrency || 1} connectionId={connection.id} savedCap={connection.concurrency || 1} />
                     </div>
                   )}
-                  {connection.kind !== "ollama" && (
+                  {!abilitiesOf(connection.kind).measuresParallel && (
                     <Row
                       hint="Concurrent requests, with the rest queued in Endurance"
                       label="Requests at once"

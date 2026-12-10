@@ -9,11 +9,11 @@ import { createContext, Fragment, useCallback, useContext, useEffect, useState, 
 const COPY: Record<Extract<VaultStatus, { status: "locked" }>["reason"], { title: string; body: string }> = {
   unreadable: {
     title: "Your history is locked",
-    body: "Endurance couldn't get the key that opens your chats from the system keychain. If you denied a keychain prompt, try again and allow it.",
+    body: "Endurance couldn't get the key that opens your chats from the system's secure storage. If the system asked for access and you denied it, try again and allow it.",
   },
   keystore: {
-    title: "No keychain to protect your history",
-    body: "Endurance keeps chats encrypted with a key held by the system keychain, and none is available. On Linux, install and unlock a keyring such as GNOME Keyring or KWallet, then try again.",
+    title: "No secure storage for your history",
+    body: "Endurance keeps chats encrypted with a key held in the system's secure storage, and none is available. On Linux, install and unlock a keyring such as GNOME Keyring or KWallet, then try again.",
   },
   missing: {
     title: "Your history can't be opened",
@@ -107,8 +107,8 @@ function LockedHistory({ status, onOpen }: { status: Extract<VaultStatus, { stat
           <section className="divide-y rounded-[12px] border bg-card">
             {status.reason !== "missing" && (
               <div className="flex items-center gap-6 p-3">
-                <div className="min-w-0 flex-1 text-[13px] leading-[1.4]">Ask the keychain again</div>
-                <Button disabled={busy} onClick={() => act(() => history.retryVault(), "The keychain still didn't open your history.")} size="sm" variant="outline">
+                <div className="min-w-0 flex-1 text-[13px] leading-[1.4]">Ask the system's secure storage again</div>
+                <Button disabled={busy} onClick={() => act(() => history.retryVault(), "Secure storage still didn't give Endurance its key.")} size="sm" variant="outline">
                   Try again
                 </Button>
               </div>

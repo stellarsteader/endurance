@@ -97,10 +97,18 @@ function slashCommands(runtime: boolean): MenuItem[] {
   ];
 }
 
+/** Windows runs commands without a sandbox, so every command asks outside Full access (needsApproval in src/harness/shell.ts). */
+const unsandboxed = typeof window !== "undefined" && window.endurance?.platform === "win32";
+
 /** What the agent asks first in each mode: going online (src/harness/agent.ts) and shell commands (needsApproval in src/harness/shell.ts). */
 export const APPROVALS: { id: Approval; label: string; hint: string; icon: typeof HandIcon; danger?: boolean }[] = [
   { id: "ask", label: "Ask for approval", hint: "Asks before running a command or going online", icon: HandIcon },
-  { id: "auto", label: "Approve for me", hint: "Goes online and runs reads, tests and builds without asking. Asks before other commands.", icon: ShieldCheckIcon },
+  {
+    id: "auto",
+    label: "Approve for me",
+    hint: unsandboxed ? "Goes online without asking. Asks before every command." : "Goes online and runs reads, tests and builds without asking. Asks before other commands.",
+    icon: ShieldCheckIcon,
+  },
   { id: "full", label: "Full access", hint: "Runs any command and goes online without asking", icon: ShieldAlertIcon, danger: true },
 ];
 
@@ -153,11 +161,19 @@ function PermissionsMenu() {
             </DropdownMenuRadioItem>
           ))}
         </DropdownMenuRadioGroup>
-        <p className="px-2 pt-1 pb-1.5 text-[12px] leading-4 text-muted-foreground">
-          In every mode, files change only in Read &amp; write folders, and edits aren&apos;t asked about. Web search
-          needs Internet Access, and a command that goes online is asked about each time outside Full access. Plans and
-          questions always wait for you.
-        </p>
+        {unsandboxed ? (
+          <p className="px-2 pt-1 pb-1.5 text-[12px] leading-4 text-muted-foreground">
+            Commands run without a sandbox on Windows and can change any file you can. Each one is asked about outside
+            Full access. Edits change files only in Read &amp; write folders and aren&apos;t asked about. Web search needs
+            Internet Access. Plans and questions always wait for you.
+          </p>
+        ) : (
+          <p className="px-2 pt-1 pb-1.5 text-[12px] leading-4 text-muted-foreground">
+            In every mode, files change only in Read &amp; write folders, and edits aren&apos;t asked about. Web search
+            needs Internet Access, and a command that goes online is asked about each time outside Full access. Plans and
+            questions always wait for you.
+          </p>
+        )}
         <DropdownMenuSeparator className="my-1" />
         {/* For this chat: the agent proposes a plan and waits for it to be approved before it changes anything. */}
         <DropdownMenuItem

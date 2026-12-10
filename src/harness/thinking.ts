@@ -32,7 +32,7 @@ const variables = (knob: Knob | undefined, body: ChatRequest, on: boolean): Reco
 export async function thinkingRequest(body: ChatRequest, think: boolean, force = false): Promise<ThinkingRequest> {
   if (!body.reasoningSupported && !(force && !think)) return {};
   const profile = await modelProfile(body);
-  if (profile.runtime.thinking === "native") return body.reasoningSupported ? { providerOptions: reasoningOptions(body, think) } : {};
+  if (profile.server.thinking === "native") return body.reasoningSupported ? { providerOptions: reasoningOptions(body, think) } : {};
   if (profile.knob === null) return {};
   return { http: { body: { chat_template_kwargs: variables(profile.knob, body, think && !thinkingOff(body)) } } };
 }

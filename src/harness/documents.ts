@@ -18,6 +18,7 @@ import { estimateText } from "../lib/token-estimate";
 import { inputLimit, type Budget } from "./budget";
 import type { AppUIMessage } from "../lib/types";
 import { appNote, builtPart, quoteTags } from "./app-note";
+import { fromFile } from "./untrusted";
 
 /** Tokens per piece: an eighth of the window, at most this. */
 const MOST_PIECE = 4096;
@@ -51,6 +52,8 @@ export interface Document {
   piece: number;
   lines: number;
   tokens: number;
+  /** The text of a file or an attached document, which goes to the model in its tag (./untrusted); not a paste or a command's output. */
+  file?: boolean;
 }
 
 interface Block {
@@ -229,7 +232,10 @@ function standIn(document: Document, budget: Budget) {
   return [
     appNote(`${document.name} is too long to send whole (${document.lines} lines, about ${document.tokens} tokens), so it is document ${document.id} in ${document.pieces.length} pieces.${gaps ? " Read the pieces not shown here with read_document, and find where something is with search_document." : ""}\nPieces of ${document.id}:\n${list}`),
     // The pieces are the person's text, quoted here because the stand-in is kept as the app wrote it (app-note).
-    ...ordered.map((piece) => `--- ${document.id} piece #${piece.n} (lines ${piece.from}–${piece.to}) ---\n${quoteTags(piece.text)}`),
+    ...ordered.map((piece) => {
+      const text = `--- ${document.id} piece #${piece.n} (lines ${piece.from}–${piece.to}) ---\n${quoteTags(piece.text)}`;
+      return document.file ? fromFile(text) : text;
+    }),
   ].join("\n\n");
 }
 
@@ -268,6 +274,7 @@ export function documentize(messages: AppUIMessage[], budget: Budget): { message
       changed = true;
       const name = part.type === "file" ? (part.filename ?? "An attached file") : "The pasted text";
       const document = makeDocument(`D${documents.length + 1}`, name, text, budget.window);
+      if (part.type === "file") document.file = true;
       documents.push(document);
       return builtPart({ type: "text" as const, text: standIn(document, budget) });
     });

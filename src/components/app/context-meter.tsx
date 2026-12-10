@@ -294,7 +294,7 @@ export function ContextMeter() {
         {roomy ? ` This model takes up to ${formatContext(ceiling)} but runs with ${formatContext(max)} here.` : ""}
       </Notice>
     );
-  } else if (!known && model.runtime === "ollama") {
+  } else if (!known && model.runtime && windowStore(model.runtime) === "runtime") {
     // Ollama picks its default window from the server's memory; it is read when the model loads.
     notice = (
       <Notice action={<NoticeAction onClick={openModels}>Set a context length</NoticeAction>}>

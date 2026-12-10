@@ -1,16 +1,13 @@
 /**
- * App updates. The main process asks GitHub Releases for a newer version (electron-updater reads the release's
- * latest*.yml). Where the app can replace itself it downloads the new build and offers a restart: the Windows
- * installer and the Linux AppImage. Everywhere else it only says a version is out and opens its release page:
- * macOS until releases are signed with a Developer ID, because macOS refuses to install an unsigned update.
- * Pure, shared by the renderer and the main process.
+ * App updates from GitHub Releases. Where the app can replace itself it downloads and offers a restart. Elsewhere it
+ * links to the release page. Shared by the renderer and the main process.
  */
 
 /** "install": the app downloads the update and restarts into it. "notice": the person downloads it from the release page. */
 export type UpdateMode = "install" | "notice";
 
 export type UpdateState =
-  /** A development build. Only installed copies check for updates. */
+  /** A build with no update feed: development builds and `--dir` builds. */
   | { status: "off" }
   | { status: "idle" }
   | { status: "checking" }
@@ -34,6 +31,14 @@ export interface UpdatesAPI {
   install(): void;
   /** Opens the newest release's page in the browser. */
   openRelease(): void;
+  /** Whether a found update downloads without asking. Not available where the app cannot replace itself. */
+  autoDownload(): Promise<AutoDownload>;
+  setAutoDownload(on: boolean): Promise<AutoDownload>;
+}
+
+export interface AutoDownload {
+  available: boolean;
+  on: boolean;
 }
 declare global {
   interface Window {

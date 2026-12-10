@@ -1,14 +1,19 @@
+import { forgetBrowserChat } from "./browser-ipc";
+import { setBrowserLocalGrants, validBrowserChat } from "./browser-manager";
 /**
  * History IPC on the main thread. The history itself (database, attachments, the data key's use) is in the
  * history thread (./history-thread), so encrypting, key rotation and VACUUM never freeze the window; this side
  * opens the key with the system keychain (./vault-key), hands it to the thread, and forwards calls to it.
  */
-import { app, BrowserWindow, ipcMain } from "electron";
+import { app, BrowserWindow, dialog, ipcMain } from "electron";
 import type { IpcMainEvent, IpcMainInvokeEvent } from "electron";
+import { chmod, writeFile } from "node:fs/promises";
+import { EOL } from "node:os";
 import { join } from "node:path";
 import { Worker } from "node:worker_threads";
 import { HistoryStore } from "../src/history/store";
-import { keyOf } from "../src/history/vault";
+import { sitesIn } from "../src/browser/policy";
+import { keyOf, parseRecoveryKey } from "../src/history/vault";
 import type { ChatEvent } from "../src/lib/desktop";
 import type { HistorySettings, SessionInput } from "../src/lib/history-api";
 import type { HistoryMethods, HistoryProgress, HistoryResult } from "./history-thread";
@@ -216,17 +221,20 @@ export function registerHistoryIPC(trusted: (event: IpcMainInvokeEvent | IpcMain
     trusted(event);
     return history("listSessions");
   });
-  ipcMain.handle("history:messages", (event, id: string) => {
+  ipcMain.handle("history:messages", async (event, id: string) => {
     trusted(event);
-    return history("messages", id);
+    const messages = await history("messages", id);
+    if (validBrowserChat(id)) setBrowserLocalGrants(id, sitesIn(messages, true));
+    return messages;
   });
   ipcMain.handle("history:save-session", (event, session: SessionInput) => {
     trusted(event);
     return history("saveSession", session);
   });
-  ipcMain.handle("history:delete-session", (event, id: string) => {
+  ipcMain.handle("history:delete-session", async (event, id: string) => {
     trusted(event);
-    return history("deleteSession", id);
+    const [result] = await Promise.all([history("deleteSession", id), validBrowserChat(id) && forgetBrowserChat(id, event.sender)]);
+    return result;
   });
   ipcMain.handle("history:requests", (event) => {
     trusted(event);
@@ -266,6 +274,20 @@ export function registerHistoryIPC(trusted: (event: IpcMainInvokeEvent | IpcMain
     trusted(event);
     await open();
     return newRecoveryKey();
+  });
+  // The key is shown once and not kept here, so the window hands it back. Only a well-formed key is written.
+  ipcMain.handle("vault:save-recovery-key", async (event, recoveryKey: unknown) => {
+    trusted(event);
+    if (typeof recoveryKey !== "string" || recoveryKey.length > 200 || !parseRecoveryKey(recoveryKey)) throw new Error("Invalid recovery key");
+    const window = BrowserWindow.fromWebContents(event.sender);
+    const options = { defaultPath: join(app.getPath("downloads"), "Endurance recovery key.txt"), filters: [{ name: "Text", extensions: ["txt"] }] };
+    const chosen = window ? await dialog.showSaveDialog(window, options) : await dialog.showSaveDialog(options);
+    if (chosen.canceled || !chosen.filePath) return "canceled";
+    const text = ["Endurance recovery key", "", recoveryKey.trim(), "", "Endurance asks for this key if it can't open your chats when it starts.", ""].join(EOL);
+    await writeFile(chosen.filePath, text, { encoding: "utf8", mode: 0o600 });
+    // The mode above applies only to a new file; one saved over keeps its own until set here. Windows ignores both.
+    await chmod(chosen.filePath, 0o600);
+    return "saved";
   });
   ipcMain.handle("vault:rotate", async (event) => {
     trusted(event);

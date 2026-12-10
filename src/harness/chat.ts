@@ -1,3 +1,4 @@
+import { modelServer } from "../model-server";
 import { createUIMessageStream, createUIMessageStreamResponse, type FinishReason } from "ai";
 import { Layer } from "effect";
 import { LLMClient } from "./vendor/llm/route/client";
@@ -32,6 +33,11 @@ import type { SamplingSets } from "../lib/sampling";
 import { runtimeName, type RuntimeConnection, type RuntimeId, type ServerLocation } from "../lib/models";
 import { noteChars, replyNote } from "./earlier";
 import { APP_NOTE_GUIDE, appNote, builtPart, isBuilt, quoteTags } from "./app-note";
+import { FILE_CONTENT_NOTE, fromFile } from "./untrusted";
+
+/** Whether the chat carries a document or text file, whose text goes to the model in its tag (./untrusted). */
+export const hasFileText = (messages: AppUIMessage[]) =>
+  messages.some((message) => message.parts.some((part) => part.type === "file" && !part.mediaType.startsWith("image/") && !part.mediaType.startsWith("audio/")));
 
 export interface ChatRequest extends Omit<ChatSettings, "defaultApproval"> {
   /** The chat's ID; a side chat has its own. Requests for the chat on screen go first (see ./limit). */
@@ -202,7 +208,7 @@ const BOTH_FIELDS: ModelReasoningField[] = ["reasoning_content", "reasoning"];
  * permitted", "Unrecognized request argument", "unknown field"); if so, that field is not sent to this server again.
  */
 export function rejectedReasoningField(body: ChatRequest, message: string) {
-  if (body.runtime === "ollama" || !/extra inputs|not permitted|unrecogni[sz]ed|unknown (?:field|argument|parameter)|unexpected (?:field|keyword|argument)|additional propert/i.test(message)) return false;
+  if (modelServer(body).protocol === "ollama" || !/extra inputs|not permitted|unrecogni[sz]ed|unknown (?:field|argument|parameter)|unexpected (?:field|keyword|argument)|additional propert/i.test(message)) return false;
   const field: ModelReasoningField | undefined = /reasoning_content/.test(message) ? "reasoning_content" : /\breasoning\b(?!_)/.test(message) ? "reasoning" : undefined;
   const key = endpoint(body.connection);
   const sent = reasoningFields.get(key) ?? BOTH_FIELDS;
@@ -217,7 +223,7 @@ export function modelFor(body: ChatRequest) {
   const query = body.connection.query ? Object.fromEntries(new URLSearchParams(body.connection.query)) : undefined;
   const settings = { provider: body.runtime, auth: body.connection.apiKey ? Auth.bearer(body.connection.apiKey) : Auth.none, ...(body.connection.headers ? { headers: body.connection.headers } : {}) };
   const where = (baseURL: string) => ({ endpoint: { baseURL, ...(query ? { query } : {}) } });
-  const route = body.runtime === "ollama" ? OllamaChat.route.with({ ...settings, ...where(Ollama.baseURL(base)) }) : OpenAICompatibleChat.route.with({ ...settings, ...where(base) });
+  const route = modelServer(body).protocol === "ollama" ? OllamaChat.route.with({ ...settings, ...where(Ollama.baseURL(base)) }) : OpenAICompatibleChat.route.with({ ...settings, ...where(base) });
   const fields = reasoningFields.get(base);
   return route.model({ id: body.runtimeModelId, ...(fields ? { compatibility: { reasoningFields: fields } } : {}) });
 }
@@ -316,7 +322,7 @@ export function toMessages(input: AppUIMessage[], options: { vision?: boolean; w
       if (part.mediaType.startsWith("text/") && part.url.startsWith("data:")) {
         const match = /^data:[^,]*;base64,(.*)$/.exec(part.url);
         if (!match) throw new Error("Unsupported text attachment encoding.");
-        return [{ type: "text", text: `${appNote(`Attached text file: ${part.filename ?? "Attachment"}`)}\n${quoteTags(Buffer.from(match[1], "base64").toString("utf8"))}` }];
+        return [{ type: "text", text: `${appNote(`Attached text file: ${part.filename ?? "Attachment"}`)}\n${fromFile(quoteTags(Buffer.from(match[1], "base64").toString("utf8")))}` }];
       }
       // The composer refuses other formats; one already in the chat stands as a note, so the chat can go on.
       return [{ type: "text", text: appNote(`${part.filename ?? "A file"} (${part.mediaType || "unknown type"}) was attached; this format can't be read, so its content is not included.`) }];
@@ -374,7 +380,7 @@ export async function chatResponse(request: Request) {
       );
       const instructions = fitInstructions(body.projectInstructions, body.contextWindow);
       if (instructions.cut) writer.write({ type: "data-instructions", data: instructions.cut });
-      const system = [identity(body), instructions.text, plainChatNote(body), APP_NOTE_GUIDE, imageNote(body), skills, todayNote()].filter(Boolean).join("\n\n");
+      const system = [identity(body), instructions.text, plainChatNote(body), APP_NOTE_GUIDE, imageNote(body), hasFileText(body.messages) ? FILE_CONTENT_NOTE : "", skills, todayNote()].filter(Boolean).join("\n\n");
       // What the request sent, for the context meter's parts (./breakdown).
       let sent: { messages: Message[]; summary?: Message } = { messages: [] };
       const send = async (window: number | undefined) => {
@@ -436,7 +442,7 @@ export async function chatResponse(request: Request) {
       // Where the meter warns that older turns will be summarized, as the next request will plan it.
       const reserve = joined ? await nextReserve(body, Boolean(body.reasoningSupported) && !thinkingOff(body)) : undefined;
       const usage = joined && reserve ? { ...joined, reserve } : joined;
-      const breakdown = breakdownOf({ system: [identity(body), plainChatNote(body), APP_NOTE_GUIDE, imageNote(body), todayNote()].filter(Boolean).join("\n\n"), instructions: instructions.text, skills }, 0, sent.messages, sent.messages.length, sent.summary);
+      const breakdown = breakdownOf({ system: [identity(body), plainChatNote(body), APP_NOTE_GUIDE, imageNote(body), hasFileText(body.messages) ? FILE_CONTENT_NOTE : "", todayNote()].filter(Boolean).join("\n\n"), instructions: instructions.text, skills }, 0, sent.messages, sent.messages.length, sent.summary);
       if (usage?.output) breakdown.reply = usage.output;
       writer.write({ type: "finish", finishReason, messageMetadata: { model: body.model, durationMs: Date.now() - started, usage, breakdown } });
     }),

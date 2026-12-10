@@ -1,14 +1,10 @@
-import type { ModelKind, RuntimeConnection, RuntimeId } from "../../lib/models";
+import type { ModelKind, RuntimeId } from "../../lib/models";
 import type { ThinkingSwitchChoice } from "../../lib/thinking-switch";
 import type { MemoryFacts, ReportedMemory } from "../../lib/memory-estimate";
 import type { Sampling, SamplingField, SamplingSets } from "../../lib/sampling";
-import type { ManagedModel, ManagerDownload, ManagerInfo, ManagerPlan } from "./manager-client";
+import type { LaunchSettings, ManagedDownload, ManagedModel, ManagedServerInfo, StartPlan, StartResult } from "../../model-server/types";
 
-/** A saved connection with its secrets, resolved by the main process. Never built by the renderer. */
-export interface RuntimeTarget {
-  runtime: RuntimeId;
-  connection: RuntimeConnection;
-}
+export type { RuntimeTarget } from "../../model-server/types";
 /** How the renderer names where a model operation goes. */
 export interface ConnectionTarget {
   connectionId: string;
@@ -87,10 +83,6 @@ export interface HFModel {
   /** The repository the person pasted, shown first. */
   requested?: boolean;
 }
-export interface HFDownloadInput extends RuntimeTarget {
-  repository: string;
-  filename: string;
-}
 export interface HFProgress {
   status: string;
   completed?: number;
@@ -128,9 +120,6 @@ export interface OllamaLibraryModel {
   /** Version reported by the connected Ollama, when one was checked. */
   serverVersion?: string;
   host?: OllamaHost;
-}
-export interface OllamaPullInput extends RuntimeTarget {
-  model: string;
 }
 /** What the person sees for a download; the renderer names it, the main process owns it. */
 export interface DownloadDisplay {
@@ -172,17 +161,16 @@ export interface ModelSettingsAPI {
   downloads(): Promise<ModelDownload[]>;
   dismissDownload(id: string): void;
   onDownloads(listener: (downloads: ModelDownload[]) => void): () => void;
-  /** The vLLM manager on a server the person runs (server/); see manager-client. */
-  manager: {
-    info(target: ConnectionTarget): Promise<ManagerInfo | undefined>;
+  server: {
+    info(target: ConnectionTarget): Promise<ManagedServerInfo>;
     models(target: ConnectionTarget): Promise<ManagedModel[]>;
-    plan(target: ConnectionTarget, model: string, window?: number): Promise<ManagerPlan>;
-    start(target: ConnectionTarget, model: string, options: { window?: number; image?: string }): Promise<{ status: string; window: number; share: number }>;
-    stop(target: ConnectionTarget, model: string): Promise<{ stopped: boolean }>;
-    remove(target: ConnectionTarget, model: string): Promise<{ deleted: boolean }>;
+    plan(target: ConnectionTarget, model: string, window?: number): Promise<StartPlan>;
+    start(target: ConnectionTarget, model: string, settings: LaunchSettings): Promise<StartResult>;
+    stop(target: ConnectionTarget, model: string): Promise<void>;
+    remove(target: ConnectionTarget, model: string): Promise<void>;
     logs(target: ConnectionTarget, model: string): Promise<string>;
     download(target: ConnectionTarget, model: string): Promise<{ state: string; totalBytes: number }>;
-    downloads(target: ConnectionTarget): Promise<ManagerDownload[]>;
+    downloads(target: ConnectionTarget): Promise<ManagedDownload[]>;
   };
   /** The Hugging Face token for gated models, kept encrypted by the main process; only whether it is set comes back. */
   hfToken: {

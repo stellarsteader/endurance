@@ -4,6 +4,7 @@
  * or the runtime's default. Ollama takes them as request options; OpenAI-compatible servers take temperature,
  * top_p, top_k and presence_penalty as request fields, and vLLM's min_p and repetition_penalty beside them.
  */
+import { abilitiesOf } from "../model-server/abilities";
 import { OLLAMA_NAMES, cleanSamplingSets, samplingFor, type SamplingField } from "../lib/sampling";
 import type { ChatRequest } from "./chat";
 import type { OutputPlan } from "./output";
@@ -14,12 +15,12 @@ export interface Tuned {
 }
 
 /** The call's generation fields and request body: the output plan's, with the person's sampling. */
-export function tuned(body: Pick<ChatRequest, "runtime" | "sampling">, thinking: boolean, output?: Pick<OutputPlan, "maxTokens" | "body">): Tuned {
+export function tuned(body: Pick<ChatRequest, "runtime" | "sampling"> & Partial<Pick<ChatRequest, "connection">>, thinking: boolean, output?: Pick<OutputPlan, "maxTokens" | "body">): Tuned {
   const set = samplingFor(cleanSamplingSets(body.sampling), thinking);
   const maxTokens = output?.maxTokens;
   let generation: Tuned["generation"] = maxTokens ? { maxTokens } : undefined;
   let extra: Record<string, unknown> | undefined;
-  if (body.runtime === "ollama") {
+  if (abilitiesOf(body.runtime, body.connection?.managed).protocol === "ollama") {
     const options = Object.fromEntries(Object.entries(set).map(([field, value]) => [OLLAMA_NAMES[field as SamplingField], value]));
     if (Object.keys(options).length) extra = { options };
   } else {

@@ -1,5 +1,6 @@
 "use client";
 
+import { abilitiesOf } from "@/model-server/abilities";
 import { PromptInputProvider } from "@/components/ai-elements/prompt-input";
 import { Button } from "@/components/ui/button";
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable";
@@ -88,7 +89,7 @@ function currentRuntime(run: ChatRun, project?: { id: string; name: string }) {
     reader: readerFor(raw),
     contextWindow: runtimeContext(raw).tokens,
     // Ollama stores its window with the model; other runtimes take the person's window from here.
-    contextLimit: raw.runtime === "ollama" ? undefined : modelPreferences(raw).contextLimit,
+    contextLimit: raw.runtime && abilitiesOf(raw.runtime).contextStore === "runtime" ? undefined : modelPreferences(raw).contextLimit,
     // The main process replaces this ID with the folder access it saved for the project.
     ...(project ? { projectId: project.id, projectName: project.name } : {}),
   };
@@ -522,7 +523,7 @@ function SideChat({
 
   return (
     <SessionProviders {...core}>
-      <div className={cn("flex h-full min-h-0 flex-col", !active && "hidden")}>
+      <div className={cn("flex h-full min-h-0 flex-col", !active && "hidden")} data-drop-zone="side">
         <ThreadView compact empty={<SideChatEmpty />} />
         <Composer compact={core.compact} />
       </div>
@@ -670,6 +671,13 @@ export function ChatSession({ thread, active }: { thread: Thread; active: boolea
   const [sideChats, setSideChats] = useState<SideChatInfo[]>([]);
   const [rightView, setRightView] = useState<string>("workspace");
   const [expanded, setExpanded] = useState(false);
+  const [browserChatId, setBrowserChatId] = useState(thread.id);
+  const sideBrowserIds = useRef(new Set<string>());
+
+  useEffect(() => {
+    const ids = sideBrowserIds.current;
+    return () => { for (const id of ids) window.enduranceBrowser?.closeChat(id); };
+  }, []);
 
   const openWorkspace = useCallback(
     (tab: WorkspaceTab, target?: string) => {
@@ -684,6 +692,15 @@ export function ChatSession({ thread, active }: { thread: Thread; active: boolea
     [setWorkspaceOpen]
   );
 
+  useEffect(() => {
+    if (!active) return;
+    return window.enduranceBrowser?.onState((state) => {
+      if (!state.used || (state.id !== thread.id && !sideChats.some((chat) => chat.id === state.id))) return;
+      setBrowserChatId(state.id);
+      openWorkspace("browser");
+    });
+  }, [active, openWorkspace, sideChats, thread.id]);
+
   const openAgent = useCallback((id: string | null) => {
     setAgentId(id ?? undefined);
     if (!id) return;
@@ -695,12 +712,16 @@ export function ChatSession({ thread, active }: { thread: Thread; active: boolea
 
   const openSideChat = useCallback(() => {
     const id = `side-${nanoid(8)}`;
+    sideBrowserIds.current.add(id);
     setSideChats((list) => [...list, { id, title: list.length ? `Side chat ${list.length + 1}` : "Side chat" }]);
     setRightView(id);
     setWorkspaceOpen(true);
   }, [setWorkspaceOpen]);
 
   const closeSideChat = (id: string) => {
+    window.enduranceBrowser?.closeChat(id);
+    sideBrowserIds.current.delete(id);
+    if (browserChatId === id) setBrowserChatId(thread.id);
     const remaining = sideChats.filter((c) => c.id !== id);
     setSideChats(remaining);
     if (rightView === id) setRightView(remaining.at(-1)?.id ?? "workspace");
@@ -718,7 +739,7 @@ export function ChatSession({ thread, active }: { thread: Thread; active: boolea
         <ResizablePanelGroup className="h-full gap-0" orientation="horizontal">
           {showChat && (
             <ResizablePanel defaultSize="60%" id="chat" minSize="420px">
-              <div className="flex h-full flex-col overflow-hidden">
+              <div className="flex h-full flex-col overflow-hidden" data-drop-zone="main">
                 <ChatTitleBar end={showRight ? undefined : <WorkspaceToggle />} showWindowControls={!sidebarOpen} thread={thread} />
                 <ThreadView />
                 <Composer compact={core.compact} />
@@ -776,7 +797,7 @@ export function ChatSession({ thread, active }: { thread: Thread; active: boolea
                         </div>
                       )}
                       <div className={cn("min-h-0 flex-1", rightView !== "workspace" && "hidden")}>
-                        <WorkspacePanel />
+                        <WorkspacePanel browserChatId={browserChatId} />
                       </div>
                       {sideChats.map((c) => (
                         <SideChat active={rightView === c.id} info={c} key={c.id} parent={thread} {...shared} />

@@ -14,6 +14,7 @@
  * - It ends when there is too little room to go on, a round adds almost nothing, the loop guard stops it, or
  *   after MAX_ROUNDS rounds.
  */
+import { abilitiesOf } from "../model-server/abilities";
 import type { FinishReason } from "ai";
 import { request as makeRequest } from "./vendor/llm/llm";
 import { Message, type LLMEvent } from "./vendor/llm/schema";
@@ -30,15 +31,7 @@ import { wholePrompt } from "./budget";
 
 type FinishUsage = Extract<LLMEvent, { type: "finish" }>["usage"];
 
-/** Request fields that make each runtime continue the last assistant message; runtimes not listed are not asked. */
-const CONTINUES: Partial<Record<RuntimeId, Record<string, unknown>>> = {
-  ollama: {},
-  llamacpp: {},
-  vllm: { continue_final_message: true, add_generation_prompt: false },
-  sglang: { continue_final_message: true, add_generation_prompt: false },
-};
-
-export const continues = (runtime: RuntimeId) => runtime in CONTINUES;
+export const continues = (runtime: RuntimeId, managed?: boolean) => Boolean(abilitiesOf(runtime, managed).continuation);
 
 /** Rounds one answer may be continued. */
 const MAX_ROUNDS = 4;
@@ -81,8 +74,9 @@ export interface ContinueEnd {
 
 export async function continueAnswer(options: ContinueOptions): Promise<ContinueEnd> {
   const { body, system, signal } = options;
-  const fields = CONTINUES[body.runtime];
-  if (!fields) return { finishReason: "length", full: true };
+  const continuation = abilitiesOf(body.runtime, body.connection.managed).continuation;
+  if (!continuation) return { finishReason: "length", full: true };
+  const fields = continuation === "explicit" ? { continue_final_message: true, add_generation_prompt: false } : {};
   let answer = options.answer;
   let messages = options.messages;
   for (let round = 0; round < MAX_ROUNDS; round++) {

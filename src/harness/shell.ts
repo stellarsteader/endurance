@@ -1,21 +1,25 @@
 /**
- * Shell commands for the agent, run under macOS's sandbox (sandbox-exec) with a profile made from
- * the project's folder access:
+ * Shell commands for the agent, sandboxed from the project's folder access (sandbox-exec on macOS, ./bwrap on Linux):
  * - files are written only inside Read & write folders and a temporary folder of the command's own;
  * - nothing is read or written in No access folders, in secrets files (the patterns the file tools refuse) or in the
  *   person's credentials and app data (~/.ssh, ~/.aws, ~/.gnupg, keychains, browser and Endurance profiles);
  * - the agent's commands read nothing else in the home folder either, apart from the project, the shell's startup
  *   files, git's settings and toolchains (closeHome); the person's own terminal keeps the home folder open;
- * - there is no network unless the command asked for it and the person allowed it (needsApproval), whatever Internet
+ * - there is no network, name lookups included, unless the command asked for it and the person allowed it (needsApproval), whatever Internet
  *   Access says: web search being on must not let every command send what it read anywhere;
  * - a command runs for at most TIMEOUT_MS, then its whole process group is stopped.
+ * Windows has no sandbox, so every command asks first outside Full access (needsApproval).
  * Which commands ask first follows the chat's approval mode (needsApproval). Commands run in a login shell, so the
  * person's PATH (Homebrew, toolchains) applies as in their terminal.
  */
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import distribution from "../../distribution.json";
+import { bwrapArgs, findCovers, linuxSandbox, makePlaceholders, releasePlaceholders } from "./bwrap";
+import { secretFiles } from "./secret-files";
 import { SECRET_PATTERNS } from "./workspace-tools";
 import { coveredBy } from "../lib/command-key";
 import type { Approval } from "../lib/types";
@@ -25,8 +29,25 @@ export const TIMEOUT_MS = 120_000;
 /** Output kept for the chat; the model gets as much of its end as its room allows. */
 const KEEP = 1_000_000;
 
-/** Whether shell commands can run here: the sandbox they need is macOS's. */
-export const shellAvailable = () => process.platform === "darwin";
+/** On Linux a missing bubblewrap shows up when a command runs, with how to fix it (bwrap linuxSandbox). */
+export const shellAvailable = () => process.platform === "darwin" || process.platform === "linux" || process.platform === "win32";
+
+export const sandboxed = (platform: NodeJS.Platform = process.platform) => platform !== "win32";
+
+/** sh where there is no /bin/bash (NixOS). */
+const linuxShell = () => (existsSync("/bin/bash") ? "/bin/bash" : "/bin/sh");
+
+export const shellName = () => (process.platform === "win32" ? "PowerShell" : process.platform === "linux" ? path.basename(linuxShell()) : "zsh");
+
+let powershellPath: string | undefined;
+export function powershell() {
+  if (powershellPath) return powershellPath;
+  const onPath = (process.env.PATH ?? "").split(path.delimiter).filter((folder) => path.isAbsolute(folder)).map((folder) => path.join(folder, "pwsh.exe"));
+  const installed = path.join(process.env.ProgramFiles ?? "C:\\Program Files", "PowerShell", "7", "pwsh.exe");
+  const windows = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  powershellPath = [...onPath, installed].find((file) => existsSync(file)) ?? windows;
+  return powershellPath;
+}
 
 // ---------------------------------------------------------------------------- approval
 
@@ -55,9 +76,11 @@ export function checkOnly(command: string) {
 /**
  * Ask asks for every command, Approve for me for all but checks, Full access never. `allowed` holds the command keys
  * the person chose Always allow for in this chat (lib/command-key); a command whose every part has one of them runs.
+ * Without a sandbox (Windows) every command asks outside Full access, Always allow included.
  */
-export function needsApproval(mode: Approval | undefined, command: string, allowed: ReadonlySet<string>, network = false) {
+export function needsApproval(mode: Approval | undefined, command: string, allowed: ReadonlySet<string>, network = false, platform: NodeJS.Platform = process.platform) {
   if (mode === "full") return false;
+  if (!sandboxed(platform)) return true;
   // Going online is asked about each time: an Always allow rule names a command, not where it may send data.
   if (network) return true;
   if (coveredBy(command, allowed)) return false;
@@ -80,22 +103,45 @@ function patternRegex(root: string, pattern: string) {
   return `^${escapeRegex(root)}/(.*/)?${body}${folder ? "/" : "$"}`;
 }
 
-/** The person's credentials and other apps' data, which no command reads. */
-const PRIVATE = [
-  ".ssh",
-  ".aws",
-  ".gnupg",
-  ".config/gh",
-  ".kube",
-  ".docker",
-  "Library/Keychains",
-  "Library/Cookies",
-  "Library/Application Support/Endurance",
-  "Library/Application Support/Endurance Dev",
-  "Library/Application Support/Google/Chrome",
-  "Library/Application Support/Firefox",
-  "Library/Safari",
-];
+const APP_NAMES = [distribution.name, distribution.development.name];
+
+/** The person's credentials and other apps' data, which no sandboxed command reads (macOS and Linux). */
+export function privateFolders(home: string, platform: NodeJS.Platform = process.platform, env: NodeJS.ProcessEnv = process.env) {
+  const join = path.posix.join;
+  const inHome = (items: string[]) => items.map((item) => join(home, item));
+  const shared = inHome([".ssh", ".aws", ".gnupg", ".config/gh", ".kube", ".docker"]);
+  if (platform === "darwin")
+    return [
+      ...shared,
+      ...inHome([
+        "Library/Keychains",
+        "Library/Cookies",
+        ...APP_NAMES.map((name) => `Library/Application Support/${name}`),
+        "Library/Application Support/Google/Chrome",
+        "Library/Application Support/Firefox",
+        "Library/Safari",
+      ]),
+    ];
+  const folder = (value: string | undefined, fallback: string) => (value && path.posix.isAbsolute(value) ? value : join(home, fallback));
+  const config = folder(env.XDG_CONFIG_HOME, ".config");
+  const data = folder(env.XDG_DATA_HOME, ".local/share");
+  return [
+    ...shared,
+    ...APP_NAMES.map((name) => join(config, name)),
+    join(data, "keyrings"),
+    join(home, ".pki"),
+    join(config, "google-chrome"),
+    join(config, "chromium"),
+    join(config, "microsoft-edge"),
+    join(config, "BraveSoftware"),
+    join(home, ".mozilla"),
+    join(home, "snap/firefox"),
+    join(home, "snap/chromium"),
+    join(home, ".var/app/org.mozilla.firefox"),
+    join(home, ".var/app/com.google.Chrome"),
+    join(home, ".var/app/org.chromium.Chromium"),
+  ];
+}
 
 export interface SandboxPaths {
   /** The project's folders, whatever their access (real paths); secrets files inside them are not read. */
@@ -106,6 +152,8 @@ export interface SandboxPaths {
   readOnly: string[];
   /** Folders nothing may read or write. */
   blocked: string[];
+  /** Secrets-pattern files verified to hold only public certificates (secret-files): readable, never writable. */
+  certificates?: string[];
   tmp: string;
   home: string;
   network: boolean;
@@ -122,9 +170,10 @@ export interface SandboxPaths {
  * (refusedHomePaths).
  */
 const HOME_READABLE = {
-  files: [".zshrc", ".zprofile", ".zshenv", ".zlogin", ".profile", ".bashrc", ".bash_profile", ".gitconfig"],
+  files: [".zshrc", ".zprofile", ".zshenv", ".zlogin", ".profile", ".bashrc", ".bash_profile", ".bash_login", ".gitconfig"],
   folders: [".oh-my-zsh", ".config/git", ".nvm", ".cargo", ".rustup", ".pyenv", ".rbenv", ".local/bin", ".bun", ".deno", ".volta", ".asdf"],
 };
+const homeReadable = (home: string) => [...HOME_READABLE.files, ...HOME_READABLE.folders].map((item) => path.join(home, item));
 
 /** The sandbox profile. Later rules win, so each narrower rule comes after the wider one it limits. */
 export function sandboxProfile(paths: SandboxPaths) {
@@ -132,7 +181,7 @@ export function sandboxProfile(paths: SandboxPaths) {
   const regexes = (patterns: string[]) => paths.projects.flatMap((root) => patterns.map((item) => `(regex ${quote(patternRegex(root, item))})`)).join(" ");
   const secrets = regexes(SECRET_PATTERNS.filter((item) => !item.startsWith("!")));
   const exceptions = regexes(SECRET_PATTERNS.filter((item) => item.startsWith("!")).map((item) => item.slice(1)));
-  const privateDirs = PRIVATE.map((item) => path.join(paths.home, item));
+  const privateDirs = privateFolders(paths.home, "darwin");
   return [
     "(version 1)",
     "(allow default)",
@@ -148,7 +197,11 @@ export function sandboxProfile(paths: SandboxPaths) {
     // for file-read* (checked with sandbox-exec on macOS 26), and No access folders inside the project must stay shut.
     `(deny file-read* file-read-data file-write* ${secrets} ${subpaths([...paths.blocked, ...privateDirs])})`,
     exceptions ? `(allow file-read* file-read-data ${exceptions})` : "",
+    // Only reads come back: the secrets rule above still refuses writes, so the bundle stays what was checked.
+    paths.certificates?.length ? `(allow file-read* file-read-data ${paths.certificates.map((file) => `(literal ${quote(file)})`).join(" ")})` : "",
     paths.network ? "" : '(deny network-outbound (remote ip "*:*"))',
+    // Name lookups go through the system's DNS service, which the rule above leaves open and a name can carry data.
+    paths.network ? "" : '(deny network-outbound (literal "/private/var/run/mDNSResponder"))',
   ]
     .filter(Boolean)
     .join("\n");
@@ -196,7 +249,35 @@ export async function realAccess(policy: WorkspacePolicy) {
 }
 
 /** Apps started from the Dock get a minimal PATH; the login shell adds the person's, and Homebrew is added here. */
-export const loginPath = () => ["/opt/homebrew/bin", "/usr/local/bin", process.env.PATH ?? "/usr/bin:/bin:/usr/sbin:/sbin"].join(":");
+export function loginPath(platform: NodeJS.Platform = process.platform) {
+  if (platform === "darwin") return ["/opt/homebrew/bin", "/usr/local/bin", process.env.PATH ?? "/usr/bin:/bin:/usr/sbin:/sbin"].join(":");
+  if (platform === "win32") return process.env.PATH ?? "";
+  return process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin";
+}
+
+/** Variables of the app itself (Electron, Vite, Node), which a shell of the person's should not inherit. */
+// Windows names variables without regard to case; macOS and Linux keep a lowercase `node_env` the person set.
+const APP_VARIABLE = process.platform === "win32" ? /^(ELECTRON_|ENDURANCE_|VITE_|NODE_OPTIONS$|NODE_ENV$|NO_COLOR$)/i : /^(ELECTRON_|ENDURANCE_|VITE_|NODE_OPTIONS$|NODE_ENV$|NO_COLOR$)/;
+export const personEnv = (inherited: Record<string, string | undefined>) =>
+  Object.fromEntries(Object.entries(inherited).filter((entry): entry is [string, string] => typeof entry[1] === "string" && !APP_VARIABLE.test(entry[0])));
+
+/**
+ * Encoded, since PowerShell drops quotes from plain arguments. Bypass lets npm.ps1-style shims run under Restricted,
+ * and the last line passes on a program's exit code, which PowerShell would turn into 0 or 1.
+ */
+export function powershellArgs(command: string) {
+  const script = [
+    "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8",
+    "$ProgressPreference = 'SilentlyContinue'",
+    command,
+    "$enduranceOk = $?",
+    "if (-not $enduranceOk) { if ($LASTEXITCODE) { exit $LASTEXITCODE } else { exit 1 } }",
+  ].join("\n");
+  return ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")];
+}
+
+/** Windows has no process groups to signal; taskkill /T ends the whole tree. */
+const taskkill = () => path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "taskkill.exe");
 
 /** Each running command's process group. Commands are detached, so without this they would outlive the chat process. */
 const groups = new Set<number>();
@@ -204,7 +285,8 @@ const groups = new Set<number>();
 export function stopAllShells() {
   for (const group of groups) {
     try {
-      process.kill(-group, "SIGKILL");
+      if (process.platform === "win32") spawnSync(taskkill(), ["/pid", String(group), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
+      else process.kill(-group, "SIGKILL");
     } catch {
       // Already gone.
     }
@@ -212,11 +294,23 @@ export function stopAllShells() {
   groups.clear();
 }
 
-export async function runShell(options: RunOptions): Promise<ShellResult> {
-  const tmp = await realpath(await mkdtemp(path.join(os.tmpdir(), "endurance-shell-")));
-  const profile = sandboxProfile({ ...(await realAccess(options.policy)), tmp, home: os.homedir(), network: options.network, closeHome: true });
+interface CommandLaunch {
+  file: string;
+  args: string[];
+  env: NodeJS.ProcessEnv;
+}
+
+async function commandLaunch(options: RunOptions, tmp: string): Promise<CommandLaunch> {
+  if (process.platform === "win32") {
+    const env: NodeJS.ProcessEnv = personEnv(process.env);
+    // Variable names are case-insensitive on Windows, so another spelling would be passed on too.
+    for (const key of Object.keys(env)) if (/^(TEMP|TMP|TERM)$/i.test(key)) delete env[key];
+    return { file: powershell(), args: powershellArgs(options.command), env: { ...env, TEMP: tmp, TMP: tmp, TERM: "dumb", NO_COLOR: "1" } };
+  }
+  const home = os.homedir();
+  const paths: SandboxPaths = { ...(await realAccess(options.policy)), tmp, home, network: options.network, closeHome: true };
   const env: NodeJS.ProcessEnv = {
-    HOME: os.homedir(),
+    HOME: home,
     USER: os.userInfo().username,
     LANG: process.env.LANG ?? "en_US.UTF-8",
     TERM: "dumb",
@@ -230,15 +324,35 @@ export async function runShell(options: RunOptions): Promise<ShellResult> {
     // Offline, package managers fail at once instead of retrying until the time limit (npm waited out two minutes).
     ...(options.network ? {} : { npm_config_fetch_retries: "0", PIP_RETRIES: "0" }),
   };
+  if (process.platform === "linux") {
+    const bwrap = await linuxSandbox();
+    const readable = homeReadable(home);
+    const { covers, certificates } = await findCovers(paths, privateFolders(home), readable);
+    const args = bwrapArgs({ ...paths, homeReadable: readable, covers, certificates, placeholders: await makePlaceholders(tmp), cwd: options.cwd });
+    return { file: bwrap, args: [...args, "--", linuxShell(), "-lc", options.command], env };
+  }
+  const { certificates } = await secretFiles(paths.projects, paths.blocked);
+  return { file: "/usr/bin/sandbox-exec", args: ["-p", sandboxProfile({ ...paths, certificates }), "/bin/zsh", "-lc", options.command], env };
+}
+
+export async function runShell(options: RunOptions): Promise<ShellResult> {
+  const tmp = await realpath(await mkdtemp(path.join(os.tmpdir(), "endurance-shell-")));
+  const windows = process.platform === "win32";
   let output = "";
   let timedOut = false;
   try {
+    const launch = await commandLaunch(options, tmp);
     return await new Promise<ShellResult>((resolve, reject) => {
-      const child = spawn("/usr/bin/sandbox-exec", ["-p", profile, "/bin/zsh", "-lc", options.command], { cwd: options.cwd, env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+      // Detached on Windows would open a console window.
+      const child = spawn(launch.file, launch.args, { cwd: options.cwd, env: launch.env, detached: !windows, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
       const group = child.pid;
       if (group !== undefined) groups.add(group);
       const stop = () => {
         if (child.pid === undefined || child.exitCode !== null) return;
+        if (windows) {
+          spawn(taskkill(), ["/pid", String(child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" }).on("error", () => {});
+          return;
+        }
         try {
           process.kill(-child.pid, "SIGTERM");
           setTimeout(() => child.exitCode === null && process.kill(-child.pid!, "SIGKILL"), 2000).unref();
@@ -270,9 +384,13 @@ export async function runShell(options: RunOptions): Promise<ShellResult> {
       });
     });
   } finally {
+    releasePlaceholders(tmp);
     await rm(tmp, { recursive: true, force: true });
   }
 }
+
+/** On Linux a covered path fails with "Permission denied" (./bwrap). */
+const REFUSED = process.platform === "linux" ? /not permitted|permission denied/i : /not permitted/i;
 
 /**
  * Paths in the home folder a command was refused, from its error lines, so the model can tell a closed folder from a
@@ -281,7 +399,7 @@ export async function runShell(options: RunOptions): Promise<ShellResult> {
 export function refusedHomePaths(output: string, home: string) {
   const inHome = new RegExp(`${escapeRegex(home)}/[^\\s:'"]+`, "g");
   const found = new Set<string>();
-  for (const line of output.split("\n")) if (/not permitted/i.test(line)) for (const match of line.match(inHome) ?? []) found.add(match);
+  for (const line of output.split("\n")) if (REFUSED.test(line)) for (const match of line.match(inHome) ?? []) found.add(match);
   return [...found].slice(0, 5);
 }
 

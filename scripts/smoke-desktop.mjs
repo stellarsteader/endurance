@@ -228,7 +228,7 @@ try {
   await expect(section).toContainText("Stopped", { timeout: 15000 });
   await section.getByRole("button", { name: "Start", exact: true }).click();
   await expect(section).toContainText("Ready", { timeout: 15000 });
-  assert.deepEqual(manager.starts[0], {}, "started at the most that fits");
+  assert.deepEqual(manager.starts[0], { window: null }, "started at the most that fits");
   await section.getByRole("button", { name: "Qwen/Qwen3-8B settings", exact: true }).click();
   await section.getByRole("button", { name: "Advanced", exact: true }).click();
   await expect(section.getByLabel("Temperature with thinking on")).toHaveAttribute("placeholder", "0.6");

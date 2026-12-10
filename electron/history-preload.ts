@@ -16,6 +16,7 @@ export function installHistoryBridge() {
     retryVault: () => ipcRenderer.invoke("vault:retry"),
     recoverVault: (recoveryKey) => ipcRenderer.invoke("vault:recover", recoveryKey),
     newRecoveryKey: () => ipcRenderer.invoke("vault:recovery-key"),
+    saveRecoveryKey: (recoveryKey) => ipcRenderer.invoke("vault:save-recovery-key", recoveryKey),
     rotateKey: () => ipcRenderer.invoke("vault:rotate"),
     startOver: () => ipcRenderer.invoke("vault:start-over"),
     onVaultProgress: (listener) => {

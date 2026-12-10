@@ -14,6 +14,7 @@ import {
   rootOf,
   within,
   ACCESS_LABEL,
+  type Access,
   type WorkspacePolicy,
 } from "../lib/workspace-policy";
 import { agentWrite, contentHash, keepCopy, MAX_COPY, nextSequence } from "./file-copies";
@@ -325,6 +326,8 @@ export interface Entry {
   symlink: boolean;
   /** A credentials file such as .env: listed, but never read, searched or written. */
   secret?: boolean;
+  /** Read only where the folder listed is Read & write: it can be read but not changed. */
+  readOnly?: boolean;
 }
 
 export interface WriteResult {
@@ -413,9 +416,13 @@ export class Workspace {
     return this.policy.folders.length === 0;
   }
 
-  /** Accepts "folder/relative/path" as shown to the model, or an absolute path inside a folder. */
-  resolve(input: string): string {
-    const value = String(input ?? "").trim().replace(/^\.\/+/, "");
+  /**
+   * Accepts "folder/relative/path" as shown to the model, or an absolute path inside a folder. Spaces around it are
+   * dropped unless `exact`, since a model's path may carry stray whitespace.
+   */
+  resolve(input: string, exact = false): string {
+    const raw = String(input ?? "");
+    const value = (exact ? raw : raw.trim()).replace(/^\.\/+/, "");
     if (!value || value.includes("\0")) throw new AccessDenied("Choose a file or folder inside this project.", value);
     if (value.startsWith("/")) {
       const absolute = path.resolve(value);
@@ -443,9 +450,29 @@ export class Workspace {
     return displayPath(this.policy, absolute);
   }
 
+  /** A name may begin or end with a space, as a folder named "notes " does: the path as given wins when it exists. */
+  private async locate(input: string) {
+    const raw = String(input ?? "");
+    if (raw.trim() !== raw)
+      try {
+        const exact = this.resolve(raw, true);
+        await fs.lstat(exact);
+        return exact;
+      } catch {
+        // Not there as given: stray whitespace, dropped below.
+      }
+    return this.resolve(raw);
+  }
+
+  async uploadPath(input: string) {
+    const { resolved, shown } = await this.check(input, "read");
+    if (!(await fs.stat(resolved)).isFile()) throw new AccessDenied("Choose a project file to upload.", shown);
+    return resolved;
+  }
+
   /** `contents` is false only for listing, which shows names inside a secrets folder but nothing in them. */
   private async check(input: string, need: "read" | "write", contents = true) {
-    const absolute = this.resolve(input);
+    const absolute = await this.locate(input);
     const resolved = await real(absolute);
     // A link may point elsewhere: both the lexical and the real location must be allowed.
     const levels = [accessFor(this.policy, absolute), accessFor(this.policy, resolved)];
@@ -474,12 +501,18 @@ export class Workspace {
     return `Not allowed: the user set ${where} to ${ACCESS_LABEL.read}. While it is set so, you can read it but not change, create or delete files there. Tell the user; they can change the folder's access.`;
   }
 
-  /** Files elsewhere in the project with the name of a path that does not exist, for a model that guessed a folder. */
+  /**
+   * Files elsewhere in the project with the name of a path that does not exist, for a model that guessed a folder or
+   * left out an extension. A No access file or folder with that name is named in `blocked` only when it is in the
+   * folder the path names, so the model can tell the user it is set so instead of saying it does not exist. Looking
+   * for it across the project would tell any name's location, which No access hides.
+   */
   private async alike(absolute: string, limit = 5) {
     const name = path.basename(absolute).toLowerCase();
     const stem = name.replace(/\.[^.]+$/, "");
     const same: string[] = [];
     const close: string[] = [];
+    const matches = (item: string) => item === name || (stem.length >= 3 && item.startsWith(`${stem}.`));
     let visited = 0;
     const walk = async (directory: string): Promise<void> => {
       let items;
@@ -495,40 +528,58 @@ export class Workspace {
         if (accessFor(this.policy, child) === "none" || (await this.hidden(child, item.isDirectory())) || this.secret(child)) continue;
         if (item.isDirectory()) await walk(child);
         else if (item.name.toLowerCase() === name) same.push(this.label(child));
-        else if (stem.length >= 3 && item.name.toLowerCase().startsWith(`${stem}.`)) close.push(this.label(child));
+        else if (matches(item.name.toLowerCase())) close.push(this.label(child));
       }
     };
     for (const folder of this.policy.folders) if (folder.access !== "none") await walk(folder.path);
-    return [...same, ...close].slice(0, limit);
+    const blocked: string[] = [];
+    const parent = path.dirname(absolute);
+    // A path outside every folder is No access too, so the folder must be the project's and open to read.
+    if (accessFor(this.policy, parent) !== "none")
+      try {
+        for (const item of await fs.readdir(parent, { withFileTypes: true })) {
+          if (blocked.length >= limit || item.isSymbolicLink() || !matches(item.name.toLowerCase())) continue;
+          const child = path.join(parent, item.name);
+          if (accessFor(this.policy, child) === "none") blocked.push(`${this.label(child)}${item.isDirectory() ? "/" : ""}`);
+        }
+      } catch {
+        // The folder does not exist either: nothing in it to name.
+      }
+    return { found: [...same, ...close].slice(0, limit), blocked };
   }
 
   /** A missing path explains itself and names similar files, instead of a bare ENOENT. */
   private async missing(error: unknown, absolute: string, shown: string): Promise<never> {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    const found = await this.alike(absolute);
+    const { found, blocked } = await this.alike(absolute);
+    const closed = blocked.map((item) => ` ${item} has that name, but the user set it to ${ACCESS_LABEL.none}, so you cannot open it.`).join("");
     throw new Error(
-      `${shown} does not exist. ${found.length ? `Files with that name: ${found.join(", ")}.` : "List its parent folder or search for the name to find the right path."}`
+      `${shown} does not exist.${found.length ? ` Files with that name: ${found.join(", ")}.` : ""}${closed}${found.length || blocked.length ? "" : " List its parent folder or search for the name to find the right path."}`
     );
   }
 
-  async list(input: string, limit = 200): Promise<{ entries: Entry[]; more: boolean }> {
+  /** A folder's entries, folders first, with No access ones left out. `access` is the folder's own. */
+  async list(input: string, limit = 200): Promise<{ entries: Entry[]; more: boolean; access: Access }> {
     const { absolute, resolved, shown } = await this.check(input, "read", false);
     const items = await fs.readdir(resolved, { withFileTypes: true }).catch((error: unknown) => this.missing(error, absolute, shown));
+    const access = accessFor(this.policy, absolute);
     const entries: Entry[] = [];
     for (const item of items.sort((a, b) => Number(b.isDirectory()) - Number(a.isDirectory()) || a.name.localeCompare(b.name))) {
       if (IGNORED.has(item.name)) continue;
       const child = path.join(resolved, item.name);
-      if (accessFor(this.policy, child) === "none") continue;
+      const level = accessFor(this.policy, child);
+      if (level === "none") continue;
       entries.push({
         name: item.name,
         path: this.label(child),
         directory: item.isDirectory(),
         symlink: item.isSymbolicLink(),
         ...(this.secret(child) ? { secret: true } : {}),
+        ...(level === "read" && access === "write" ? { readOnly: true } : {}),
       });
       if (entries.length > limit) break;
     }
-    return { entries: entries.slice(0, limit), more: entries.length > limit };
+    return { entries: entries.slice(0, limit), more: entries.length > limit, access };
   }
 
   /**
@@ -571,6 +622,21 @@ export class Workspace {
     for (const folder of this.policy.folders) if (folder.access !== "none") await walk(folder.path);
     found.sort((a, b) => a.rank - b.rank || a.depth - b.depth || a.path.localeCompare(b.path));
     return { files: found.slice(0, limit).map((file) => file.path), more: found.length > limit || visited >= MAX_MENTION_FILES };
+  }
+
+  /**
+   * A document's bytes (a PDF, Word or Excel file), checked as read checks a file, for its text to be taken out
+   * (tools read). At most `most` bytes, the size an attachment may have.
+   */
+  async readBytes(input: string, most: number): Promise<{ path: string; resolved: string; bytes: Buffer }> {
+    const { absolute, resolved, shown } = await this.check(input, "read");
+    const stat = await fs.stat(resolved).catch((error: unknown) => this.missing(error, absolute, shown));
+    if (stat.isDirectory()) throw new AccessDenied(`${shown} is a folder. List it instead.`, shown);
+    if (stat.size > most) throw new Error(`${shown} is larger than ${Math.round(most / 1024 / 1024)} MB, too large to read.`);
+    const bytes = await fs.readFile(resolved);
+    // Any read counts: a later write knows whether the file changed since.
+    this.reads?.set(resolved, contentHash(bytes));
+    return { path: shown, resolved, bytes };
   }
 
   /**
@@ -889,45 +955,126 @@ export class Workspace {
   }
 
   /**
-   * A short outline for the model: one line per folder, with its full path as the tools take it, its access
-   * when it differs from its parent's, and its files. Shallow folders come first; ignored ones are left out.
+   * What an outline shows in one folder, by name: its files, and its subfolders with a trailing "/". Links, No access,
+   * ignored and secrets entries are left out. Undefined when the folder cannot be read.
+   */
+  private async shown(directory: string) {
+    let items;
+    try {
+      items = await fs.readdir(directory, { withFileTypes: true });
+    } catch {
+      return undefined;
+    }
+    const names: string[] = [];
+    for (const item of items.sort((a, b) => a.name.localeCompare(b.name))) {
+      if (item.isSymbolicLink()) continue;
+      const child = path.join(directory, item.name);
+      if (accessFor(this.policy, child) === "none" || (await this.hidden(child, item.isDirectory())) || this.secret(child)) continue;
+      names.push(item.isDirectory() ? `${item.name}/` : item.name);
+    }
+    return names;
+  }
+
+  /**
+   * What was added to and removed from the folders an outline opened, since `seen` (folder to the names shown in it)
+   * was taken, with the folders as they are now. A new subfolder is named, not opened, as the outline leaves it.
+   */
+  async changes(seen: Map<string, string[]>) {
+    const added: string[] = [];
+    const removed: string[] = [];
+    const now = new Map<string, string[]>();
+    for (const [directory, before] of seen) {
+      const names = await this.shown(directory);
+      // A folder gone is told as removed in its parent's list.
+      if (!names) continue;
+      now.set(directory, names);
+      const was = new Set(before);
+      const is = new Set(names);
+      const shown = (name: string) => `${this.label(path.join(directory, name.replace(/\/$/, "")))}${name.endsWith("/") ? "/" : ""}`;
+      for (const name of names) if (!was.has(name)) added.push(shown(name));
+      for (const name of before) if (!is.has(name)) removed.push(shown(name));
+    }
+    return { added, removed, seen: now };
+  }
+
+  /**
+   * A short outline for the model, in tree order: each folder's full path as the tools take it, with its access when
+   * it differs from its parent's, then its files indented under it, then its subfolders. Folders are opened shallow
+   * first, so when the room runs out the deepest are left out; a folder not opened is named under its parent with a
+   * trailing "…". Ignored folders and folders with nothing to show are left out. `seen` holds the names in each folder
+   * it opened, for `changes`.
    */
   async outline(maxChars = 6000, maxDepth = 6, filesPerFolder = 30) {
-    const lines: string[] = [];
-    let size = 0;
-    let more = false;
-    const queue: { directory: string; depth: number; root: boolean }[] = this.policy.folders
-      .filter((folder) => folder.access !== "none")
-      .map((folder) => ({ directory: folder.path, depth: 0, root: true }));
-    for (let next = queue.shift(); next; next = queue.shift()) {
-      const { directory, depth, root } = next;
-      let items;
-      try {
-        items = await fs.readdir(directory, { withFileTypes: true });
-      } catch {
-        continue;
-      }
-      const files: string[] = [];
-      for (const item of items.sort((a, b) => a.name.localeCompare(b.name))) {
-        if (item.isSymbolicLink()) continue;
-        const child = path.join(directory, item.name);
-        if (accessFor(this.policy, child) === "none" || (await this.hidden(child, item.isDirectory())) || this.secret(child)) continue;
-        if (!item.isDirectory()) files.push(item.name);
-        else if (depth < maxDepth) queue.push({ directory: child, depth: depth + 1, root: false });
-        else more = true;
-      }
-      const level = accessFor(this.policy, directory);
-      const note = root || level !== accessFor(this.policy, path.dirname(directory)) ? ` (${ACCESS_LABEL[level].toLowerCase()})` : "";
-      const shown = files.slice(0, filesPerFolder).join(", ") + (files.length > filesPerFolder ? `, +${files.length - filesPerFolder} more` : "");
-      const line = `${this.label(directory)}/${note}${shown ? `: ${shown}` : ""}`;
-      if (size + line.length > maxChars) {
-        more = true;
-        break;
-      }
-      lines.push(line);
-      size += line.length + 1;
+    interface Folder {
+      directory: string;
+      depth: number;
+      opened: boolean;
+      files: string[];
+      folders: Folder[];
     }
-    if (more) lines.push("… more folders not shown. List a folder to see inside it.");
-    return lines.join("\n");
+    const folder = (directory: string, depth: number): Folder => ({ directory, depth, opened: false, files: [], folders: [] });
+    const roots = this.policy.folders.filter((root) => root.access !== "none").map((root) => folder(root.path, 0));
+    const MORE = "… marks folders and files not shown here. List a folder to see all of it.";
+    // Room is counted as the lines are planned, a little over what they take, so the outline never runs past maxChars.
+    const entry = (name: string) => name.length + 5;
+    let size = MORE.length + 1;
+    const queue = [...roots];
+    const seen = new Map<string, string[]>();
+    for (let next = queue.shift(); next; next = queue.shift()) {
+      const names = await this.shown(next.directory);
+      if (!names) continue;
+      const files: string[] = [];
+      const folders: Folder[] = [];
+      const own = accessFor(this.policy, next.directory);
+      for (const name of names) {
+        if (name.endsWith("/")) {
+          folders.push(folder(path.join(next.directory, name.slice(0, -1)), next.depth + 1));
+          continue;
+        }
+        const level = accessFor(this.policy, path.join(next.directory, name));
+        // A file set apart from its folder can only be stricter, so the one label it can need is read only.
+        files.push(level === own ? name : `${name} (${ACCESS_LABEL[level].toLowerCase()})`);
+      }
+      const shown = files.slice(0, filesPerFolder);
+      // Its own line with an access note, its files and a "more files" line, and a line for each subfolder until it is
+      // opened. Opening it frees the line its parent held for it.
+      const cost =
+        this.label(next.directory).length + 18 + shown.reduce((sum, name) => sum + name.length + 3, 0) + (files.length > shown.length ? 20 : 0) +
+        folders.reduce((sum, child) => sum + entry(path.basename(child.directory)), 0) - (next.depth ? entry(path.basename(next.directory)) : 0);
+      if (size + cost > maxChars) break;
+      size += cost;
+      Object.assign(next, { opened: true, files, folders });
+      seen.set(next.directory, names);
+      queue.push(...folders.filter((child) => child.depth <= maxDepth));
+    }
+    const lines: string[] = [];
+    let cut = false;
+    // A folder's access is shown when it differs from its parent's, so a folder with no label has its parent's.
+    const noteFor = (directory: string, root = false) => {
+      const level = accessFor(this.policy, directory);
+      return root || level !== accessFor(this.policy, path.dirname(directory)) ? ` (${ACCESS_LABEL[level].toLowerCase()})` : "";
+    };
+    const write = (current: Folder, root: boolean) => {
+      const note = noteFor(current.directory, root);
+      if (!current.opened) {
+        lines.push(`${this.label(current.directory)}/…${note}`);
+        cut = true;
+        return;
+      }
+      const closed = current.folders.filter((child) => !child.opened);
+      const left = current.files.length - filesPerFolder;
+      const body = [
+        ...current.files.slice(0, filesPerFolder),
+        ...(left > 0 ? [`… ${left} more files`] : []),
+        ...closed.map((child) => `${path.basename(child.directory)}/…${noteFor(child.directory)}`),
+      ];
+      if (closed.length || left > 0) cut = true;
+      if (root || note || body.length) lines.push(`${this.label(current.directory)}/${note}`, ...body.map((line) => `  ${line}`));
+      for (const child of current.folders) if (child.opened) write(child, false);
+    };
+    for (const root of roots) write(root, true);
+    if (cut) lines.push(MORE);
+    // What it opened, by folder, so later changes there can be told (./changes).
+    return { text: lines.join("\n"), seen };
   }
 }

@@ -1,25 +1,15 @@
 import { app, ipcMain } from "electron";
 import { totalmem } from "node:os";
 import type { IpcMainEvent, IpcMainInvokeEvent, WebContents } from "electron";
-import {
-  deleteModel,
-  modelDetails,
-  mutateModel,
-} from "../src/features/model-settings/runtime-service";
-import {
-  searchHuggingFace,
-  downloadHuggingFace,
-} from "../src/features/model-settings/huggingface";
-import {
-  lookupOllama,
-  pullOllama,
-} from "../src/features/model-settings/ollama-library";
+import type { ManagedProbe } from "../src/model-server/types";
+import { modelServer } from "../src/model-server";
+import { searchHuggingFace } from "../src/features/model-settings/huggingface";
+import { lookupOllama } from "../src/features/model-settings/ollama-library";
 import {
   DownloadRegistry,
   validDisplay,
 } from "../src/features/model-settings/download-registry";
 import { hostingOf, validConnectionId, type Connection } from "../src/lib/connections";
-import { managerDelete, managerDownload, managerDownloads, managerInfo, managerLogs, managerModels, managerPlan, managerStart, managerStop } from "../src/features/model-settings/manager-client";
 import { hfToken } from "./hf-token";
 import type { RuntimeId, ServerLocation } from "../src/lib/models";
 import type {
@@ -47,27 +37,22 @@ function ollamaHost(location: ServerLocation): OllamaHost {
 interface Resolved extends RuntimeTarget {
   label: string;
   location: ServerLocation;
+  management?: ManagedProbe;
 }
 
 export function registerModelSettingsIPC(
   trusted: (event: IpcMainInvokeEvent | IpcMainEvent) => void,
   beforeMutation: () => void,
-  resolve: (connectionId: string) => { runtime: RuntimeId; value: RuntimeTarget["connection"]; label: string; location: ServerLocation; connection: Connection } | undefined,
+  resolve: (connectionId: string) => { runtime: RuntimeId; value: RuntimeTarget["connection"]; label: string; location: ServerLocation; connection: Connection; management?: ManagedProbe } | undefined,
 ) {
-  // Hosting is the person's permission line: on a third-party provider Endurance only sends requests. Checked here,
-  // not only in the window, so nothing the renderer asks can change models there.
-  function changeable(target: ConnectionTarget): Resolved {
-    const found = target && validConnectionId(target.connectionId) ? resolve(target.connectionId) : undefined;
-    if (found && hostingOf(found.connection) === "third-party")
-      throw new Error("Endurance doesn't change models on a third-party provider. Set its Hosting to Self-hosted in Settings → Connections to manage them.");
-    return boundTarget(target);
-  }
-  // The renderer names a connection; its address and secrets come from the main process's saved copy.
-  function boundTarget(target: ConnectionTarget): Resolved {
+  function boundTarget(target: ConnectionTarget, mutable = false): Resolved {
     const found = target && validConnectionId(target.connectionId) ? resolve(target.connectionId) : undefined;
     if (!found) throw new Error("This server is no longer listed. Refresh and retry.");
-    return { runtime: found.runtime, connection: { ...found.value }, label: found.label, location: found.location };
+    if (mutable && hostingOf(found.connection) === "third-party")
+      throw new Error("Endurance doesn't change models on a third-party provider. Set its Hosting to Self-hosted in Settings → Connections to manage them.");
+    return { runtime: found.runtime, connection: found.value, label: found.label, location: found.location, management: found.management };
   }
+  const changeable = (target: ConnectionTarget) => boundTarget(target, true);
   const active = new Map<
     string,
     { controller: AbortController; owner: WebContents }
@@ -96,7 +81,7 @@ export function registerModelSettingsIPC(
     (event, target: ConnectionTarget, modelId: string) => {
       trusted(event);
       const bound = boundTarget(target);
-      return modelDetails(bound, modelId).then((details) => (bound.location === "loopback" ? { ...details, hostMemory: totalmem() } : details));
+      return modelServer(bound).details(modelId).then((details) => (bound.location === "loopback" ? { ...details, hostMemory: totalmem() } : details));
     },
   );
   ipcMain.handle(
@@ -112,9 +97,14 @@ export function registerModelSettingsIPC(
       // The renderer only changes a model's context or deletes it; the runtime loads models as requests need them.
       if (action !== "context" && action !== "delete") throw new Error("Invalid model operation");
       beforeMutation();
-      if (action === "delete") return deleteModel(changeable(target), modelId);
+      const server = modelServer(changeable(target));
+      if (action === "delete") {
+        if (!server.remove) throw new Error("This runtime does not expose model deletion through the connected API.");
+        return server.remove(modelId);
+      }
       if (typeof context !== "number") throw new Error("Choose a context window");
-      return mutateModel(changeable(target), modelId, action, context);
+      if (!server.setContext) throw new Error("This runtime does not expose this model setting through the connected API.");
+      return server.setContext(modelId, context);
     },
   );
   ipcMain.handle(
@@ -165,9 +155,12 @@ export function registerModelSettingsIPC(
     (event, id: string, input: HFDownloadRequest, display: unknown) => {
       trusted(event);
       const target = { ...changeable(input), connectionId: input.connectionId };
-      const request = { repository: input?.repository, filename: input?.filename, runtime: target.runtime, connection: target.connection };
+      beforeMutation();
+      const server = modelServer(target);
+      const download = server.download;
+      if (!server.can.ggufSelector || !download) throw new Error("This server does not support this model download.");
       startDownload(event, id, target, display, (progress, signal) =>
-        downloadHuggingFace(request, progress, signal),
+        download({ repository: input.repository, filename: input.filename }, progress, signal),
       );
     },
   );
@@ -176,13 +169,13 @@ export function registerModelSettingsIPC(
     async (event, id: string, query: string, target?: ConnectionTarget) => {
       trusted(event);
       const found = target ? boundTarget(target) : undefined;
-      const bound = found?.runtime === "ollama" ? found : undefined;
+      const version = found && modelServer(found).version;
       const task = begin(id, event.sender);
       try {
         return await lookupOllama(
           query,
           task.signal,
-          bound ? { target: bound, host: ollamaHost(bound.location) } : {},
+          found && version ? { serverVersion: version, host: ollamaHost(found.location) } : {},
         );
       } finally {
         task.finish();
@@ -194,9 +187,11 @@ export function registerModelSettingsIPC(
     (event, id: string, input: OllamaPullRequest, display: unknown) => {
       trusted(event);
       const target = { ...changeable(input), connectionId: input.connectionId };
-      startDownload(event, id, target, display, (progress, signal) =>
-        pullOllama({ model: input?.model, runtime: target.runtime, connection: target.connection }, progress, signal),
-      );
+      beforeMutation();
+      const server = modelServer(target);
+      const download = server.download;
+      if (server.can.download !== "ollama-tag" || !download) throw new Error("Ollama library models install only in Ollama.");
+      startDownload(event, id, target, display, (progress, signal) => download({ model: input.model }, progress, signal));
     },
   );
   ipcMain.handle("models:downloads", (event) => {
@@ -212,52 +207,56 @@ export function registerModelSettingsIPC(
     const task = active.get(id);
     if (task?.owner === event.sender) task.controller.abort();
   });
-  // The vLLM manager on a self-hosted server (server/). Starting, stopping and deleting wait for replies to end.
-  const managed = (target: ConnectionTarget) => {
+  function managed(target: ConnectionTarget) {
     const bound = changeable(target);
-    if (bound.runtime !== "vllm") throw new Error("Only a vLLM connection can be a managed server.");
-    return bound.connection;
-  };
+    const found = bound.management;
+    const management = modelServer(bound).management;
+    if (!management || found?.status !== "managed") throw new Error("This server's management API is unavailable.");
+    return { management, info: found.info };
+  }
   const text = (value: unknown) => (typeof value === "string" ? value : "");
-  ipcMain.handle("manager:info", (event, target: ConnectionTarget) => {
+  ipcMain.handle("server:info", (event, target: ConnectionTarget) => {
     trusted(event);
-    return managerInfo(managed(target));
+    return managed(target).info;
   });
-  ipcMain.handle("manager:models", (event, target: ConnectionTarget) => {
+  ipcMain.handle("server:models", (event, target: ConnectionTarget) => {
     trusted(event);
-    return managerModels(managed(target));
+    return managed(target).management.models();
   });
-  ipcMain.handle("manager:plan", (event, target: ConnectionTarget, model: unknown, window: unknown) => {
+  ipcMain.handle("server:plan", (event, target: ConnectionTarget, model: unknown, window: unknown) => {
     trusted(event);
-    return managerPlan(managed(target), text(model), typeof window === "number" ? window : undefined);
+    return managed(target).management.plan(text(model), typeof window === "number" ? window : undefined);
   });
-  ipcMain.handle("manager:start", (event, target: ConnectionTarget, model: unknown, options: { window?: unknown; image?: unknown }) => {
+  ipcMain.handle("server:start", (event, target: ConnectionTarget, model: unknown, settings: { window?: unknown; image?: unknown }) => {
     trusted(event);
     beforeMutation();
-    const window = typeof options?.window === "number" && Number.isSafeInteger(options.window) ? options.window : undefined;
-    const image = typeof options?.image === "string" && options.image.trim() ? options.image.trim() : undefined;
-    return managerStart(managed(target), text(model), { ...(window ? { window } : {}), ...(image ? { image } : {}) });
+    const window = settings?.window;
+    if (window !== "largest" && (typeof window !== "number" || !Number.isSafeInteger(window))) throw new Error("Choose a context window.");
+    const image = settings?.image;
+    if (image !== undefined && image !== null && (typeof image !== "string" || !image.trim())) throw new Error("Choose an image or use the default.");
+    return managed(target).management.start(text(model), { window, image: typeof image === "string" ? image.trim() : image });
   });
-  ipcMain.handle("manager:stop", (event, target: ConnectionTarget, model: unknown) => {
+  ipcMain.handle("server:stop", (event, target: ConnectionTarget, model: unknown) => {
     trusted(event);
     beforeMutation();
-    return managerStop(managed(target), text(model));
+    return managed(target).management.stop(text(model));
   });
-  ipcMain.handle("manager:delete", (event, target: ConnectionTarget, model: unknown) => {
+  ipcMain.handle("server:delete", (event, target: ConnectionTarget, model: unknown) => {
     trusted(event);
     beforeMutation();
-    return managerDelete(managed(target), text(model));
+    return managed(target).management.remove(text(model));
   });
-  ipcMain.handle("manager:logs", (event, target: ConnectionTarget, model: unknown) => {
+  ipcMain.handle("server:logs", (event, target: ConnectionTarget, model: unknown) => {
     trusted(event);
-    return managerLogs(managed(target), text(model));
+    return managed(target).management.logs(text(model));
   });
-  ipcMain.handle("manager:download", (event, target: ConnectionTarget, model: unknown) => {
+  ipcMain.handle("server:download", (event, target: ConnectionTarget, model: unknown) => {
     trusted(event);
-    return managerDownload(managed(target), text(model), hfToken());
+    beforeMutation();
+    return managed(target).management.download(text(model), { hfToken: hfToken() });
   });
-  ipcMain.handle("manager:downloads", (event, target: ConnectionTarget) => {
+  ipcMain.handle("server:downloads", (event, target: ConnectionTarget) => {
     trusted(event);
-    return managerDownloads(managed(target));
+    return managed(target).management.downloads();
   });
 }

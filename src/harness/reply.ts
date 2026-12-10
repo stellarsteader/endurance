@@ -63,7 +63,7 @@ async function once(options: ReplyOptions, parts: Parts, retry: boolean) {
   const think = !retry;
   const system = retry ? `${options.system}\n\n${DIRECT}` : options.system;
   const measured = await measure(body, system, options.messages, think && thinks(body));
-  const output = outputPlan(body.runtime, measured.budget, measured.input, measured.cap, think && thinks(body), retry);
+  const output = outputPlan(body.runtime, measured.budget, measured.input, measured.cap, think && thinks(body), retry, body.connection.managed);
   // Only the sampling the person set for the model is sent; the rest stays the model's own or the runtime's.
   const sent = tuned(body, think && thinks(body), output);
   const input = makeRequest(

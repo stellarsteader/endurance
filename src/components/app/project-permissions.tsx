@@ -278,7 +278,11 @@ export function ProjectPermissions({ projectId }: { projectId: string }) {
         </div>
         <div aria-label="Always allowed" className={list} ref={ruleList} role="list" tabIndex={-1}>
           {rules.length === 0 ? (
-            <Empty>Nothing yet. Choosing Always allow when a chat here asks to run a command or go online adds it, for every chat in this project.</Empty>
+            <Empty>
+              {typeof window !== "undefined" && window.endurance?.platform === "win32"
+                ? "Nothing yet. Choosing Always allow when a chat here asks to go online adds it, for every chat in this project."
+                : "Nothing yet. Choosing Always allow when a chat here asks to run a command or go online adds it, for every chat in this project."}
+            </Empty>
           ) : (
             rules.slice(0, rulesShown).map((rule, index) => (
               <RuleRow chat={rule.chatId ? threads.find((thread) => thread.id === rule.chatId) : undefined} key={ruleId(rule)} onRemove={() => remove([rule], index)} rule={rule} />

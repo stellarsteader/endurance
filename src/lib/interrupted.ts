@@ -2,6 +2,8 @@
  * A reply that ended without finishing, and the steps whose outcome nobody saw. Pure functions
  * over the saved message, so a reply stopped a moment ago and one found after the app restarted read the same.
  */
+import { abilitiesOf } from "../model-server/abilities";
+import type { RuntimeId } from "./models";
 import { isToolPart, toolNameOf } from "./derive";
 import { stepTitle } from "./trace";
 import type { AppUIMessage, ShellOutput } from "./types";
@@ -79,8 +81,6 @@ export function waitingQuestion(messages: AppUIMessage[], now = Date.now()) {
   return undefined;
 }
 
-/** Runtimes that go on writing a trailing assistant message (harness/continuation CONTINUES lists the same). */
-const CONTINUES_IN_PLACE: readonly string[] = ["ollama", "llamacpp", "vllm", "sglang"];
 /** Parts a reply that was only writing can hold; anything else means it used tools or the agent. */
 const WRITING_ONLY = new Set(["text", "reasoning", "step-start", "data-fit", "data-instructions"]);
 
@@ -88,8 +88,8 @@ const WRITING_ONLY = new Set(["text", "reasoning", "step-start", "data-fit", "da
  * Whether Continue can go on in the same reply (harness/resume): it was only writing, has text to go on from, left
  * nothing uncertain, and its runtime continues a trailing reply. Otherwise Continue asks in a new turn.
  */
-export function continuesInPlace(message: AppUIMessage, interruption: Interruption, runtime: string | undefined) {
-  if (!runtime || !CONTINUES_IN_PLACE.includes(runtime) || interruption.cause === "expired" || interruption.unknown.length) return false;
+export function continuesInPlace(message: AppUIMessage, interruption: Interruption, runtime: RuntimeId | undefined, managed?: boolean) {
+  if (!runtime || !abilitiesOf(runtime, managed).continuation || interruption.cause === "expired" || interruption.unknown.length) return false;
   if (!message.parts.every((part) => WRITING_ONLY.has(part.type))) return false;
   return message.parts.some((part) => part.type === "text" && part.text.trim());
 }
@@ -117,6 +117,7 @@ export function unansweredApprovals(messages: AppUIMessage[]) {
     const input = part.input as { command?: string; question?: string; title?: string } | undefined;
     if (name === "run_shell") return [`running \`${input?.command ?? "a command"}\``];
     if (name === "web_access") return ["going online"];
+    if (name === "fetch_access") return [`opening pages on ${(input as { host?: string } | undefined)?.host ?? "a site"}`];
     if (name === "plan_approval") return [`the plan${input?.title ? ` "${input.title}"` : ""}`];
     if (name === "user_question") return [`your question${input?.question ? ` "${input.question}"` : ""}`];
     return [name];

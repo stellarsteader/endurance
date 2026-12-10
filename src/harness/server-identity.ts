@@ -14,7 +14,7 @@ const record = (value: unknown): Record<string, unknown> => (value !== null && t
  * The runtime a saved connection's own endpoints name, or undefined when none does. The model list is read
  * first because vLLM names itself there (owned_by "vllm").
  */
-export async function identifyServer(connection: RuntimeConnection, transport: typeof fetch = fetch): Promise<RuntimeId | undefined> {
+export async function identifyServer(connection: RuntimeConnection, transport: typeof fetch = fetch, managed?: boolean): Promise<RuntimeId | undefined> {
   let base: string;
   try {
     base = endpoint(connection);
@@ -25,11 +25,11 @@ export async function identifyServer(connection: RuntimeConnection, transport: t
     .then(async (response) => (response.ok ? record(await response.json()) : {}))
     .catch(() => ({}) as Record<string, unknown>);
   const models = Array.isArray(list.data) ? list.data.map(record) : undefined;
-  return identify(serverRoot(base), connection, transport, models).catch(() => undefined);
+  return identify(serverRoot(base), connection, transport, models, managed).catch(() => undefined);
 }
 
 /** The runtimes' default addresses. Only these are scanned, and all are on localhost, never the network. */
-export const DEFAULT_ADDRESSES: readonly string[] = [...new Set(RUNTIMES.flatMap((runtime) => (runtime.baseUrl ? [runtime.baseUrl] : [])))];
+export const DEFAULT_ADDRESSES: readonly string[] = [...new Set(RUNTIMES.flatMap((runtime) => (runtime.id === "vllm" ? [runtime.baseUrl, "http://127.0.0.1:8100/v1"] : runtime.baseUrl ? [runtime.baseUrl] : [])))];
 
 /**
  * Servers answering at the default addresses that `skip` does not exclude. Each is named only when its own
