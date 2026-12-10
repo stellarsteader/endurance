@@ -59,6 +59,7 @@ export const roomFor = (running: number) => running < MAX_TERMINALS;
 // ---------------------------------------------------------------------------- what the sandbox refused
 
 /** Color, cursor and title sequences, which split the words an error line is matched by. */
+// eslint-disable-next-line no-control-regex -- the pattern matches terminal escape bytes.
 const ESCAPE = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]/g;
 /** The most of an unfinished line kept between chunks of output. */
 const PARTIAL = 2000;
