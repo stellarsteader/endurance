@@ -39,7 +39,7 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
-import { draftFor, keepDraft } from "@/lib/drafts";
+import { draftFor, keepDraft, type Draft } from "@/lib/drafts";
 import { cn } from "@/lib/utils";
 import type { ChatStatus, FileUIPart, SourceDocumentUIPart } from "ai";
 import {
@@ -70,6 +70,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -253,70 +254,84 @@ export const PromptInputProvider = ({
   draftKey,
   children,
 }: PromptInputProviderProps) => {
-  // ----- textInput state
-  const [textInput, setTextInput] = useState(
-    () => (draftKey ? draftFor(draftKey)?.text : undefined) ?? initialTextInput
+  const [draft, setDraft] = useState<Draft>(
+    () => (draftKey ? draftFor(draftKey) : undefined) ?? { text: initialTextInput, files: [] }
   );
-  const clearInput = useCallback(() => setTextInput(""), []);
+  const draftRef = useRef(draft);
+  const savedDraft = useRef<Draft | undefined>(undefined);
+  const mounted = useRef(false);
+  const { text: textInput, files: attachmentFiles } = draft;
 
-  // ----- attachments state (global when wrapped)
-  const [attachmentFiles, setAttachmentFiles] = useState<
-    (FileUIPart & { id: string })[]
-  >(() => (draftKey ? draftFor(draftKey)?.files : undefined) ?? []);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    if (draftKey) {
+      keepDraft(draftKey, draftRef.current);
+      savedDraft.current = draftFor(draftKey);
+    }
+    return () => {
+      mounted.current = false;
+    };
+  }, [draftKey]);
 
-  // A chat's draft follows what is in the composer, so it is there when the chat opens again.
-  useEffect(() => {
-    if (draftKey) keepDraft(draftKey, { text: textInput, files: attachmentFiles });
-  }, [draftKey, textInput, attachmentFiles]);
+  const updateDraft = useCallback(
+    (update: (current: Draft) => Draft) => {
+      if (!mounted.current || (draftKey && draftFor(draftKey) !== savedDraft.current)) return;
+      const next = update(draftRef.current);
+      if (next === draftRef.current) return;
+      draftRef.current = next;
+      // Navigation can inspect the draft in the same event as a composer change.
+      if (draftKey) {
+        keepDraft(draftKey, next);
+        savedDraft.current = draftFor(draftKey);
+      }
+      setDraft(next);
+    },
+    [draftKey]
+  );
+  const setTextInput = useCallback(
+    (text: string) => updateDraft((current) => current.text === text ? current : { ...current, text }),
+    [updateDraft]
+  );
+  const clearInput = useCallback(() => setTextInput(""), [setTextInput]);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   // oxlint-disable-next-line eslint(no-empty-function)
   const openRef = useRef<() => void>(() => {});
 
-  const add = useCallback((files: File[] | FileList) => {
-    const incoming = [...files];
-    if (incoming.length === 0) {
-      return;
-    }
+  const add = useCallback(
+    (files: File[] | FileList) => {
+      if (files.length === 0) return;
+      updateDraft((current) => {
+        const added = [...files].map((file) => ({
+          filename: file.name,
+          id: nanoid(),
+          mediaType: file.type,
+          type: "file" as const,
+          url: URL.createObjectURL(file),
+        }));
+        return { ...current, files: [...current.files, ...added] };
+      });
+    },
+    [updateDraft]
+  );
 
-    setAttachmentFiles((prev) => [
-      ...prev,
-      ...incoming.map((file) => ({
-        filename: file.name,
-        id: nanoid(),
-        mediaType: file.type,
-        type: "file" as const,
-        url: URL.createObjectURL(file),
-      })),
-    ]);
-  }, []);
+  const remove = useCallback(
+    (id: string) => updateDraft((current) => {
+      const found = current.files.find((f) => f.id === id);
+      if (!found) return current;
+      if (found.url) URL.revokeObjectURL(found.url);
+      return { ...current, files: current.files.filter((f) => f.id !== id) };
+    }),
+    [updateDraft]
+  );
 
-  const remove = useCallback((id: string) => {
-    setAttachmentFiles((prev) => {
-      const found = prev.find((f) => f.id === id);
-      if (found?.url) {
-        URL.revokeObjectURL(found.url);
-      }
-      return prev.filter((f) => f.id !== id);
-    });
-  }, []);
-
-  const clear = useCallback(() => {
-    setAttachmentFiles((prev) => {
-      for (const f of prev) {
-        if (f.url) {
-          URL.revokeObjectURL(f.url);
-        }
-      }
-      return [];
-    });
-  }, []);
-
-  // Keep a ref to attachments for cleanup on unmount (avoids stale closure)
-  const attachmentsRef = useRef(attachmentFiles);
-
-  useEffect(() => {
-    attachmentsRef.current = attachmentFiles;
-  }, [attachmentFiles]);
+  const clear = useCallback(
+    () => updateDraft((current) => {
+      if (current.files.length === 0) return current;
+      for (const f of current.files) if (f.url) URL.revokeObjectURL(f.url);
+      return { ...current, files: [] };
+    }),
+    [updateDraft]
+  );
 
   // Cleanup blob URLs on unmount to prevent memory leaks; a chat's draft keeps its own until it is sent or deleted.
   useEffect(
@@ -324,7 +339,7 @@ export const PromptInputProvider = ({
       if (draftKey) {
         return;
       }
-      for (const f of attachmentsRef.current) {
+      for (const f of draftRef.current.files) {
         if (f.url) {
           URL.revokeObjectURL(f.url);
         }
@@ -367,7 +382,7 @@ export const PromptInputProvider = ({
         value: textInput,
       },
     }),
-    [textInput, clearInput, attachments, __registerFileInput]
+    [textInput, setTextInput, clearInput, attachments, __registerFileInput]
   );
 
   return (

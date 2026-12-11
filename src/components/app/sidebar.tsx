@@ -21,6 +21,7 @@ import { Input } from "@/components/ui/input";
 import { Kbd } from "@/components/ui/kbd";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { draftPreview, hasDraft, subscribeToDraft } from "@/lib/drafts";
 import { getModel } from "@/lib/models";
 import type { DropPosition } from "@/lib/ordering";
 import { buildGroups, reorderGroups, reorderThreads, threadModel, type ThreadGroup } from "@/lib/sidebar-groups";
@@ -69,8 +70,9 @@ import {
   SparklesIcon,
   SquarePenIcon,
   Trash2Icon,
+  XIcon,
 } from "lucide-react";
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useMemo, useState, useSyncExternalStore } from "react";
 import { toast } from "sonner";
 import { SettingsNav } from "./settings-nav";
 import { SidebarUpdate } from "./updates";
@@ -122,6 +124,9 @@ const pressedRow =
  */
 const rowAction =
   "size-6 rounded-[4px] dark:not-aria-expanded:hover:bg-[color-mix(in_srgb,var(--muted)_50%,color-mix(in_srgb,var(--sidebar-accent)_60%,var(--sidebar)))]";
+const selectedChatRow = "bg-sidebar-accent text-sidebar-accent-foreground";
+const unselectedChatRow = "text-sidebar-foreground/80 hover:bg-sidebar-accent/60 has-[:focus-visible]:bg-sidebar-accent/60";
+const titleFade = "block min-w-0 flex-1 overflow-hidden whitespace-nowrap [mask-image:linear-gradient(to_right,#000_calc(100%-2rem),transparent)] [-webkit-mask-image:linear-gradient(to_right,#000_calc(100%-2rem),transparent)]";
 
 const toggle = <T,>(list: T[], value: T) =>
   list.includes(value) ? list.filter((v) => v !== value) : [...list, value];
@@ -380,12 +385,59 @@ function useBothRefs(a: (node: HTMLElement | null) => void, b: (node: HTMLElemen
   );
 }
 
+function useDraftSubscription(id: string) {
+  return useCallback((listener: () => void) => subscribeToDraft(id, listener), [id]);
+}
+
+function DraftIcon() {
+  return <PencilIcon aria-label="Unsent draft" className="size-3.5 shrink-0 text-muted-foreground" role="img" />;
+}
+
+function DraftCard({ thread, projectName, query }: { thread: Thread; projectName?: string; query: string }) {
+  const { activeId, librarySection, selectThread, deleteThread } = useStore();
+  const preview = useSyncExternalStore(useDraftSubscription(thread.id), () => draftPreview(thread.id), () => undefined);
+  if (preview === undefined) return null;
+  if (query && !preview.toLowerCase().includes(query) && !projectName?.toLowerCase().includes(query)) return null;
+  const active = thread.id === activeId && librarySection === null;
+
+  return (
+    <div className={cn("group/draft relative rounded-[6px] text-[13px] leading-[1.4] transition-colors", active ? selectedChatRow : unselectedChatRow)}>
+      <button
+        aria-current={active || undefined}
+        className="flex h-12 w-full min-w-0 flex-col justify-center pr-1 pl-2 text-left outline-none"
+        onClick={() => selectThread(thread.id)}
+        type="button"
+      >
+        <span className="flex h-[1.4em] w-full items-center gap-2 text-muted-foreground">
+          <DraftIcon />
+          {projectName && <span className={titleFade}>{projectName}</span>}
+        </span>
+        <span className={cn(titleFade, "w-full flex-none")}>{preview}</span>
+      </button>
+      <Button
+        aria-label="Discard draft"
+        className={cn(
+          rowAction,
+          "pointer-events-none absolute inset-y-0 right-0.5 z-10 my-auto opacity-0 transition-opacity duration-150 group-focus-within/draft:pointer-events-auto group-focus-within/draft:opacity-100 group-hover/draft:pointer-events-auto group-hover/draft:opacity-100 motion-reduce:transition-none"
+        )}
+        onClick={() => deleteThread(thread.id)}
+        size="icon-xs"
+        type="button"
+        variant="ghost"
+      >
+        <XIcon />
+      </Button>
+    </div>
+  );
+}
+
 function ThreadRow({ thread, group, indent, reorderable }: { thread: Thread; group: ThreadGroup; indent: boolean; reorderable: boolean }) {
   const { activeId, selectThread, updateThread, deleteThread, statuses, projects, librarySection } = useStore();
   const [renaming, setRenaming] = useState(false);
   const [draft, setDraft] = useState(thread.title);
   // While the Library page is open, its button is the one selected row; the chat behind it is not shown.
   const active = thread.id === activeId && librarySection === null;
+  const showDraft = useSyncExternalStore(useDraftSubscription(thread.id), () => !active && hasDraft(thread.id), () => false);
   const status = statuses[thread.id];
   const spot: ChatSpot = { groupKey: group.key };
   const drag = useReorderDrag({ kind: "chat", id: thread.id, data: spot }, !reorderable || renaming);
@@ -402,7 +454,7 @@ function ThreadRow({ thread, group, indent, reorderable }: { thread: Thread; gro
         indent ? "pl-[calc(0.5rem+15px+0.5rem)]" : "pl-2",
         drag.dragging && "opacity-40",
         // Keyboard focus reads like hover: the row's own fill, not an outline around the title.
-        active ? "bg-sidebar-accent text-sidebar-accent-foreground" : "text-sidebar-foreground/80 hover:bg-sidebar-accent/60 has-[:focus-visible]:bg-sidebar-accent/60"
+        active ? selectedChatRow : unselectedChatRow
       )}
       ref={ref}
     >
@@ -428,9 +480,8 @@ function ThreadRow({ thread, group, indent, reorderable }: { thread: Thread; gro
       ) : (
         <button className="flex min-w-0 flex-1 items-center gap-2 text-left outline-none" onClick={() => selectThread(thread.id)} type="button">
           {thread.temporary && <GhostIcon className="size-3.5 shrink-0 text-muted-foreground" />}
-          <span className="block min-w-0 flex-1 overflow-hidden whitespace-nowrap [mask-image:linear-gradient(to_right,#000_calc(100%-2rem),transparent)] [-webkit-mask-image:linear-gradient(to_right,#000_calc(100%-2rem),transparent)]">
-            {thread.title}
-          </span>
+          {showDraft && <DraftIcon />}
+          <span className={titleFade}>{thread.title}</span>
         </button>
       )}
       {/* Status and the options button share one slot. Pointing at the row, tabbing to it or opening its menu
@@ -449,7 +500,7 @@ function ThreadRow({ thread, group, indent, reorderable }: { thread: Thread; gro
               data-row-actions=""
               className={cn(
                 rowAction,
-                "absolute top-1/2 right-0.5 z-10 -translate-y-1/2 opacity-0 transition-opacity duration-150 group-hover/row:opacity-100 group-has-[:focus-visible]/row:opacity-100 aria-expanded:opacity-100 motion-reduce:transition-none"
+                "absolute inset-y-0 right-0.5 z-10 my-auto opacity-0 transition-opacity duration-150 group-hover/row:opacity-100 group-has-[:focus-visible]/row:opacity-100 aria-expanded:opacity-100 motion-reduce:transition-none"
               )}
               size="icon-xs"
               variant="ghost"
@@ -525,8 +576,8 @@ export function ProjectSettingsHost() {
 
 const projectPath = (project: Project) => project.access?.folders[0]?.path;
 
-function ProjectMenu({ project, chatIds }: { project: Project; chatIds: string[] }) {
-  const { updateProject, removeProject, restoreProject, newThread, openProjectSettings } = useStore();
+function ProjectMenu({ project }: { project: Project }) {
+  const { threads, updateProject, removeProject, restoreProject, newThread, openProjectSettings } = useStore();
   return (
     <>
       <DropdownMenu>
@@ -580,7 +631,8 @@ function ProjectMenu({ project, chatIds }: { project: Project; chatIds: string[]
           )}
           <DropdownMenuItem
             className={filterSubRow}
-            onClick={() =>
+            onClick={() => {
+              const chatIds = threads.filter((thread) => thread.projectId === project.id).map((thread) => thread.id);
               removeProject(project.id).then(
                 () =>
                   toast(`Removed “${project.name}”`, {
@@ -588,8 +640,8 @@ function ProjectMenu({ project, chatIds }: { project: Project; chatIds: string[]
                     action: { label: "Undo", onClick: () => restoreProject(project, chatIds).catch(projectError) },
                   }),
                 projectError
-              )
-            }
+              );
+            }}
             variant="destructive"
           >
             <FolderMinusIcon className="size-[15px]" /> Remove project
@@ -675,7 +727,7 @@ function GroupSection({ group, reorderable }: { group: ThreadGroup; reorderable:
         <div
           data-row-actions=""
           className="pointer-events-none absolute top-1/2 right-0.5 z-10 flex -translate-y-1/2 items-center opacity-0 group-hover/project:pointer-events-auto group-hover/project:opacity-100 group-has-[[data-popup-open]]/project:pointer-events-auto group-has-[[data-popup-open]]/project:opacity-100">
-          {project && <ProjectMenu chatIds={group.items.map((t) => t.id)} project={project} />}
+          {project && <ProjectMenu project={project} />}
           <Button
             aria-label={`New chat in ${group.label}`}
             className={rowAction}
@@ -792,11 +844,29 @@ export function Sidebar() {
   const { threads, projects, sidebarView, statuses, newThread, openNewProject, settingsSection, setSettingsSection, librarySection, setLibrarySection } = useStore();
   const [query, setQuery] = useState("");
   const settingsOpen = settingsSection !== null;
+  const emptyThreads = useMemo(
+    () => threads.filter((thread) => !hasMessages(thread)).sort((a, b) => b.createdAt - a.createdAt),
+    [threads]
+  );
+  const emptyPinned = useMemo(() => emptyThreads.filter((thread) => thread.pinned), [emptyThreads]);
+  const subscribeToPinnedDrafts = useCallback(
+    (listener: () => void) => {
+      const subscriptions = emptyPinned.map(({ id }) => subscribeToDraft(id, listener));
+      return () => subscriptions.forEach((unsubscribe) => unsubscribe());
+    },
+    [emptyPinned]
+  );
+  const pinnedDraftIds = useSyncExternalStore(
+    subscribeToPinnedDrafts,
+    () => emptyPinned.filter(({ id }) => hasDraft(id)).map(({ id }) => id).join("\n"),
+    () => ""
+  );
   const groups = useMemo(
-    () => buildGroups(threads, projects, sidebarView, statuses, query),
-    [threads, projects, sidebarView, statuses, query]
+    () => buildGroups(threads, projects, sidebarView, statuses, query, new Set(pinnedDraftIds ? pinnedDraftIds.split("\n") : [])),
+    [threads, projects, sidebarView, statuses, query, pinnedDraftIds]
   );
   const reorder = useSidebarReorder(groups);
+  const draftQuery = query.trim().toLowerCase();
   // Search results are a partial list; a drop among them would place chats next to ones the person cannot see.
   const reorderable = !query.trim();
   const filtered =
@@ -849,16 +919,26 @@ export function Sidebar() {
       </div>
       <ScrollArea className="-mr-2 min-h-0 flex-1" scrollbarClassName="w-1 p-0">
         <Reorderable {...reorder}>
-        <div className="flex flex-col gap-3 pr-2 pb-2">
-          {groups.map((g) => (
-            <GroupSection group={g} key={g.key} reorderable={reorderable} />
-          ))}
-          {groups.length === 0 && (
-            <p className="px-2 py-6 text-center text-muted-foreground text-xs">
-              {query || filtered ? "No chats match your search or filters." : "Your chats will appear here."}
-            </p>
-          )}
-        </div>
+          <div className="flex flex-col gap-3 pr-2 pb-2">
+            <div className="peer flex flex-col gap-0.5 empty:hidden">
+              {emptyThreads.map((thread) => (
+                <DraftCard
+                  key={thread.id}
+                  projectName={projects.find((project) => project.id === thread.projectId)?.name}
+                  query={draftQuery}
+                  thread={thread}
+                />
+              ))}
+            </div>
+            {groups.map((g) => (
+              <GroupSection group={g} key={g.key} reorderable={reorderable} />
+            ))}
+            {groups.length === 0 && (
+              <p className="px-2 py-6 text-center text-muted-foreground text-xs peer-has-[button]:hidden">
+                {query || filtered ? "No chats match your search or filters." : "Your chats will appear here."}
+              </p>
+            )}
+          </div>
         </Reorderable>
       </ScrollArea>
       </div>

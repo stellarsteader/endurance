@@ -27,7 +27,7 @@ import type { WorkspacePolicy } from "./workspace-policy";
 import type { HistorySession, SessionInput } from "./history-api";
 import type { StoredProject } from "./workspace-api";
 import type { AllowRule } from "./permissions";
-import { dropDraft } from "./drafts";
+import { dropDraft, hasDraft } from "./drafts";
 
 export interface Thread {
   id: string;
@@ -48,6 +48,8 @@ export interface Thread {
 
 /** Whether a chat has messages, read or not. */
 export const hasMessages = (thread: Thread) => thread.messages.length > 0 || (thread.loaded === false && (thread.messageCount ?? 0) > 0);
+const isEmptyThread = (thread: Thread, status: ThreadStatus | undefined) =>
+  status !== "streaming" && status !== "awaiting" && !hasMessages(thread) && !hasDraft(thread.id);
 
 export interface ProjectFolder {
   id: string;
@@ -201,7 +203,7 @@ interface StoreActions {
   setSidebarView: (patch: Partial<SidebarView>) => void;
   markAllRead: () => void;
   selectThread: (id: string) => void;
-  updateThread: (id: string, patch: Partial<Thread>) => void;
+  updateThread: (id: string, patch: Partial<Thread> | ((thread: Thread) => Partial<Thread> | undefined)) => void;
   deleteThread: (id: string) => void;
   setSettings: (patch: Partial<ChatSettings>) => void;
   /**
@@ -482,10 +484,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       window.localStorage.removeItem(LEGACY_MIGRATED_KEY);
       if (cancelled) return;
       const stored = sessions.map(fromSession);
+      const storedIds = new Set(stored.map((thread) => thread.id));
       for (const thread of stored) persisted.current.set(thread.id, thread);
       setState((s) => ({
         ...s,
-        threads: [...s.threads.filter((thread) => thread.temporary || (!hasMessages(thread) && !stored.some((item) => item.id === thread.id))), ...stored],
+        threads: [...s.threads.filter((thread) => thread.temporary || !storedIds.has(thread.id)), ...stored],
       }));
       setHistoryReady(true);
     })().catch(() => setHistoryReady(true));
@@ -555,7 +558,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       window.localStorage.setItem(
         STORAGE_KEY,
         JSON.stringify({
-          threads: window.enduranceHistory ? undefined : threads.filter((t) => !t.temporary),
+          threads: window.enduranceHistory ? undefined : threads.filter((t) => !t.temporary && hasMessages(t)),
           // Kept in localStorage only until the main process has the projects.
           projects: window.enduranceWorkspace && projectsReady ? undefined : projects,
           sidebarView,
@@ -580,12 +583,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       const thread = { ...blankThread(opts?.temporary, projectId), id };
       const reuse =
         current &&
-        !hasMessages(current) &&
+        isEmptyThread(current, s.statuses[current.id]) &&
         !current.temporary &&
         !opts?.temporary &&
         current.projectId === projectId;
       if (reuse) return { ...s, librarySection: null };
-      const threads = s.threads.filter((t) => hasMessages(t) || t.pinned);
+      const threads = s.threads.filter((t) => t.pinned || !isEmptyThread(t, s.statuses[t.id]));
       return { ...s, threads: [thread, ...threads], activeId: thread.id, librarySection: null };
     });
     return id;
@@ -668,16 +671,22 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       activeId: id,
       // Choosing a chat leaves the Library page, which shares the sidebar with the chat list.
       librarySection: null,
-      threads: s.threads.filter((t) => hasMessages(t) || t.id === id || t.pinned),
+      threads: s.threads.filter((t) => t.id === id || t.pinned || !isEmptyThread(t, s.statuses[t.id])),
       statuses: s.statuses[id] === "unread" ? { ...s.statuses, [id]: "idle" } : s.statuses,
     }));
   }, []);
 
-  const updateThread = useCallback((id: string, patch: Partial<Thread>) => {
-    setState((s) => ({
-      ...s,
-      threads: s.threads.map((t) => (t.id === id ? { ...t, ...patch } : t)),
-    }));
+  const updateThread = useCallback<StoreActions["updateThread"]>((id, patch) => {
+    setState((s) => {
+      const index = s.threads.findIndex((thread) => thread.id === id);
+      if (index === -1) return s;
+      const thread = s.threads[index];
+      const next = typeof patch === "function" ? patch(thread) : patch;
+      if (!next) return s;
+      const threads = s.threads.slice();
+      threads[index] = { ...thread, ...next };
+      return { ...s, threads };
+    });
   }, []);
 
   const deleteThread = useCallback((id: string) => {

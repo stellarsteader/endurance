@@ -1,3 +1,4 @@
+import { hasDraft } from "./drafts";
 import { getModel } from "./models";
 import { materialize, moveId, rankOf, type DropPosition } from "./ordering";
 import { hasMessages, type OrderBy, type Project, type SidebarView, type Thread, type ThreadStatus } from "./store";
@@ -66,12 +67,13 @@ export function buildGroups(
   projects: Project[],
   view: SidebarView,
   statuses: Record<string, ThreadStatus>,
-  query: string
+  query: string,
+  pinnedDrafts: ReadonlySet<string>
 ): ThreadGroup[] {
   const { filters } = view;
   const q = query.trim().toLowerCase();
   const visible = threads.filter((t) => {
-    if (!hasMessages(t) && !t.pinned) return false;
+    if (!hasMessages(t) && (!t.pinned || pinnedDrafts.has(t.id))) return false;
     if (q && !t.title.toLowerCase().includes(q)) return false;
     if (filters.statuses.length && !filters.statuses.includes(threadStatus(t, statuses))) return false;
     if (filters.models.length && !filters.models.includes(threadModel(t) ?? "")) return false;
@@ -171,7 +173,7 @@ export function buildGroups(
 /** Chats the sidebar can list, in the order the current sort puts them across every group. */
 const listedThreadIds = (threads: Thread[], view: SidebarView) =>
   threads
-    .filter((t) => !t.temporary && (hasMessages(t) || t.pinned))
+    .filter((t) => !t.temporary && (hasMessages(t) || (t.pinned && !hasDraft(t.id))))
     .sort(compareThreads(view))
     .map((t) => t.id);
 
