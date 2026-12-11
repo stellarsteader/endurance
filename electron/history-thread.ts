@@ -2,7 +2,7 @@
  * The history thread: owns the history database, the attachments folder and the data key, so encryption, the
  * first encryption of an older history, key rotation and VACUUM never hold up the windows and IPC on the main
  * thread. It is a worker thread of the main process, so the key never leaves the process. Calls are answered one
- * at a time, in the order they came; everything here is synchronous.
+ * at a time, in the order they came, including the streamed archive write.
  */
 import { chmodSync } from "node:fs";
 import { parentPort } from "node:worker_threads";
@@ -38,6 +38,7 @@ const methods = {
     folder.removePlain();
     // A key rotation the app was stopped in leaves files no message names.
     if (request.settled) folder.removeUnreferenced(store.attachmentIds());
+    store.finishChatDeletion(folder);
     try {
       chmodSync(request.file, 0o600);
     } catch {
@@ -69,6 +70,14 @@ const methods = {
   messages: (session: string) => opened().store.messages(session),
   saveSession: (session: SessionInput) => opened().store.saveSession(session),
   deleteSession: (id: string) => opened().store.deleteSession(id),
+  deleteAllChats() {
+    const { store, folder } = opened();
+    return store.deleteAllChats(folder);
+  },
+  writeChatsZip(file: string) {
+    const { store, folder } = opened();
+    return store.writeChatsZip(file, folder);
+  },
   listRequests: () => opened().store.listRequests(),
   deleteRequest: (id: string) => opened().store.deleteRequest(id),
   clearRequests: () => opened().store.clearRequests(),
@@ -86,11 +95,14 @@ const methods = {
 };
 export type HistoryMethods = typeof methods;
 
+let pending = Promise.resolve();
 port.on("message", ({ call, method, args }: { call: number; method: keyof HistoryMethods; args: unknown[] }) => {
-  try {
-    const value = (methods[method] as (...values: unknown[]) => unknown)(...args);
-    port.postMessage({ type: "result", call, ok: true, value } satisfies HistoryResult);
-  } catch (error) {
-    port.postMessage({ type: "result", call, ok: false, error: error instanceof Error ? error.message : String(error), mismatch: error instanceof HistoryKeyMismatch } satisfies HistoryResult);
-  }
+  pending = pending.then(async () => {
+    try {
+      const value = await (methods[method] as (...values: unknown[]) => unknown)(...args);
+      port.postMessage({ type: "result", call, ok: true, value } satisfies HistoryResult);
+    } catch (error) {
+      port.postMessage({ type: "result", call, ok: false, error: error instanceof Error ? error.message : String(error), mismatch: error instanceof HistoryKeyMismatch } satisfies HistoryResult);
+    }
+  });
 });

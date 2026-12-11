@@ -38,6 +38,9 @@ export interface HistoryRequest {
 export interface HistorySettings {
   retainRequests: boolean;
 }
+export interface DeleteChatsResult {
+  cleanupError?: string;
+}
 /**
  * Whether the encrypted history can be opened. Locked, it says why: no usable keychain ("keystore"), the keychain
  * did not open the key ("unreadable"), or the key is gone and only starting over helps ("missing").
@@ -57,6 +60,8 @@ export interface HistoryAPI {
   messages(sessionId: string): Promise<AppUIMessage[]>;
   saveSession(session: SessionInput): Promise<void>;
   deleteSession(id: string): Promise<void>;
+  exportAllChats(): Promise<"saved" | "canceled">;
+  deleteAllChats(): Promise<DeleteChatsResult>;
   requests(): Promise<HistoryRequest[]>;
   deleteRequest(id: string): Promise<void>;
   clearRequests(): Promise<void>;

@@ -7,13 +7,20 @@
  * folders and Always allow rules, and kept request contents. IDs, times, token counts and request outcomes stay readable for ordering.
  */
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
+import { createWriteStream, existsSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
-import type { HistoryRequest, HistorySession, HistorySettings, RequestStatus, SessionInput } from "../lib/history-api";
+import type { Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
+// @ts-expect-error zip-stream does not ship TypeScript declarations.
+import ZipStream from "zip-stream";
+import { attachmentId } from "../lib/attachments";
+import { chatJSON } from "../lib/chat-export";
+import type { DeleteChatsResult, HistoryRequest, HistorySession, HistorySettings, RequestStatus, SessionInput } from "../lib/history-api";
 import { MAX_INSTRUCTIONS, type StoredProject } from "../lib/workspace-api";
 import { isApproval, isEffort, type AppUIMessage, type ChatChoice } from "../lib/types";
 import { cleanRules } from "../lib/permissions";
 import { sanitizePolicy } from "../lib/workspace-policy";
+import type { AttachmentFolder } from "./attachment-folder";
 import type { Vault } from "./vault";
 
 export const MAX_REQUESTS = 100;
@@ -100,6 +107,48 @@ function cleanProject(input: StoredProject): StoredProject {
 
 const digest = (text: string) => createHash("sha256").update(text).digest("base64");
 const ATTACHMENT = /attachment:([a-f0-9]{64})/g;
+const CLEANUP_PENDING = "chatAttachmentCleanupPending";
+const RESERVED_NAME = /^(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³]|CONIN\$|CONOUT\$)(?:\s*\.|$)/i;
+const INLINE_ATTACHMENT = /^data:[^,]*;base64,/i;
+
+function capName(name: string, maxBytes: number) {
+  let bytes = 0;
+  let short = "";
+  for (const character of name) {
+    bytes += Buffer.byteLength(character.normalize("NFD"));
+    if (bytes > maxBytes) break;
+    short += character;
+  }
+  return short.replace(/[.\s]+$/u, "");
+}
+
+const nameKey = (name: string) => name.toLowerCase().normalize("NFD");
+
+function archiveName(raw: string, fallback: string, names: Set<string>, maxBytes: number, keepExtension = false) {
+  const clean = raw.toWellFormed().normalize("NFC").replace(/[\\/:*?"<>|\p{Cc}]/gu, " ").replace(/^[.\s]+|[.\s]+$/gu, "") || fallback;
+  const safe = RESERVED_NAME.test(clean) ? `_${clean}` : clean;
+  const ending = keepExtension ? /\.[^.\s]{1,12}$/u.exec(safe)?.[0] ?? "" : "";
+  const extension = Buffer.byteLength(ending.normalize("NFD")) <= 32 ? ending : "";
+  const stem = extension ? safe.slice(0, -extension.length) : safe;
+  let index = 1;
+  for (;;) {
+    const suffix = index === 1 ? "" : ` (${index})`;
+    const limit = maxBytes - Buffer.byteLength(suffix + extension.normalize("NFD"));
+    const candidate = `${capName(stem, limit)}${suffix}${extension}`;
+    const name = RESERVED_NAME.test(candidate) ? `_${capName(stem, limit - 1)}${suffix}${extension}` : candidate;
+    const key = nameKey(name);
+    if (!names.has(key)) {
+      names.add(key);
+      return name;
+    }
+    index++;
+  }
+}
+
+type ZipArchive = Transform & {
+  entry(content: string | Buffer, options: { name: string; mode: number }, callback: (error: Error | null) => void): void;
+  finish(): void;
+};
 /** A message's attachment names replaced by their new names (after the attachments were encrypted again). */
 const renameAttachments = (text: string, renamed?: Map<string, string>) =>
   renamed?.size ? text.replace(ATTACHMENT, (match, id: string) => (renamed.has(id) ? `attachment:${renamed.get(id)}` : match)) : text;
@@ -366,14 +415,18 @@ export class HistoryStore {
   messages(session: string): AppUIMessage[] {
     if (!validId(session)) throw new Error("Invalid chat ID");
     const written = new Map<string, { hash: string; position: number }>();
-    const rows = this.db.prepare("SELECT id, data FROM message WHERE session_id = ? ORDER BY position").all(session) as { id: string; data: unknown }[];
-    const messages = rows.map((item, position) => {
-      const json = this.open(item.data, at.message(session, item.id));
-      written.set(item.id, { hash: digest(json), position });
-      return JSON.parse(json) as AppUIMessage;
-    });
+    const messages = this.readMessages(session, written);
     this.written.set(session, written);
     return messages;
+  }
+
+  private readMessages(session: string, written?: Map<string, { hash: string; position: number }>) {
+    const rows = this.db.prepare("SELECT id, data FROM message WHERE session_id = ? ORDER BY position").all(session) as { id: string; data: unknown }[];
+    return rows.map((item, position) => {
+      const json = this.open(item.data, at.message(session, item.id));
+      written?.set(item.id, { hash: digest(json), position });
+      return JSON.parse(json) as AppUIMessage;
+    });
   }
 
   private sessionOf(row: Record<string, unknown>): HistorySession {
@@ -479,6 +532,90 @@ export class HistoryStore {
       this.db.prepare("DELETE FROM request WHERE session_id = ?").run(id);
     });
     this.written.delete(id);
+  }
+
+  deleteAllChats(folder: Pick<AttachmentFolder, "removeUnreferenced">): DeleteChatsResult {
+    this.transaction(() => {
+      this.db.exec("DELETE FROM session; DELETE FROM request;");
+      this.db.prepare("INSERT OR IGNORE INTO setting (key, value) VALUES (?, 'true')").run(CLEANUP_PENDING);
+    });
+    this.written.clear();
+    return this.finishChatDeletion(folder);
+  }
+
+  finishChatDeletion(folder: Pick<AttachmentFolder, "removeUnreferenced">): DeleteChatsResult {
+    if (!this.db.prepare("SELECT 1 FROM setting WHERE key = ?").get(CLEANUP_PENDING)) return {};
+    try {
+      this.db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+      folder.removeUnreferenced(this.attachmentIds());
+      this.db.prepare("DELETE FROM setting WHERE key = ?").run(CLEANUP_PENDING);
+      return {};
+    } catch (error) {
+      return { cleanupError: error instanceof Error ? error.message : String(error) };
+    }
+  }
+
+  async writeChatsZip(file: string, folder: Pick<AttachmentFolder, "read">) {
+    const archive: ZipArchive = new ZipStream();
+    const writing = pipeline(archive, createWriteStream(file, { flags: "wx", mode: 0o600 }));
+    const add = (name: string, content: string | Buffer) => new Promise<void>((resolve, reject) => {
+      const closed = () => reject(archive.errored ?? new Error("The archive could not be written."));
+      if (archive.destroyed) return closed();
+      archive.once("close", closed);
+      archive.entry(content, { name, mode: 0o600 }, (error) => {
+        archive.off("close", closed);
+        if (error) reject(error);
+        else resolve();
+      });
+    });
+    try {
+      await Promise.all([writing, this.writeChatEntries(folder, add).then(() => archive.finish())]);
+    } catch (error) {
+      archive.destroy();
+      await writing.catch(() => {});
+      throw error;
+    }
+  }
+
+  private async writeChatEntries(folder: Pick<AttachmentFolder, "read">, add: (name: string, content: string | Buffer) => Promise<void>) {
+    const projectNames = new Set([nameKey("No project")]);
+    const projectPaths = new Map<string, string>();
+    const projects = this.db.prepare("SELECT id, name, instructions FROM project ORDER BY time_created, id").all() as { id: string; name: unknown; instructions: unknown }[];
+    await add("projects.json", JSON.stringify(projects.map((row) => {
+      const name = this.open(row.name, at.name(row.id));
+      projectPaths.set(row.id, archiveName(name, "Project", projectNames, 72));
+      return { name, instructions: row.instructions ? this.open(row.instructions, at.instructions(row.id)) : "" };
+    }), null, 2) + "\n");
+
+    const chatIds = new Set<string>();
+    const exportedAt = new Date();
+    const chats = this.db.prepare("SELECT id, title, project_id FROM session ORDER BY id").all() as { id: string; title: unknown; project_id: string | null }[];
+    for (const chat of chats) {
+      const title = this.open(chat.title, at.title(chat.id));
+      const project = projectPaths.get(chat.project_id ?? "") ?? "No project";
+      const short = archiveName(chat.id.slice(0, 8), "chat", chatIds, 24);
+      const titlePath = archiveName(title, "Chat", new Set(), 88);
+      const messages = this.readMessages(chat.id);
+      await add(`chats/${project}/${titlePath} ${short}.json`, chatJSON(title, messages, exportedAt));
+
+      const names = new Set<string>();
+      const seen = new Map<string, Set<string>>();
+      for (const message of messages) for (const part of message.parts) {
+        if (part.type !== "file") continue;
+        const id = attachmentId(part.url);
+        const prefix = INLINE_ATTACHMENT.exec(part.url)?.[0];
+        if (!id && !prefix) continue;
+        const original = part.filename || part.mediaType || "File";
+        const urls = seen.get(original) ?? new Set<string>();
+        if (urls.has(part.url)) continue;
+        urls.add(part.url);
+        seen.set(original, urls);
+        const name = archiveName(original, "File", names, 120, true);
+        const bytes = id ? folder.read(id) : Buffer.from(part.url.slice(prefix!.length), "base64");
+        if (!bytes) throw new Error(`Could not find the attachment ${name} in ${titlePath}.`);
+        await add(`attachments/${short}/${name}`, bytes);
+      }
+    }
   }
 
   /** True once projects were imported or saved here; from then on the renderer's copy is never imported. */

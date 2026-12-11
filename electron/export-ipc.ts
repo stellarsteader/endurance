@@ -1,17 +1,25 @@
 /**
- * Exporting a chat: the window builds the file (src/lib/chat-export) and hands over its text
- * once; this process asks where to save it and writes it. The window never learns or names a path. The file is a
- * plaintext copy outside the vault.
+ * Chat exports share the same save dialog. A single chat comes from the window, while the history worker
+ * writes a full archive. The window never learns or names a path.
  */
 import { app, BrowserWindow, dialog, ipcMain, type IpcMainEvent, type IpcMainInvokeEvent } from "electron";
-import { writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { randomUUID } from "node:crypto";
+import { rename, rm, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { EXPORT_EXTENSION, EXPORT_FORMATS, MAX_EXPORT, exportFilename, type ChatExportFormat } from "../src/lib/chat-export";
+import { history } from "./history-ipc";
 
 const FILTERS: Record<ChatExportFormat, Electron.FileFilter> = {
   markdown: { name: "Markdown", extensions: ["md"] },
   json: { name: "JSON", extensions: ["json"] },
 };
+
+async function chooseExportFile(event: IpcMainInvokeEvent, name: string, filter: Electron.FileFilter) {
+  const window = BrowserWindow.fromWebContents(event.sender);
+  const options = { defaultPath: join(app.getPath("downloads"), name), filters: [filter] };
+  const chosen = window ? await dialog.showSaveDialog(window, options) : await dialog.showSaveDialog(options);
+  return chosen.canceled ? undefined : chosen.filePath;
+}
 
 export function registerExportIPC(trusted: (event: IpcMainInvokeEvent | IpcMainEvent) => void) {
   ipcMain.handle("chat:export", async (event, filename: unknown, format: unknown, text: unknown) => {
@@ -22,11 +30,26 @@ export function registerExportIPC(trusted: (event: IpcMainInvokeEvent | IpcMainE
     const kind = format as ChatExportFormat;
     // The name is cleaned again here, without its extension, and given the one its format takes.
     const name = exportFilename(filename.replace(new RegExp(`\\.${EXPORT_EXTENSION[kind]}$`, "i"), ""), kind);
-    const window = BrowserWindow.fromWebContents(event.sender);
-    const options = { defaultPath: join(app.getPath("downloads"), name), filters: [FILTERS[kind]] };
-    const chosen = window ? await dialog.showSaveDialog(window, options) : await dialog.showSaveDialog(options);
-    if (chosen.canceled || !chosen.filePath) return "canceled";
-    await writeFile(chosen.filePath, text, "utf8");
+    const file = await chooseExportFile(event, name, FILTERS[kind]);
+    if (!file) return "canceled";
+    await writeFile(file, text, "utf8");
+    return "saved";
+  });
+  ipcMain.handle("history:export-all", async (event) => {
+    trusted(event);
+    await history("settings");
+    const now = new Date();
+    const date = [now.getFullYear(), now.getMonth() + 1, now.getDate()].map((part) => String(part).padStart(2, "0")).join("-");
+    const file = await chooseExportFile(event, `Endurance chats ${date}.zip`, { name: "ZIP archive", extensions: ["zip"] });
+    if (!file) return "canceled";
+    const temporary = join(dirname(file), `.endurance-chats-${randomUUID()}.tmp`);
+    try {
+      await history("writeChatsZip", temporary);
+      await rename(temporary, file);
+    } catch (error) {
+      await rm(temporary, { force: true });
+      throw error;
+    }
     return "saved";
   });
 }

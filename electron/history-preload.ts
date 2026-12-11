@@ -7,6 +7,8 @@ export function installHistoryBridge() {
     messages: (id) => ipcRenderer.invoke("history:messages", id),
     saveSession: (session) => ipcRenderer.invoke("history:save-session", session),
     deleteSession: (id) => ipcRenderer.invoke("history:delete-session", id),
+    exportAllChats: () => ipcRenderer.invoke("history:export-all"),
+    deleteAllChats: () => ipcRenderer.invoke("history:delete-all"),
     requests: () => ipcRenderer.invoke("history:requests"),
     deleteRequest: (id) => ipcRenderer.invoke("history:delete-request", id),
     clearRequests: () => ipcRenderer.invoke("history:clear-requests"),

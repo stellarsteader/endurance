@@ -25,3 +25,11 @@ export async function exportChat(thread: Thread, format: ChatExportFormat) {
     toast.error("Couldn't export the chat", { description: error instanceof Error ? ipcMessage(error) : String(error) });
   }
 }
+
+export async function exportAllChats() {
+  try {
+    if ((await window.enduranceHistory?.exportAllChats()) === "saved") toast("Chats exported");
+  } catch (error) {
+    toast.error("Couldn't export chats", { description: error instanceof Error ? ipcMessage(error) : String(error) });
+  }
+}

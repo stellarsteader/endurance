@@ -61,7 +61,7 @@ function historyThread() {
   thread = child;
   return child;
 }
-function send<K extends keyof HistoryMethods>(method: K, ...args: Parameters<HistoryMethods[K]>): Promise<ReturnType<HistoryMethods[K]>> {
+function send<K extends keyof HistoryMethods>(method: K, ...args: Parameters<HistoryMethods[K]>): Promise<Awaited<ReturnType<HistoryMethods[K]>>> {
   const call = ++calls;
   return new Promise((resolve, reject) => {
     waiting.set(call, { resolve, reject });
@@ -235,6 +235,16 @@ export function registerHistoryIPC(trusted: (event: IpcMainInvokeEvent | IpcMain
     trusted(event);
     const [result] = await Promise.all([history("deleteSession", id), validBrowserChat(id) && forgetBrowserChat(id, event.sender)]);
     return result;
+  });
+  ipcMain.handle("history:delete-all", async (event) => {
+    trusted(event);
+    await open();
+    try {
+      idle();
+    } catch {
+      throw new Error("Stop running chats first.");
+    }
+    return send("deleteAllChats");
   });
   ipcMain.handle("history:requests", (event) => {
     trusted(event);
