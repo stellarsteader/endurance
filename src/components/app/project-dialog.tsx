@@ -247,7 +247,7 @@ function TreeRow({
   return (
     <>
       <div
-        className="group/row flex h-7 items-center gap-2 rounded-[6px] pr-0.5 hover:bg-muted/50"
+        className="group/row flex h-7 items-center gap-2 rounded-[8px] pr-0.5 hover:bg-muted/50"
         style={{ paddingLeft: 8 + depth * 16 }}
       >
         <button
@@ -310,7 +310,7 @@ function RootRow({
   const [open, setOpen] = useState(false);
   return (
     <div>
-      <div className="group/row flex h-7 items-center gap-2 rounded-[6px] pr-0.5 pl-2 hover:bg-muted/50">
+      <div className="group/row flex h-7 items-center gap-2 rounded-[8px] pr-0.5 pl-2 hover:bg-muted/50">
         <button
           aria-expanded={open}
           className="flex min-w-0 flex-1 items-center gap-2 text-left outline-none"
@@ -406,7 +406,7 @@ function FolderAccess({
         {/* Separates the project's folders from the action, like a menu divider inset by the card padding. */}
         {policy.folders.length > 0 && <div className="my-1 h-px bg-border" role="separator" />}
         <button
-          className="flex h-7 w-full items-center gap-2 rounded-[6px] px-2 text-left text-[13px] leading-[1.4] outline-none hover:bg-muted/50 focus-visible:bg-muted/50 disabled:opacity-50"
+          className="flex h-7 w-full items-center gap-2 rounded-[8px] px-2 text-left text-[13px] leading-[1.4] outline-none hover:bg-muted/50 focus-visible:bg-muted/50 disabled:opacity-50"
           disabled={picking}
           onClick={add}
           type="button"

@@ -95,7 +95,7 @@ function RuleRow({ rule, chat, onRemove }: { rule: AllowRule; chat?: Thread; onR
   // The command it was given on, when that says more than the key.
   const from = !web && rule.command.trim() !== rule.key ? rule.command : undefined;
   return (
-    <div className="group/row flex items-center gap-2 rounded-[6px] py-1 pr-0.5 pl-2 hover:bg-muted/50" role="listitem">
+    <div className="group/row flex items-center gap-2 rounded-[8px] py-1 pr-0.5 pl-2 hover:bg-muted/50" role="listitem">
       <Icon className="size-[15px] shrink-0 text-muted-foreground" />
       <div className="min-w-0 flex-1">
         <div className="flex min-w-0 items-baseline gap-2" title={from ? `Allowed from: ${from}` : undefined}>
@@ -141,7 +141,7 @@ function DecisionRow({ item }: { item: ChatDecision }) {
     <div role="listitem">
       <button
         aria-expanded={open}
-        className="flex w-full items-center gap-2 rounded-[6px] px-2 py-1 text-left outline-none hover:bg-muted/50 focus-visible:bg-muted/50"
+        className="flex w-full items-center gap-2 rounded-[8px] px-2 py-1 text-left outline-none hover:bg-muted/50 focus-visible:bg-muted/50"
         onClick={() => setOpen((value) => !value)}
         type="button"
       >
@@ -207,7 +207,7 @@ function DecisionRow({ item }: { item: ChatDecision }) {
 function ShowMore({ hidden, onClick }: { hidden: number; onClick: () => void }) {
   return (
     <button
-      className="flex h-7 w-full items-center gap-2 rounded-[6px] px-2 text-left text-[12px] leading-[1.35] text-muted-foreground outline-none hover:bg-muted/50 hover:text-foreground focus-visible:bg-muted/50"
+      className="flex h-7 w-full items-center gap-2 rounded-[8px] px-2 text-left text-[12px] leading-[1.35] text-muted-foreground outline-none hover:bg-muted/50 hover:text-foreground focus-visible:bg-muted/50"
       onClick={onClick}
       type="button"
     >
