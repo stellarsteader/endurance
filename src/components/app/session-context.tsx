@@ -26,6 +26,7 @@ export interface SessionValue {
   sendNow: (id: string) => void;
   moveQueued: (id: string, dir: -1 | 1) => void;
   send: (message: { text: string; files?: FileUIPart[] }, overrides?: Partial<ChatSettings>) => void;
+  compact: (focus?: string) => Promise<void>;
   workspaceTab: WorkspaceTab;
   openWorkspace: (tab: WorkspaceTab, focus?: string) => void;
   focus: string | undefined;

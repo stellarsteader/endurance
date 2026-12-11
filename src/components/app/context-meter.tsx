@@ -2,8 +2,11 @@
 
 import { usePreferenceRevision } from "@/features/model-settings/use-chat-models";
 import { runtimeContext } from "@/features/model-settings/preferences";
+import { Button } from "@/components/ui/button";
+import { compactionDescription, initialReplyReserve } from "@/lib/compaction-display";
+import { resolveCompactionStart } from "@/lib/compaction-settings";
 import { windowStore, type WindowSource as RuntimeSource } from "@/lib/context-window";
-import { compactLine, formatContext, formatTokens, getModel, MODELS, type ModelInfo } from "@/lib/models";
+import { formatContext, formatTokens, getModel, MODELS, type ModelInfo } from "@/lib/models";
 import { useStore } from "@/lib/store";
 import { applyStored, estimateTokens } from "@/lib/token-estimate";
 import type { AppUIMessage, ChatMeta, ContextSection, Usage } from "@/lib/types";
@@ -237,8 +240,8 @@ function NoticeAction({ children, onClick }: { children: ReactNode; onClick: () 
 }
 
 export function ContextMeter() {
-  const { chat, busy, model, effort } = useSession();
-  const { setSettingsSection } = useStore();
+  const { chat, busy, model, effort, compact, pendingApproval } = useSession();
+  const { setSettingsSection, general } = useStore();
   usePreferenceRevision();
   const m = useMemo(() => measure(chat.messages), [chat.messages]);
 
@@ -247,24 +250,33 @@ export function ContextMeter() {
   const reachable = !local || MODELS.some((item) => item.id === model.id);
   const listed = resolveWindow(model);
   // A reply on this model that ran with a smaller window found out the runtime's real one (it named it).
-  const ran = m.reply?.model === model.id ? m.reply.usage?.window : undefined;
+  const latest = chat.messages.findLast((message) => message.role === "assistant")?.metadata;
+  const planned = latest?.model && latest.model !== model.id ? undefined : latest?.compaction;
+  const ran = planned?.window ?? (m.reply?.model === model.id ? m.reply.usage?.window : undefined);
   const window = local && ran && (!listed.tokens || ran < listed.tokens) ? { tokens: ran, source: "reported" as const } : listed;
   const max = window.tokens;
   const known = max > 0;
   // The model's maximum alone says little of how full the window is: the runtime may load it far smaller. Only
   // passing it does.
-  const gauged = known && (window.source !== "max" || m.used > max);
+  const gauged = known && (window.source !== "max" || m.used > max || planned?.window === max);
   const ratio = known ? m.used / max : 0;
   const usage = m.reply?.usage;
   // The bar and the parts' shares are of the whole window; past it, or with no window gauged, of what is in use.
   const scale = Math.max(1, gauged ? Math.max(max, m.used) : m.used);
-  // The harness summarizes older turns once a request passes the window less the output it keeps free, so that is
-  // the line that matters. The latest reply on this window says where the next request puts it; before one has,
-  // the share the harness starts with.
+  const auto = general.compaction.auto && (planned?.auto ?? true);
+  // Old messages kept the measured reserve without the full plan.
   const reserve = m.reply?.model === model.id && usage?.window === max ? usage.reserve : undefined;
-  const trigger = known && reserve ? 1 - reserve / max : compactLine(model.capabilities.includes("reasoning") && effort !== "none");
-  const line = local ? trigger : 0.9;
-  const tone: Tone = !gauged ? "calm" : ratio > 1 ? "over" : ratio >= line ? "near" : "calm";
+  const compaction = planned ?? resolveCompactionStart({
+    window: known ? max : undefined,
+    reserve: reserve || initialReplyReserve(max, model.capabilities.includes("reasoning") && effort !== "none"),
+    auto,
+  });
+  const compactionWindow = planned ? planned.window : max;
+  const line = auto && !compaction.pending && compactionWindow && compaction.effectiveTokens !== undefined
+    ? compaction.effectiveTokens / compactionWindow
+    : undefined;
+  const near = line !== undefined && ratio >= line;
+  const tone: Tone = !gauged ? "calm" : ratio > 1 ? "over" : near ? "near" : "calm";
   // The model takes more than the window it runs with, and a context length set in Models settings can raise it:
   // Ollama stores it with the model and LM Studio loads at it. A server with a fixed window cannot be raised from here.
   const ceiling = listed.ceiling ?? 0;
@@ -290,7 +302,7 @@ export function ContextMeter() {
   } else if (local && tone !== "calm") {
     notice = (
       <Notice action={roomy ? <NoticeAction onClick={openModels}>Set a context length</NoticeAction> : undefined} tone="warn">
-        {tone === "over" ? "This chat no longer fits. Earlier turns must be summarized before your next message is sent." : "Nearly full. Earlier turns will be summarized before your next message is sent."}
+        {!auto ? "This chat no longer fits. Compact it before sending again." : tone === "over" ? "This chat no longer fits. Earlier turns must be summarized before your next message is sent." : "Nearly full. Earlier turns will be summarized before your next message is sent."}
         {roomy ? ` This model takes up to ${formatContext(ceiling)} but runs with ${formatContext(max)} here.` : ""}
       </Notice>
     );
@@ -395,11 +407,11 @@ export function ContextMeter() {
                 </div>
                 {/* Where the harness summarizes earlier turns before the next message. It stays within the bar's height;
                     the popover-coloured sides keep it apart from the parts it crosses. */}
-                {gauged && local && (
+                {gauged && local && line !== undefined && (
                   <div
                     aria-hidden
                     className="absolute inset-y-0 w-[3px] -translate-x-1/2 border-x border-popover bg-foreground/60 transition-[left] duration-500 ease-out"
-                    style={{ left: `${((line * max) / scale) * 100}%` }}
+                    style={{ left: `${(planned ? line : (line * max) / scale) * 100}%` }}
                   />
                 )}
               </div>
@@ -420,6 +432,13 @@ export function ContextMeter() {
                 {empty && <p className="pb-1 text-[11.5px] text-muted-foreground leading-[1.4]">Fills in after your first message.</p>}
               </div>
             </section>
+
+            {local && (
+              <div className="flex items-center gap-2 px-3.5 pb-2 text-[11.5px] leading-[1.4] text-muted-foreground">
+                <p className="min-w-0 flex-1">{compactionDescription(compaction, auto)}</p>
+                <Button className="shrink-0" disabled={busy || pendingApproval} onClick={() => void compact()} size="sm" variant="outline">Compact now</Button>
+              </div>
+            )}
 
             {notice}
 

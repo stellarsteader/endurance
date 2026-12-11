@@ -14,6 +14,8 @@ import {
   DropdownMenuGroup,
   DropdownMenuItem,
   DropdownMenuLabel,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
@@ -45,7 +47,6 @@ import {
 } from "@/lib/workspace-policy";
 import {
   BanIcon,
-  CheckIcon,
   ChevronDownIcon,
   ChevronRightIcon,
   EyeIcon,
@@ -117,21 +118,23 @@ function AccessMenu({
               Limited by {folderName(parent.path)}
             </DropdownMenuLabel>
           )}
-          {ACCESS_LEVELS.map((option) => {
-            const OptionIcon = ACCESS_ICON[option];
-            return (
-              <DropdownMenuItem
-                className="h-[26px] rounded-[8px] py-0 text-[13px]"
-                disabled={!allowed.includes(option)}
-                key={option}
-                onClick={() => onChange(setAccess(policy, path, option))}
-              >
-                <OptionIcon className="size-[15px]" />
-                <span className="flex-1">{ACCESS_LABEL[option]}</span>
-                {option === level && <CheckIcon className="size-3.5" />}
-              </DropdownMenuItem>
-            );
-          })}
+          <DropdownMenuRadioGroup onValueChange={(value: Access) => onChange(setAccess(policy, path, value))} value={level}>
+            {ACCESS_LEVELS.map((option) => {
+              const OptionIcon = ACCESS_ICON[option];
+              return (
+                <DropdownMenuRadioItem
+                  className="h-[26px] rounded-[8px] py-0 text-[13px]"
+                  closeOnClick
+                  disabled={!allowed.includes(option)}
+                  key={option}
+                  value={option}
+                >
+                  <OptionIcon className="size-[15px]" />
+                  <span className="flex-1">{ACCESS_LABEL[option]}</span>
+                </DropdownMenuRadioItem>
+              );
+            })}
+          </DropdownMenuRadioGroup>
         </DropdownMenuGroup>
         {own && !root && (
           <>

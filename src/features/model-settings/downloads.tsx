@@ -138,12 +138,12 @@ export function DownloadProgress({ entry }: { entry: DownloadEntry }) {
     <div aria-label={`Downloading ${entry.label}`} className="space-y-1.5" role="group">
       <div className="flex items-center gap-3">
         <ProgressBar className="flex-1" label={`${entry.label} download progress`} list={[entry]} />
-        <Button className="-my-1 h-7 shrink-0 rounded-[6px] text-[12px]" onClick={() => cancelDownload(entry.id)} type="button" variant="ghost">
+        <Button className="-my-1 h-7 shrink-0 rounded-[6px] text-(length:--settings-text-small)" onClick={() => cancelDownload(entry.id)} type="button" variant="ghost">
           {/* LM Studio has no cancel endpoint; it may keep downloading after we stop watching. */}
           {abilitiesOf(entry.runtime).cancelDownload ? "Cancel" : "Stop tracking"}
         </Button>
       </div>
-      <p className="text-[12px] leading-[1.35] text-muted-foreground tabular-nums" role="status">
+      <p className="text-(length:--settings-text-small) leading-[1.35] text-muted-foreground tabular-nums" role="status">
         {statusLine([entry])}
       </p>
     </div>
@@ -163,8 +163,8 @@ export function ActiveDownloads({ shown }: { shown: string[] }) {
         <div className="space-y-2.5 p-3" key={entry.id}>
           <div className="flex items-center gap-3">
             <ArrowDownToLineIcon className="size-3.5 shrink-0 text-muted-foreground" />
-            <div className="min-w-0 flex-1 truncate text-[13px] leading-[1.4]">{entry.label}</div>
-            <span className="shrink-0 text-[12px] leading-[1.35] text-muted-foreground">To {entry.connectionLabel}</span>
+            <div className="min-w-0 flex-1 truncate text-(length:--settings-text-row) leading-[1.4]">{entry.label}</div>
+            <span className="shrink-0 text-(length:--settings-text-small) leading-[1.35] text-muted-foreground">To {entry.connectionLabel}</span>
           </div>
           <DownloadProgress entry={entry} />
         </div>
@@ -228,7 +228,7 @@ export function DownloadsSync() {
 
 function report(
   download: ModelDownload,
-  { refreshModels, settingsSection, setSettingsSection }: { refreshModels: () => void; settingsSection: string | null; setSettingsSection: (section: string | null) => void }
+  { refreshModels, settingsSection, setSettingsSection }: { refreshModels: () => void; settingsSection: string | null; setSettingsSection: (section: "models") => void }
 ) {
   const request = requests.get(download.id);
   requests.delete(download.id);

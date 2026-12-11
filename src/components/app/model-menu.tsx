@@ -117,25 +117,6 @@ function ModelRowText({ model, thinking }: { model: ModelInfo; thinking: string 
 
 const listRow = "h-[26px] gap-1.5 rounded-md py-0 pr-2 pl-2 text-[13px] font-normal leading-none";
 
-function ModelListItem({
-  model,
-  selected,
-  thinking,
-  onPick,
-}: {
-  model: ModelInfo;
-  selected: boolean;
-  thinking: string | null;
-  onPick: () => void;
-}) {
-  return (
-    // The chosen model stays pressed, like the chosen effort level.
-    <DropdownMenuItem aria-current={selected || undefined} className={cn(listRow, selected && "bg-muted")} onClick={onPick}>
-      <ModelRowText model={model} thinking={thinking} />
-    </DropdownMenuItem>
-  );
-}
-
 type ModelGroupView = ReturnType<typeof arrangeModels>[number];
 
 /** A model row is dragged within its own group; a group is dragged by its label among other groups. */
@@ -146,13 +127,11 @@ interface ModelSpot {
 function DraggableModel({
   model,
   reorderable,
-  ...item
+  thinking,
 }: {
   model: ModelInfo;
   reorderable: boolean;
-  selected: boolean;
   thinking: string | null;
-  onPick: () => void;
 }) {
   const spot: ModelSpot = { group: groupOf(model) };
   const { setNode: setDrag, handle, dragging } = useReorderDrag({ kind: "model", id: model.id, data: spot }, !reorderable);
@@ -167,7 +146,9 @@ function DraggableModel({
   return (
     <div {...handle} className={cn("relative", dragging && "opacity-40")} ref={ref}>
       <DropIndicator placement={placement} />
-      <ModelListItem model={model} {...item} />
+      <DropdownMenuRadioItem className={listRow} value={model.id}>
+        <ModelRowText model={model} thinking={thinking} />
+      </DropdownMenuRadioItem>
     </div>
   );
 }
@@ -279,26 +260,26 @@ function AllModels({
       >
         {/* Rows inset their text, the divider does not: this makes up the difference above the first label. */}
         <div className="pt-2 pr-1 pb-1">
-          <Reorderable {...reorder}>
-            {arranged.map((group) => {
-              const items = group.models.filter(matches);
-              if (items.length === 0) return null;
-              return (
-                <ModelGroupSection group={group} key={group.id} reorderable={reorderable}>
-                  {items.map((m) => (
-                    <DraggableModel
-                      key={m.id}
-                      model={m}
-                      onPick={() => onPick(m.id)}
-                      reorderable={reorderable}
-                      selected={m.id === current}
-                      thinking={m.id === current ? currentThinking : defaultThinking(m)}
-                    />
-                  ))}
-                </ModelGroupSection>
-              );
-            })}
-          </Reorderable>
+          <DropdownMenuRadioGroup onValueChange={onPick} value={current}>
+            <Reorderable {...reorder}>
+              {arranged.map((group) => {
+                const items = group.models.filter(matches);
+                if (items.length === 0) return null;
+                return (
+                  <ModelGroupSection group={group} key={group.id} reorderable={reorderable}>
+                    {items.map((m) => (
+                      <DraggableModel
+                        key={m.id}
+                        model={m}
+                        reorderable={reorderable}
+                        thinking={m.id === current ? currentThinking : defaultThinking(m)}
+                      />
+                    ))}
+                  </ModelGroupSection>
+                );
+              })}
+            </Reorderable>
+          </DropdownMenuRadioGroup>
           {models.every((m) => !matches(m)) && (
             <div className="px-2.5 py-6 text-center text-muted-foreground text-sm">No models match “{query}”.</div>
           )}
@@ -367,7 +348,7 @@ export function ModelEffortMenu() {
             <DropdownMenuSubContent align="center" className="w-[min(12.5rem,var(--available-width))] p-1" {...BESIDE}>
               <DropdownMenuRadioGroup onValueChange={(v) => choose({ effort: v as Effort })} value={effort}>
                 {choices.map((e) => (
-                  <DropdownMenuRadioItem className="h-[26px] rounded-md py-0 text-[13px] font-normal leading-none data-checked:bg-muted" key={e.id} value={e.id}>
+                  <DropdownMenuRadioItem className="h-[26px] rounded-md py-0 text-[13px] font-normal leading-none" key={e.id} value={e.id}>
                     {e.label}
                   </DropdownMenuRadioItem>
                 ))}

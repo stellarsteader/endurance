@@ -20,11 +20,12 @@ import {
 } from "./models";
 import { modelKind, modelPreferences } from "../features/model-settings/preferences";
 import { connectionLabel, defaultConnection, type ConnectionView, type LegacySettings } from "./connections";
+import type { CompactionSettings } from "./compaction-settings";
 import type { AppUIMessage, ChatChoice, ChatSettings } from "./types";
 import { chatModelId, nextChoice } from "./chat-choice";
 import type { CatalogResult } from "./desktop";
 import type { WorkspacePolicy } from "./workspace-policy";
-import type { HistorySession, SessionInput } from "./history-api";
+import type { DeleteChatsResult, HistorySession, SessionInput } from "./history-api";
 import type { StoredProject } from "./workspace-api";
 import type { AllowRule } from "./permissions";
 import { dropDraft, hasDraft } from "./drafts";
@@ -137,6 +138,7 @@ export interface AppearanceSettings {
 
 /** Settings → General. */
 export interface GeneralSettings {
+  compaction: CompactionSettings;
   /** System notifications while the window is in the background: a reply finished, waits for you, or failed. */
   notifyFinished: boolean;
   notifyWaiting: boolean;
@@ -145,14 +147,17 @@ export interface GeneralSettings {
   notifySound: boolean;
   /** "message": a chat is named after its first message. "model": the chat's own model names it after its first reply. */
   chatTitles: "message" | "model";
+  enterWhileBusy: "queue" | "send";
 }
 
 export const DEFAULT_GENERAL: GeneralSettings = {
+  compaction: { auto: true },
   notifyFinished: true,
   notifyWaiting: true,
   notifyFailed: true,
   notifySound: true,
   chatTitles: "message",
+  enterWhileBusy: "queue",
 };
 
 export const DEFAULT_APPEARANCE: AppearanceSettings = {
@@ -163,6 +168,13 @@ export const DEFAULT_APPEARANCE: AppearanceSettings = {
   codeWordWrap: true,
   themedDiffBackgrounds: true,
 };
+
+export function toolCallDensityMode(value: number) {
+  return value < 40 ? "compact" : "detailed";
+}
+
+export type SettingsSection = "general" | "permissions" | "connections" | "models" | "history" | "storage" | "appearance" | "voice";
+type RemovedSettingsSection = "profile" | "projects";
 
 interface StoreState {
   runtimeCatalog: CatalogResult[];
@@ -180,7 +192,7 @@ interface StoreState {
   /** Open when not undefined; holds the chat to move into the new project, or null to start a fresh chat */
   newProjectFor: string | null | undefined;
   /** Settings nav selection. Null when the settings sidebar is closed. */
-  settingsSection: string | null;
+  settingsSection: SettingsSection | null;
   /** Library nav selection. Null when the library is closed. */
   librarySection: string | null;
   appearance: AppearanceSettings;
@@ -205,6 +217,7 @@ interface StoreActions {
   selectThread: (id: string) => void;
   updateThread: (id: string, patch: Partial<Thread> | ((thread: Thread) => Partial<Thread> | undefined)) => void;
   deleteThread: (id: string) => void;
+  deleteAllChats: () => Promise<DeleteChatsResult>;
   setSettings: (patch: Partial<ChatSettings>) => void;
   /**
    * The person picks a model or effort for a chat. A picked model is also where new chats start. A chat the store
@@ -219,7 +232,7 @@ interface StoreActions {
   openProjectSettings: (id: string | null) => void;
   openNewProject: (assignThreadId?: string | null) => void;
   closeNewProject: () => void;
-  setSettingsSection: (section: string | null) => void;
+  setSettingsSection: (section: SettingsSection | RemovedSettingsSection | null) => void;
   setLibrarySection: (section: string | null) => void;
   setAppearance: (patch: Partial<AppearanceSettings>) => void;
   setGeneral: (patch: Partial<GeneralSettings>) => void;
@@ -238,6 +251,10 @@ const StoreContext = createContext<Store | null>(null);
 const STORAGE_KEY = "endurance:v1";
 /** Marked the localStorage-to-database chat import, which no longer runs; removed when found. */
 const LEGACY_MIGRATED_KEY = "endurance:history-migrated";
+
+function isRemovedSettingsSection(section: string | null | undefined): section is RemovedSettingsSection {
+  return section === "profile" || section === "projects";
+}
 
 // A chat whose messages were never read is saved without them, so its stored messages stay.
 const toSession = (thread: Thread): SessionInput => ({
@@ -351,10 +368,10 @@ function loadInitial(): StoreState {
       modelPickerOpen: false,
       projectSettingsId: null,
       newProjectFor: undefined,
-      settingsSection: null,
+      settingsSection: isRemovedSettingsSection(saved.settingsSection) ? "general" : null,
       librarySection: null,
       appearance: { ...DEFAULT_APPEARANCE, ...saved.appearance },
-      general: { ...DEFAULT_GENERAL, ...saved.general },
+      general: { ...DEFAULT_GENERAL, ...saved.general, compaction: { ...DEFAULT_GENERAL.compaction, ...saved.general?.compaction } },
       modelOrder: { groups: idList(saved.modelOrder?.groups), models: idList(saved.modelOrder?.models) },
       connections: base.connections,
     };
@@ -365,6 +382,7 @@ function loadInitial(): StoreState {
 
 /** Read by the chat transport at request time, outside React render. */
 export const currentSettings: { value: ChatSettings | undefined } = { value: undefined };
+export const currentGeneral: { value: GeneralSettings } = { value: DEFAULT_GENERAL };
 /** The projects and threads as of the last render, read by the chat transport at request time. */
 export const currentWorkspace: { projects: Project[]; threads: Thread[] } = { projects: [], threads: [] };
 
@@ -397,7 +415,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     currentSettings.value = state.settings;
-  }, [state.settings]);
+    currentGeneral.value = state.general;
+  }, [state.settings, state.general]);
   useEffect(() => {
     currentWorkspace.projects = state.projects;
     currentWorkspace.threads = state.threads;
@@ -463,7 +482,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     root.style.setProperty("--text-base", `${ui + 1}px`);
     root.style.setProperty("--code-font-size", `${appearance.codeFontSize}px`);
     root.style.setProperty("--chat-width", `${appearance.chatWidth}px`);
-    root.dataset.toolDensity = appearance.toolCallDensity < 40 ? "compact" : "detailed";
+    root.dataset.toolDensity = toolCallDensityMode(appearance.toolCallDensity);
     root.dataset.codeWrap = appearance.codeWordWrap ? "true" : "false";
     root.dataset.themedDiff = appearance.themedDiffBackgrounds ? "true" : "false";
   }, [state.appearance]);
@@ -471,6 +490,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   // Desktop chats live in the history database; localStorage keeps only view settings there.
   const [historyReady, setHistoryReady] = useState(() => typeof window === "undefined" || !window.enduranceHistory);
   const persisted = useRef(new Map<string, Thread>());
+  const deletingChats = useRef(false);
   const threadsRef = useRef(state.threads);
   useEffect(() => {
     threadsRef.current = state.threads;
@@ -528,6 +548,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     const history = window.enduranceHistory;
     if (!history || !historyReady) return;
     const flush = () => {
+      // A pending save could put back a chat the history worker just deleted.
+      if (deletingChats.current) return;
       const current = new Map(threadsRef.current.filter((thread) => !thread.temporary && hasMessages(thread)).map((thread) => [thread.id, thread]));
       for (const [id, thread] of current)
         if (persisted.current.get(id) !== thread) {
@@ -702,6 +724,29 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     });
   }, []);
 
+  const deleteAllChats = useCallback<StoreActions["deleteAllChats"]>(async () => {
+    const history = window.enduranceHistory;
+    if (!history || !historyReady) throw new Error("Chat history is unavailable.");
+    if (state.threads.some(({ id }) => state.statuses[id] === "streaming" || state.statuses[id] === "awaiting")) throw new Error("Stop running chats first.");
+    if (deletingChats.current) throw new Error("Chats are already being deleted.");
+    deletingChats.current = true;
+    try {
+      const result = await history.deleteAllChats();
+      for (const thread of threadsRef.current) dropDraft(thread.id);
+      const thread = blankThread();
+      threadsRef.current = [thread];
+      persisted.current.clear();
+      setState((s) => ({ ...s, threads: [thread], activeId: thread.id, statuses: {}, settingsSection: null, librarySection: null }));
+      return result;
+    } catch (error) {
+      // Schedule any saves that were held back while deleting.
+      setState((s) => ({ ...s, threads: [...s.threads] }));
+      throw error;
+    } finally {
+      deletingChats.current = false;
+    }
+  }, [historyReady, state.statuses, state.threads]);
+
   const setSettings = useCallback((patch: Partial<ChatSettings>) => {
     setState((s) => ({ ...s, settings: { ...s.settings, ...patch } }));
   }, []);
@@ -757,7 +802,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     setState((s) => ({ ...s, newProjectFor: undefined }));
   }, []);
 
-  const setSettingsSection = useCallback((settingsSection: string | null) => {
+  const setSettingsSection = useCallback((section: SettingsSection | RemovedSettingsSection | null) => {
+    const settingsSection = isRemovedSettingsSection(section) ? "general" : section;
     setState((s) => ({ ...s, settingsSection, librarySection: settingsSection === null ? s.librarySection : null }));
   }, []);
 
@@ -806,6 +852,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       selectThread,
       updateThread,
       deleteThread,
+      deleteAllChats,
       setSettings,
       chooseForChat,
       setStatus,
@@ -838,6 +885,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       selectThread,
       updateThread,
       deleteThread,
+      deleteAllChats,
       setSettings,
       chooseForChat,
       setStatus,

@@ -7,6 +7,7 @@ import { cn } from "@/lib/utils";
 import { ArrowDownToLineIcon, RotateCwIcon } from "lucide-react";
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
+import { SettingsRow } from "./settings-layout";
 
 /** The main process's update state, live. Undefined outside the desktop app. */
 function useUpdates() {
@@ -75,20 +76,16 @@ export function UpdateRow() {
   if (!state || !version) return null;
   const next = action(state);
   return (
-    <div className="flex items-center gap-6 px-3 py-3">
-      <div className="min-w-0 flex-1 space-y-1">
-        <div className="text-[13px] leading-[1.4]">Version {version}</div>
-        <div className="text-[12px] leading-[1.35] text-muted-foreground">{describe(state)}</div>
-      </div>
+    <SettingsRow hint={describe(state)} label={`Version ${version}`}>
       {next && (
-        <button className="flex h-7 shrink-0 items-center rounded-md border px-2 text-[13px] outline-none hover:bg-muted/50" onClick={next.onClick} type="button">
+        <button className="flex h-7 shrink-0 items-center rounded-md border px-2 text-sm outline-none hover:bg-muted/50" onClick={next.onClick} type="button">
           {next.label}
         </button>
       )}
       {(state.status === "checking" || state.status === "downloading") && (
-        <span className="flex h-7 shrink-0 items-center px-2 text-[13px] text-muted-foreground">{state.status === "checking" ? "Checking" : `${state.percent}%`}</span>
+        <span className="flex h-7 shrink-0 items-center px-2 text-sm text-muted-foreground">{state.status === "checking" ? "Checking" : `${state.percent}%`}</span>
       )}
-    </div>
+    </SettingsRow>
   );
 }
 

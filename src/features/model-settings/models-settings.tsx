@@ -4,33 +4,31 @@ import { SettingsIcon } from "lucide-react";
 import { Button } from "../../components/ui/button";
 import { Input } from "../../components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../../components/ui/select";
-import { Switch } from "../../components/ui/switch";
 import { formatContext, MODEL_KINDS, runtimeName, type ModelInfo, type ModelKind } from "../../lib/models";
 import type { ConnectionView } from "../../lib/connections";
 import { useStore } from "../../lib/store";
 import { cn } from "../../lib/utils";
+import { ContextLengthInput, ModelCompactionFields, ModelEditorField as Field, modelCompactionDraft, parseModelCompaction, parseWholeTokens } from "./compaction-fields";
 import { HuggingFaceSettings } from "./huggingface-settings";
 import { clearInstallFocus, useInstallFocus } from "./downloads";
 import { connectionKey, decorateModel, preferencesFor, recordReportedMemory, savePreferences } from "./preferences";
-import { featureModels, readingModels, saveFeatureModels } from "./feature-models";
+import { featureModels, readingModels, saveFeatureModels, summaryModels, titleModels } from "./feature-models";
 import { ManagedServer } from "./managed-server";
-import { RuntimeTitle } from "./runtime-title";
 import { usePreferenceRevision } from "./use-chat-models";
 import type { RuntimeModelDetails } from "./types";
 import { draftOf, invalidFields, SamplingFields, setsOf, type SamplingDraft } from "./sampling-fields";
 import { formatBytes } from "./download-progress";
 import { estimateMemory, type ReportedMemory } from "../../lib/memory-estimate";
-import { windowStore, type WindowStore } from "../../lib/context-window";
-import { switchesByTemplate, THINKING_SWITCH_CHOICES, type ThinkingSwitchChoice } from "../../lib/thinking-switch";
+import { CONTEXT_PRESETS, isContextLimit, resolveWindow, windowStore, type WindowStore } from "../../lib/context-window";
+import { resolveEffort, switchesByTemplate, thinkingControl, THINKING_SWITCH_CHOICES, type ThinkingSwitchChoice } from "../../lib/thinking-switch";
 import { ipcMessage } from "../../lib/desktop";
-import { PageScroll } from "@/components/app/page-scroll";
+import { SettingsCard, SettingsPage, SettingsRow, SettingsSection, SettingsSwitch } from "@/components/app/settings-layout";
 
 type ModelProps = {
   model: ModelInfo;
   connection: ConnectionView;
 };
 
-const CONTEXT_PRESETS = [4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576];
 const contextLabel = formatContext;
 
 /** An estimate reads as one: ≈ about, ≤ at most, ≥ at least. */
@@ -53,32 +51,25 @@ function contextSetting(store: WindowStore, details: RuntimeModelDetails, limit?
   return limit;
 }
 
-function Field({ label, hint, wide, children }: { label: string; hint?: string; wide?: boolean; children: React.ReactNode }) {
-  return (
-    <div className="flex items-center gap-6">
-      <div className={wide ? "shrink-0" : "min-w-0 flex-1"}>
-        <div className="text-[13px] leading-[1.4]">{label}</div>
-        {hint && <div className="mt-1 text-[12px] leading-[1.35] text-muted-foreground">{hint}</div>}
-      </div>
-      <div className={wide ? "flex min-w-0 flex-1 justify-end" : "flex w-52 shrink-0 justify-end"}>{children}</div>
-    </div>
-  );
-}
-
 function ModelEditor({
   model,
   connection,
   suggestedName,
   onClose,
 }: ModelProps & { suggestedName?: string; onClose: () => void }) {
-  const { refreshModels, statuses } = useStore();
+  const { refreshModels, statuses, general } = useStore();
   const modelId = model.runtimeModelId ?? model.name;
   const preference = preferencesFor(connection, modelId);
   const name = preference.displayName ?? model.name;
   const target = { connectionId: connection.id };
   const runtime = model.runtime ?? connection.kind;
   const [displayName, setDisplayName] = useState(preference.displayName ?? suggestedName ?? model.name);
-  const [context, setContext] = useState<number | undefined>(undefined);
+  const store = windowStore(runtime);
+  const [context, setContext] = useState(store === "runtime" ? model.configuredContext : preference.contextLimit);
+  const [contextText, setContextText] = useState(() =>
+    (store === "runtime" ? preference.contextFallback : preference.contextLimit)?.toString() ?? ""
+  );
+  const [compactionDraft, setCompactionDraft] = useState(() => modelCompactionDraft(preference));
   const [thinking, setThinking] = useState(preference.thinking !== false);
   // For runtimes that do not report capabilities, the person says what the model takes.
   const [visionSet, setVisionSet] = useState(Boolean(preference.vision));
@@ -116,9 +107,18 @@ function ModelEditor({
       cancelled = true;
     };
   }, [connection, modelId, runtime]);
-  const store = windowStore(runtime);
+  const facts = {
+    loaded: store === "runtime" ? details?.loadedContext ?? model.loadedContext : details?.context || model.context,
+    configured: details?.configured ?? model.configuredContext,
+    max: details?.maxContext ?? model.maxContext,
+    runtimeDefault: model.runtimeDefaultContext,
+  };
+  const serverWindow = resolveWindow(runtime, facts).tokens;
+  const typedWindow = !loading && serverWindow === undefined;
+  const typedContext = parseWholeTokens(contextText);
+  const contextInvalid = typedWindow && Boolean(contextText.trim()) && !isContextLimit(typedContext);
   // A fixed-window server's window bounds the cap; elsewhere the model's maximum bounds the setting.
-  const served = store === "cap" ? (details?.context ?? details?.maxContext) : undefined;
+  const served = store === "cap" ? serverWindow : undefined;
   const maximum = store === "cap" ? served : (details?.maxContext ?? model.maxContext ?? 131072);
   // The maximum is a choice of its own: a 128,000-token model would otherwise stop at the 64K preset below it.
   // A cap's maximum is the default item instead.
@@ -129,9 +129,9 @@ function ModelEditor({
       ...(context ? [context] : []),
     ]),
   ].sort((a, b) => a - b);
-  const setting = details ? contextSetting(store, details, preference.contextLimit) : undefined;
+  const setting = details ? contextSetting(store, details, preference.contextLimit) : store === "runtime" ? model.configuredContext : preference.contextLimit;
   // Ollama's setting cannot be taken back to its default from here; a cap can, back to the server's window.
-  const contextChanged = context !== setting && (store === "cap" || context !== undefined);
+  const contextChanged = !typedWindow && context !== setting && (store === "cap" || context !== undefined);
   // A cap lives in Endurance; any other window is changed on the server, which only a self-hosted one allows.
   const editable = store === "cap" ? Boolean(served) : Boolean(details?.canSetContext) && connection.selfHosted;
   // Ollama and LM Studio report capabilities; others leave them to the person.
@@ -147,9 +147,16 @@ function ModelEditor({
   // Template runtimes pass the switch to the model's chat template; the person can name the variable it reads.
   const showSwitch = switchesByTemplate(runtime) && (reported ? Boolean(canThink) : reasoningSet);
   const thinks = Boolean(reported ? canThink : reasoningSet);
+  const nextLimit = typedWindow ? (contextInvalid ? undefined : typedContext) : context;
+  const effectiveWindow = resolveWindow(runtime, {
+    ...facts,
+    configured: store === "runtime" && contextChanged ? context : facts.configured,
+    loaded: store === "load" && contextChanged ? (details?.loaded ? context : undefined) : facts.loaded,
+  }, { limit: nextLimit }).tokens ?? (typedWindow && store === "runtime" ? nextLimit : undefined);
+  const modelCompaction = parseModelCompaction(compactionDraft, effectiveWindow);
   const badSampling = invalidFields(sampling).length > 0;
   const save = async () => {
-    if (!displayName.trim() || (contextChanged && !editable) || badSampling) return;
+    if (!displayName.trim() || (contextChanged && !editable) || badSampling || contextInvalid || modelCompaction.invalid) return;
     setBusy(true);
     setError("");
     try {
@@ -161,7 +168,7 @@ function ModelEditor({
         if (store === "runtime" || details?.loaded) await window.enduranceModels.mutate(target, modelId, "context", context);
       }
       savePreferences(connection, modelId, {
-        ...preference,
+        ...preferencesFor(connection, modelId),
         displayName: displayName.trim() === model.name ? undefined : displayName,
         thinking: reported ? (canThink ? thinking : preference.thinking) : undefined,
         vision: reported ? undefined : visionSet,
@@ -170,8 +177,9 @@ function ModelEditor({
         // Sent with every request for this model from now on; nothing is restarted.
         sampling: setsOf(sampling, thinks),
         kind: kind === "auto" ? undefined : kind,
-        // Ollama's setting lives in its Modelfile; a limit saved here would only disagree with it.
-        contextLimit: store === "runtime" ? undefined : contextChanged ? context : preference.contextLimit,
+        contextLimit: store === "runtime" ? undefined : typedWindow || contextChanged ? nextLimit : preference.contextLimit,
+        contextFallback: store === "runtime" && typedWindow ? nextLimit : preference.contextFallback,
+        ...modelCompaction.preference,
       });
       refreshModels();
       onClose();
@@ -221,8 +229,8 @@ function ModelEditor({
         : "Runtime default";
   const contextHint = loading
     ? "Checking runtime…"
-    : !editable
-      ? store === "cap" ? "The server does not report its window" : !connection.selfHosted ? "Not changed on a third-party provider" : "Not editable through this runtime"
+    : typedWindow || !editable
+      ? undefined
       : store === "cap"
         ? `Up to the ${contextLabel(served!)} the server runs with`
         : context === undefined && store === "runtime"
@@ -245,7 +253,7 @@ function ModelEditor({
         <Input
           aria-label={`Display name for ${modelId}`}
           autoFocus
-          className="h-7 rounded-[6px] text-[13px]"
+          className="h-7 rounded-[6px] text-sm"
           disabled={busy}
           maxLength={160}
           onChange={(event) => setDisplayName(event.target.value)}
@@ -253,50 +261,61 @@ function ModelEditor({
         />
       </Field>
       <Field hint={contextHint} label="Context length">
-        <Select
-          disabled={busy || loading || !editable}
-          onValueChange={(value) => {
-            // The select reports null when the default item unmounts after a choice.
-            if (value === null) return;
-            setContext(value === "default" ? undefined : Number(value));
-          }}
-          value={context === undefined ? "default" : String(context)}
-        >
-          <SelectTrigger aria-label={`Context length for ${modelId}`} className="h-7 w-full rounded-[6px] text-[13px]" size="sm">
-            <SelectValue>{context === undefined ? defaultLabel : contextLabel(context)}</SelectValue>
-          </SelectTrigger>
-          <SelectContent>
-            {(context === undefined || store === "cap") && <SelectItem value="default">{defaultLabel}</SelectItem>}
-            {presets.map((value) => (
-              <SelectItem key={value} value={String(value)}>
-                {contextLabel(value)}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
+        {typedWindow ? (
+          <ContextLengthInput disabled={busy} onChange={setContextText} text={contextText} />
+        ) : (
+          <Select
+            disabled={busy || loading || !editable}
+            onValueChange={(value) => {
+              // The select reports null when the default item unmounts after a choice.
+              if (value === null) return;
+              setContext(value === "default" ? undefined : Number(value));
+            }}
+            value={context === undefined ? "default" : String(context)}
+          >
+            <SelectTrigger aria-label={`Context length for ${modelId}`} size="sm">
+              <SelectValue>{context === undefined ? defaultLabel : contextLabel(context)}</SelectValue>
+            </SelectTrigger>
+            <SelectContent align="end" className="w-max max-w-(--available-width)">
+              {(context === undefined || store === "cap") && <SelectItem value="default">{defaultLabel}</SelectItem>}
+              {presets.map((value) => (
+                <SelectItem key={value} value={String(value)}>
+                  {contextLabel(value)}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        )}
       </Field>
       {overMemory && memory && (
-        <p className="-mt-2 text-[12px] leading-[1.35] text-amber-700 dark:text-amber-300" role="status">
+        <p className="-mt-2 text-(length:--settings-text-small) leading-[1.35] text-amber-700 dark:text-amber-300" role="status">
           About {formatBytes(estimate!.bytes)} at this length, more than the {formatBytes(memory)} of system memory. It may load slowly on the CPU or fail to load.
         </p>
       )}
+      <ModelCompactionFields
+        disabled={busy}
+        draft={compactionDraft}
+        general={general.compaction}
+        onChange={setCompactionDraft}
+        thinking={thinks && resolveEffort(thinkingControl(model), reported && !thinking ? "none" : undefined) !== "none"}
+        window={effectiveWindow}
+      />
       {reported ? (
         <Field hint={canThink ? "New chats start with this; change it per chat in the model menu" : "Not supported by this model"} label="Thinking">
-          <Switch
-            aria-label={`Thinking for ${name}`}
+          <SettingsSwitch
+            label={`Thinking for ${name}`}
             checked={canThink ? thinking : false}
             disabled={busy || !canThink}
-            onCheckedChange={setThinking}
-            size="sm"
+            onChange={setThinking}
           />
         </Field>
       ) : (
         <>
           <Field hint={`Set manually · ${capabilitySource}`} label="Image input">
-            <Switch aria-label={`Image input for ${name}`} checked={visionSet} disabled={busy} onCheckedChange={setVisionSet} size="sm" />
+            <SettingsSwitch label={`Image input for ${name}`} checked={visionSet} disabled={busy} onChange={setVisionSet} />
           </Field>
           <Field hint="Set manually · sends a reasoning effort with each request" label="Thinking">
-            <Switch aria-label={`Thinking for ${name}`} checked={reasoningSet} disabled={busy} onCheckedChange={setReasoningSet} size="sm" />
+            <SettingsSwitch label={`Thinking for ${name}`} checked={reasoningSet} disabled={busy} onChange={setReasoningSet} />
           </Field>
         </>
       )}
@@ -310,10 +329,10 @@ function ModelEditor({
             }}
             value={thinkingSwitch}
           >
-            <SelectTrigger aria-label={`Thinking switch for ${name}`} className="h-7 w-full rounded-[6px] text-[13px]" size="sm">
+            <SelectTrigger aria-label={`Thinking switch for ${name}`} size="sm">
               <SelectValue>{THINKING_SWITCH_CHOICES.find((item) => item.value === thinkingSwitch)?.label}</SelectValue>
             </SelectTrigger>
-            <SelectContent>
+            <SelectContent align="end" className="w-max max-w-(--available-width)">
               {THINKING_SWITCH_CHOICES.map((item) => (
                 <SelectItem key={item.value} value={item.value}>
                   {item.label}
@@ -339,10 +358,10 @@ function ModelEditor({
           }}
           value={kind}
         >
-          <SelectTrigger aria-label={`Model type of ${name}`} className="h-7 w-full rounded-[6px] text-[13px]" size="sm">
+          <SelectTrigger aria-label={`Model type of ${name}`} size="sm">
             <SelectValue>{kind === "auto" ? `Automatic · ${detectedKind}` : MODEL_KINDS.find((item) => item.value === kind)?.label}</SelectValue>
           </SelectTrigger>
-          <SelectContent>
+          <SelectContent align="end" className="w-max max-w-(--available-width)">
             <SelectItem value="auto">Automatic · {detectedKind}</SelectItem>
             {MODEL_KINDS.map((item) => (
               <SelectItem key={item.value} value={item.value}>
@@ -356,27 +375,27 @@ function ModelEditor({
         <SamplingFields details={details} disabled={busy} draft={sampling} onChange={setSampling} thinks={thinks} />
       )}
       {details && (
-        <p className="text-[12px] leading-[1.35] text-muted-foreground">
+        <p className="text-(length:--settings-text-small) leading-[1.35] text-muted-foreground">
           {[details.quantization, vision ? "Text and image input" : "Text input", overMemory ? undefined : estimate?.text].filter(Boolean).join(" · ")}
         </p>
       )}
       {error && (
-        <p className="text-[12px] leading-[1.4] text-destructive" role="alert">
+        <p className="text-(length:--settings-text-small) leading-[1.4] text-destructive" role="alert">
           {error}
         </p>
       )}
       {confirmDelete ? (
         <div className="flex items-center justify-between gap-3" key="confirm-delete" role="group" aria-label={`Delete ${name}`}>
-          <p className="min-w-0 text-[12px] leading-[1.35] text-muted-foreground">
+          <p className="min-w-0 text-(length:--settings-text-small) leading-[1.35] text-muted-foreground">
             Delete {name}? {runtimeName(runtime)} removes the model files from {connection.location === "loopback" ? "local storage" : connection.host}.
           </p>
           <div className="flex shrink-0 items-center gap-2">
-            <Button className="h-7 rounded-[6px] text-[12px]" disabled={busy} onClick={() => setConfirmDelete(false)} type="button" variant="ghost">
+            <Button className="h-7 rounded-[6px] text-(length:--settings-text-small)" disabled={busy} onClick={() => setConfirmDelete(false)} type="button" variant="ghost">
               Cancel
             </Button>
             <Button
               autoFocus
-              className="h-7 rounded-[6px] bg-destructive/15 text-[12px] text-destructive hover:bg-destructive/25 hover:text-destructive dark:not-aria-expanded:hover:bg-destructive/25"
+              className="h-7 rounded-[6px] bg-destructive/15 text-(length:--settings-text-small) text-destructive hover:bg-destructive/25 hover:text-destructive dark:not-aria-expanded:hover:bg-destructive/25"
               disabled={busy || running}
               onClick={() => void remove()}
               type="button"
@@ -390,10 +409,12 @@ function ModelEditor({
       <div className="flex items-center justify-between gap-2" key="actions">
         <div className="flex items-center gap-2">
           <button
-            className="text-left text-[12px] text-muted-foreground outline-none hover:text-foreground focus-visible:text-foreground"
+            className="text-left text-(length:--settings-text-small) text-muted-foreground outline-none hover:text-foreground focus-visible:text-foreground"
             disabled={busy}
             onClick={() => {
-              savePreferences(connection, modelId, { ...preference, displayName: undefined, thinking: undefined, thinkingSwitch: undefined, vision: undefined, reasoning: undefined, sampling: undefined, kind: undefined, visible: true });
+              savePreferences(connection, modelId, { ...preference, displayName: undefined, thinking: undefined, thinkingSwitch: undefined, vision: undefined, reasoning: undefined, sampling: undefined, kind: undefined, visible: true, replyReserve: undefined, compactionStart: undefined, ...(typedWindow ? { contextLimit: undefined, contextFallback: undefined } : {}) });
+              setCompactionDraft(modelCompactionDraft({}));
+              if (typedWindow) setContextText("");
               setSampling(draftOf(undefined));
               setKind("auto");
               setDisplayName(model.name);
@@ -408,7 +429,7 @@ function ModelEditor({
           </button>
           {details?.canDelete && connection.selfHosted && (
             <Button
-              className="h-7 rounded-[6px] text-[12px] text-muted-foreground hover:text-destructive"
+              className="h-7 rounded-[6px] text-(length:--settings-text-small) text-muted-foreground hover:text-destructive"
               disabled={busy || running}
               onClick={() => setConfirmDelete(true)}
               type="button"
@@ -419,12 +440,12 @@ function ModelEditor({
           )}
         </div>
         <div className="flex items-center gap-2">
-          <Button className="h-7 rounded-[6px] text-[12px]" disabled={busy} onClick={() => onClose()} type="button" variant="ghost">
+          <Button className="h-7 rounded-[6px] text-(length:--settings-text-small)" disabled={busy} onClick={() => onClose()} type="button" variant="ghost">
             Cancel
           </Button>
           <Button
-            className="h-7 rounded-[6px] text-[12px]"
-            disabled={busy || !displayName.trim() || badSampling || (contextChanged && (!editable || (store === "load" && running)))}
+            className="h-7 rounded-[6px] text-(length:--settings-text-small)"
+            disabled={busy || !displayName.trim() || badSampling || contextInvalid || modelCompaction.invalid || (contextChanged && (!editable || (store === "load" && running)))}
             type="submit"
           >
             {busy ? "Saving…" : "Save"}
@@ -452,17 +473,16 @@ function ModelRow({
   }, [open]);
   return (
     <div ref={row}>
-      <div className="flex items-center gap-3 p-3">
+      <div className="settings-row settings-row-with-description flex items-center gap-3">
         <div className="min-w-0 flex-1 space-y-1">
-          <div className="truncate text-[13px] leading-[1.4]">{name}</div>
+          <div className="truncate text-(length:--settings-text-row) leading-[1.4]">{name}</div>
           {/* The model as the runtime itself lists it, whatever the runtime; the rest is in its settings. */}
-          <div className="truncate text-[12px] leading-[1.35] text-muted-foreground">{modelId}</div>
+          <div className="truncate text-(length:--settings-text-row) leading-[1.35] text-muted-foreground">{modelId}</div>
         </div>
-        <Switch
-          aria-label={`Show ${name} in model picker`}
+        <SettingsSwitch
+          label={`Show ${name} in model picker`}
           checked={preference.visible !== false}
-          onCheckedChange={(visible) => savePreferences(connection, modelId, { ...preference, visible })}
-          size="sm"
+          onChange={(visible) => savePreferences(connection, modelId, { ...preference, visible })}
         />
         <button
           aria-expanded={open}
@@ -489,14 +509,22 @@ function ModelRow({
   );
 }
 
-/** The model that reads scanned documents and photos of pages, for every chat. */
-function ReadingModel() {
+function FeatureModelSettings() {
+  const { general } = useStore();
   const choices = readingModels().map(decorateModel);
-  const chosen = featureModels().reading;
-  const current = choices.find((model) => model.id === chosen);
+  const { reading, titles, summary } = featureModels();
+  const current = choices.find((model) => model.id === reading);
+  const titleChoices = titleModels().map(decorateModel);
+  const title = titleChoices.find((model) => model.id === titles);
+  const summaryChoices = summaryModels().map(decorateModel);
+  const summaryChoice = summaryChoices.find((model) => model.id === summary);
   return (
-    <section className="rounded-[12px] border bg-card p-3">
-      <Field hint={current || !chosen ? "Reads pages that are images, such as scanned PDFs. Automatic uses the chat’s model when it takes images" : "The chosen model is no longer available; Automatic is used"} label="Reading scanned documents">
+    <SettingsCard className="overflow-visible">
+      <SettingsRow
+        controlClassName="w-52"
+        hint={current || !reading ? "Reads pages that are images, such as scanned PDFs. Automatic uses the chat’s model when it takes images" : "The chosen model is no longer available; Automatic is used"}
+        label="Reading scanned documents"
+      >
         <Select
           onValueChange={(value) => {
             if (value === null) return;
@@ -504,21 +532,63 @@ function ReadingModel() {
           }}
           value={current ? current.id : "auto"}
         >
-          <SelectTrigger aria-label="Model for reading scanned documents" className="h-7 w-full rounded-[6px] text-[13px]" size="sm">
+          <SelectTrigger aria-label="Model for reading scanned documents" className="h-7 w-full rounded-[6px] text-sm" size="sm">
             <SelectValue>{current ? current.name : "Automatic"}</SelectValue>
           </SelectTrigger>
-          <SelectContent>
+          <SelectContent fit="content">
             <SelectItem value="auto">Automatic</SelectItem>
             {choices.map((model) => (
-              <SelectItem key={model.id} value={model.id}>
-                <span className="truncate">{model.name}</span>
-                <span className="text-[12px] leading-[1.35] text-muted-foreground">{model.providerLabel}</span>
+              <SelectItem detail={model.providerLabel} key={model.id} value={model.id}>
+                {model.name}
               </SelectItem>
             ))}
           </SelectContent>
         </Select>
-      </Field>
-    </section>
+      </SettingsRow>
+      <SettingsRow controlClassName="w-52" label="Chat titles">
+        <Select
+          disabled={general.chatTitles !== "model"}
+          onValueChange={(value) => {
+            if (value === null) return;
+            saveFeatureModels({ titles: value === "chat" ? undefined : value });
+          }}
+          value={titles ?? "chat"}
+        >
+          <SelectTrigger aria-label="Model for chat titles" className="h-7 w-full rounded-[6px] text-sm" size="sm">
+            <SelectValue>{title?.name ?? "Chat model"}</SelectValue>
+          </SelectTrigger>
+          <SelectContent fit="content">
+            <SelectItem value="chat">Chat model</SelectItem>
+            {titleChoices.map((model) => (
+              <SelectItem detail={model.providerLabel} key={model.id} value={model.id}>
+                {model.name}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </SettingsRow>
+      <SettingsRow controlClassName="w-52" label="Conversation summaries">
+        <Select
+          onValueChange={(value) => {
+            if (value === null) return;
+            saveFeatureModels({ summary: value === "chat" ? undefined : value });
+          }}
+          value={summary ?? "chat"}
+        >
+          <SelectTrigger aria-label="Model for conversation summaries" className="h-7 w-full rounded-[6px] text-sm" size="sm">
+            <SelectValue>{summaryChoice?.name ?? "Chat model"}</SelectValue>
+          </SelectTrigger>
+          <SelectContent fit="content">
+            <SelectItem value="chat">Chat model</SelectItem>
+            {summaryChoices.map((model) => (
+              <SelectItem detail={model.providerLabel} key={model.id} value={model.id}>
+                {model.name}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </SettingsRow>
+    </SettingsCard>
   );
 }
 
@@ -548,31 +618,29 @@ export function ModelsSettings() {
   }, [installed, runtimeCatalog, connections]);
 
   return (
-    <PageScroll>
-      <div className="mx-auto flex w-full max-w-xl flex-col">
-        <h1 className="mb-6 pl-2 font-medium text-[15px] leading-[1.6]">Models</h1>
-        {connected.length === 0 ? (
-          <section className="flex items-center gap-6 rounded-[12px] border bg-card p-3">
-            <div className="min-w-0 flex-1 space-y-1">
-              <div className="text-[13px] leading-[1.4]">No runtime connected</div>
-              <div className="text-[12px] leading-[1.35] text-muted-foreground">Connect Ollama to download and run models on this Mac.</div>
-            </div>
-            <Button className="h-7 shrink-0 rounded-[6px] px-2.5 text-[12px]" onClick={() => setSettingsSection("connections")} variant="secondary">
+    <SettingsPage title="Models">
+      <FeatureModelSettings />
+      {connected.length === 0 ? (
+        <SettingsCard className="overflow-visible">
+          <SettingsRow hint="Connect Ollama to download and run models on this Mac." label="No runtime connected">
+            <Button className="h-7 shrink-0 rounded-[6px] px-2.5 text-(length:--settings-text-small)" onClick={() => setSettingsSection("connections")} variant="secondary">
               Connections
             </Button>
-          </section>
-        ) : (
-          <div className="flex flex-col gap-7">
-            <ReadingModel />
-            {connected.map(({ connection, models, management }) => {
-              if (connection.selfHosted && management?.status === "managed")
-                return <ManagedServer connection={connection} info={management.info} key={connection.id} />;
-              return (
-                // The runtime names its models' group; its address and refresh are in Connections.
-                <section aria-label={`${connection.label} models`} key={connection.id}>
-                  <RuntimeTitle label={connection.label} />
-                  {connection.selfHosted && management?.status === "unknown" && <p className="mb-2 text-xs text-muted-foreground">Could not check model management for this server.</p>}
-                  <div className="divide-y overflow-hidden rounded-[12px] border bg-card">
+          </SettingsRow>
+        </SettingsCard>
+      ) : (
+        <>
+          {connected.map(({ connection, models, management }) => {
+            if (connection.selfHosted && management?.status === "managed")
+              return <ManagedServer connection={connection} info={management.info} key={connection.id} />;
+            return (
+              <SettingsSection
+                aria-label={`${connection.label} models`}
+                key={connection.id}
+                label={connection.label}
+                notice={connection.selfHosted && management?.status === "unknown" && <p className="text-(length:--settings-text-meta)">Could not check model management for this server.</p>}
+              >
+                <SettingsCard>
                   {models.map((model) => {
                     const id = connectionKey(connection, model.runtimeModelId ?? model.name);
                     return (
@@ -589,17 +657,14 @@ export function ModelsSettings() {
                       />
                     );
                   })}
-                  {models.length === 0 && <p className="p-3 text-[12px] leading-[1.35] text-muted-foreground">No models yet. Download one below.</p>}
-                  </div>
-                </section>
-              );
-            })}
-          </div>
-        )}
-        {connected.length > 0 && (
+                  {models.length === 0 && <p className="p-3 text-(length:--settings-text-small) leading-[1.35] text-muted-foreground">No models yet. Download one below.</p>}
+                </SettingsCard>
+              </SettingsSection>
+            );
+          })}
           <HuggingFaceSettings />
-        )}
-      </div>
-    </PageScroll>
+        </>
+      )}
+    </SettingsPage>
   );
 }

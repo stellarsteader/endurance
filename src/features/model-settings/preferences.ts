@@ -4,7 +4,8 @@ import type { Effort } from "../../lib/types";
 import type { ModelPreferences } from "./types";
 import { isThinkingSwitchChoice } from "../../lib/thinking-switch";
 import { addReport, type ReportedMemory } from "../../lib/memory-estimate";
-import { resolveWindow, type ResolvedWindow } from "../../lib/context-window";
+import { isContextLimit, resolveWindow, type ResolvedWindow } from "../../lib/context-window";
+import { isCompactionStart, isPositiveTokenCount } from "../../lib/compaction-settings";
 import { cleanSamplingSets } from "../../lib/sampling";
 
 /** A connection as preferences need it. Builtin IDs are runtime IDs, so older keys still match. */
@@ -73,13 +74,11 @@ export function preferencesFor(connection: PreferenceTarget, modelId: string): M
     ...(isThinkingSwitchChoice(value.thinkingSwitch) && value.thinkingSwitch !== "auto" ? { thinkingSwitch: value.thinkingSwitch } : {}),
     ...(reported.length ? { reportedMemory: reported } : {}),
     ...(cleanSamplingSets(value.sampling) ? { sampling: cleanSamplingSets(value.sampling) } : {}),
+    ...(isCompactionStart(value.compactionStart) ? { compactionStart: value.compactionStart } : {}),
+    ...(isPositiveTokenCount(value.replyReserve) ? { replyReserve: value.replyReserve } : {}),
     ...(isKind(value.kind) ? { kind: value.kind } : {}),
-    ...(typeof value.contextLimit === "number" &&
-    Number.isSafeInteger(value.contextLimit) &&
-    value.contextLimit >= 512 &&
-    value.contextLimit <= 1048576
-      ? { contextLimit: value.contextLimit }
-      : {}),
+    ...(isContextLimit(value.contextLimit) ? { contextLimit: value.contextLimit } : {}),
+    ...(isContextLimit(value.contextFallback) ? { contextFallback: value.contextFallback } : {}),
   };
 }
 export function savePreferences(connection: PreferenceTarget, modelId: string, value: ModelPreferences) {
@@ -97,13 +96,11 @@ export function savePreferences(connection: PreferenceTarget, modelId: string, v
   if (reported.length) clean.reportedMemory = reported;
   const sampling = cleanSamplingSets(value.sampling);
   if (sampling) clean.sampling = sampling;
+  if (isCompactionStart(value.compactionStart)) clean.compactionStart = value.compactionStart;
+  if (isPositiveTokenCount(value.replyReserve)) clean.replyReserve = value.replyReserve;
   if (isKind(value.kind)) clean.kind = value.kind;
-  if (
-    Number.isSafeInteger(value.contextLimit) &&
-    value.contextLimit! >= 512 &&
-    value.contextLimit! <= 1048576
-  )
-    clean.contextLimit = value.contextLimit;
+  if (isContextLimit(value.contextLimit)) clean.contextLimit = value.contextLimit;
+  if (isContextLimit(value.contextFallback)) clean.contextFallback = value.contextFallback;
   if (Object.keys(clean).length) next[key] = clean;
   else delete next[key];
   window.localStorage.setItem(KEY, JSON.stringify(next));
@@ -130,10 +127,11 @@ export function modelPreferences(model: ModelInfo): ModelPreferences {
   return connection ? preferencesFor(connection, model.runtimeModelId) : {};
 }
 /** The window a runtime model's requests run with, from what its runtime reported and the person's cap. */
-export function runtimeContext(model: ModelInfo): ResolvedWindow {
+export function runtimeContext(model: ModelInfo, reported?: number): ResolvedWindow {
   if (!model.runtime) return {};
   const storesContext = abilitiesOf(model.runtime).contextStore === "runtime";
-  return resolveWindow(
+  const preference = modelPreferences(model);
+  const resolved = resolveWindow(
     model.runtime,
     {
       // Ollama reports what is loaded and what is stored separately; other runtimes report the window they serve.
@@ -142,8 +140,11 @@ export function runtimeContext(model: ModelInfo): ResolvedWindow {
       max: model.maxContext,
       runtimeDefault: model.runtimeDefaultContext,
     },
-    { limit: storesContext ? undefined : modelPreferences(model).contextLimit }
+    { limit: storesContext ? undefined : preference.contextLimit, reported }
   );
+  return storesContext && resolved.tokens === undefined && preference.contextFallback !== undefined
+    ? { tokens: preference.contextFallback, source: "limit" }
+    : resolved;
 }
 /**
  * What the model can take: as reported when the runtime reports it, else the reported list plus what the

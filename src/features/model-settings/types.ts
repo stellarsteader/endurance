@@ -1,3 +1,4 @@
+import type { ModelCompactionPreferences } from "../../lib/compaction-settings";
 import type { ModelKind, RuntimeId } from "../../lib/models";
 import type { ThinkingSwitchChoice } from "../../lib/thinking-switch";
 import type { MemoryFacts, ReportedMemory } from "../../lib/memory-estimate";
@@ -11,14 +12,15 @@ export interface ConnectionTarget {
 }
 export type HFDownloadRequest = ConnectionTarget & { repository: string; filename: string };
 export type OllamaPullRequest = ConnectionTarget & { model: string };
-export interface ModelPreferences {
+export interface ModelPreferences extends ModelCompactionPreferences {
   displayName?: string;
   visible?: boolean;
   /**
-   * The window for a runtime that stores none itself but takes one at load (LM Studio). Ollama keeps its own
-   * setting in the Modelfile, so this is ignored there.
+   * The app limit or the window requested at load (LM Studio). Ollama keeps its own setting in the Modelfile.
    */
   contextLimit?: number;
+  /** Used only while Ollama has no window of its own to report. */
+  contextFallback?: number;
   /** False turns reasoning off for models that report thinking. */
   thinking?: boolean;
   /** Set by the person for a runtime that does not report capabilities. */

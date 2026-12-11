@@ -3,7 +3,7 @@
 import * as React from "react"
 import { Select as SelectPrimitive } from "@base-ui/react/select"
 import { cn } from "cn"
-import { ChevronDownIcon, CheckIcon, ChevronUpIcon } from "lucide-react"
+import { ChevronDownIcon, ChevronUpIcon } from "lucide-react"
 
 const Select = SelectPrimitive.Root
 
@@ -58,10 +58,11 @@ function SelectTrigger({
 function SelectContent({
   className,
   children,
+  fit,
   side = "bottom",
   // DESIGN.md: a popup opens below its trigger, 6px away measured to its 1px ring, with its rows on the trigger's text line.
   sideOffset = 7,
-  align = "start",
+  align = "end",
   alignOffset = 0,
   alignItemWithTrigger = false,
   ...props
@@ -69,7 +70,7 @@ function SelectContent({
   Pick<
     SelectPrimitive.Positioner.Props,
     "align" | "alignOffset" | "side" | "sideOffset" | "alignItemWithTrigger"
-  >) {
+  > & { fit?: "content" }) {
   return (
     <SelectPrimitive.Portal>
       <SelectPrimitive.Positioner
@@ -78,12 +79,19 @@ function SelectContent({
         align={align}
         alignOffset={alignOffset}
         alignItemWithTrigger={alignItemWithTrigger}
+        collisionAvoidance={fit === "content" ? { side: "flip", align: "none", fallbackAxisSide: "none" } : undefined}
         className="isolate z-50"
       >
         <SelectPrimitive.Popup
           data-slot="select-content"
           data-align-trigger={alignItemWithTrigger}
-          className={cn("relative isolate z-50 max-h-(--available-height) w-(--anchor-width) min-w-36 origin-(--transform-origin) overflow-x-hidden overflow-y-auto rounded-[12px] bg-popover p-1 text-popover-foreground shadow-md ring-1 ring-foreground/10", className )}
+          className={cn(
+            "relative isolate z-50 max-h-(--available-height) origin-(--transform-origin) overflow-x-hidden overflow-y-auto rounded-[12px] bg-popover p-1 text-popover-foreground shadow-md ring-1 ring-foreground/10",
+            fit === "content"
+              ? "w-max min-w-[min(var(--anchor-width),22rem,var(--available-width))] max-w-[min(22rem,var(--available-width))]"
+              : "w-(--anchor-width) min-w-36",
+            className
+          )}
           {...props}
         >
           <SelectScrollUpButton />
@@ -111,27 +119,24 @@ function SelectLabel({
 function SelectItem({
   className,
   children,
+  detail,
   ...props
-}: SelectPrimitive.Item.Props) {
+}: SelectPrimitive.Item.Props & { detail?: React.ReactNode }) {
   return (
     <SelectPrimitive.Item
       data-slot="select-item"
       className={cn(
-        "relative flex w-full cursor-default items-center gap-1.5 rounded-[8px] py-1 pr-8 pl-1.5 text-sm outline-hidden select-none focus:bg-accent focus:text-accent-foreground not-data-[variant=destructive]:focus:**:text-accent-foreground data-disabled:pointer-events-none data-disabled:opacity-50 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4 *:[span]:last:flex *:[span]:last:items-center *:[span]:last:gap-2",
+        "relative flex w-full cursor-default items-center gap-1.5 rounded-[8px] px-1.5 py-1 text-sm outline-hidden select-none data-highlighted:not-data-selected:bg-sidebar-accent/60 data-selected:bg-sidebar-accent data-selected:text-sidebar-accent-foreground data-disabled:pointer-events-none data-disabled:opacity-50 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
         className
       )}
       {...props}
     >
-      <SelectPrimitive.ItemText className="flex flex-1 shrink-0 items-baseline gap-2 whitespace-nowrap">
-        {children}
+      <SelectPrimitive.ItemText className="flex min-w-0 flex-1 items-baseline whitespace-nowrap">
+        <span className="min-w-0 truncate">{children}</span>
+        {detail != null && (
+          <>{" "}<span className="ml-auto max-w-full shrink-0 pl-2 text-right text-(length:--settings-text-small) leading-[1.35] whitespace-normal text-muted-foreground [overflow-wrap:anywhere]">{detail}</span></>
+        )}
       </SelectPrimitive.ItemText>
-      <SelectPrimitive.ItemIndicator
-        render={
-          <span className="pointer-events-none absolute right-2 flex size-4 items-center justify-center" />
-        }
-      >
-        <CheckIcon className="pointer-events-none" />
-      </SelectPrimitive.ItemIndicator>
     </SelectPrimitive.Item>
   )
 }

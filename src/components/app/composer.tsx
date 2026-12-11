@@ -66,7 +66,7 @@ import {
   SparklesIcon,
   Trash2Icon,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { toast } from "sonner";
 import { ContextMeter } from "./context-meter";
 import { SafeImage, useImageViewer } from "./image-viewer";
@@ -145,7 +145,7 @@ function PermissionsMenu() {
         >
           {APPROVALS.map((a) => (
             <DropdownMenuRadioItem
-              className="items-center gap-2 rounded-md py-1 pr-8 pl-2 text-[13px] font-normal leading-none focus:bg-muted focus:text-foreground data-checked:bg-muted [&_[data-slot=dropdown-menu-radio-item-indicator]]:inset-y-0"
+              className="items-center gap-2 rounded-md py-1 px-2 text-[13px] font-normal leading-none"
               key={a.id}
               value={a.id}
             >
@@ -390,7 +390,7 @@ function AddMenu() {
  * The footer's 5px inset puts the card's 1px ring on the composer's left border.
  */
 const projectRow =
-  "h-[26px] gap-1.5 rounded-[8px] py-0 pl-2 text-[13px] font-normal leading-none [&>svg]:size-[15px]! [&>svg]:text-muted-foreground [&_[data-slot$=indicator]]:right-2 [&_[data-slot$=indicator]_svg]:size-3.5!";
+  "h-[26px] gap-1.5 rounded-[8px] py-0 pl-2 text-[13px] font-normal leading-none [&>svg]:size-[15px]! [&>svg]:text-muted-foreground";
 
 function ProjectSelector() {
   const { threads, activeId, projects, updateThread, openProjectSettings, openNewProject } = useStore();
@@ -465,12 +465,12 @@ function useTriggerMenu(value: string, runtime: boolean, isSide: boolean, projec
   }, [value, runtime, mention, files]);
 }
 
-/** `compact` runs /compact in the session, with what the summary should keep when the person wrote it after. */
-export function Composer({ compact }: { compact?: (focus?: string) => void }) {
-  const { settings, setSettings, setModelPickerOpen, newThread, setSettingsSection } = useStore();
-  const { chat, busy, pendingApproval, enqueue, send, thread, openSideChat, isSide, active, model } = useSession();
-  const { value, setInput } = usePromptInputController().textInput;
+export function Composer() {
+  const { general, settings, setSettings, setModelPickerOpen, newThread, setSettingsSection } = useStore();
+  const { chat, busy, pendingApproval, enqueue, send, compact, thread, openSideChat, isSide, active, model } = useSession();
+  const { textInput: { value, setInput }, attachments } = usePromptInputController();
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const alternateSubmitRef = useRef<HTMLButtonElement>(null);
   const recalled = useRef<Recall>(NOT_BROWSING);
   const runtime = Boolean(model.runtime);
   const menu = useTriggerMenu(value, runtime, isSide, thread.projectId);
@@ -481,22 +481,26 @@ export function Composer({ compact }: { compact?: (focus?: string) => void }) {
   // A mention with nothing to pick still opens, to say why; the keys only act on a list with items.
   const menuOpen = Boolean(menu && (menu.items.length > 0 || notice) && dismissedFor !== value);
   const menuActive = menuOpen && Boolean(menu?.items.length);
-  const hasText = value.trim().length > 0;
+  const hasMessage = value.trim().length > 0 || attachments.files.length > 0;
   const waiting = busy || pendingApproval;
   const asked = !busy && Boolean(waitingQuestion(chat.messages));
+  const sendsNow = busy && general.enterWhileBusy === "send";
+  const modifiedEnter = window.endurance && window.endurance.platform !== "darwin" ? "Ctrl+Enter" : "⌘↵";
+  const answersQuestion = asked && attachments.files.length === 0;
+  const submitLabel = answersQuestion ? "Answer question" : sendsNow ? "Send now" : "Queue message";
   const getText = useCallback(() => value, [value]);
   const onVoiceError = useCallback((message: string) => toast.error(message), []);
   const voice = useVoiceRecording({ getText, setText: setInput, onError: onVoiceError });
 
   // Stopping transcribes, then sends when asked to; a cancelled or failed transcription leaves the text as it was.
-  const finishVoice = async (submit: boolean) => {
+  const finishVoice = async (submit: boolean, alternate = false) => {
     const result = await voice.stop();
     if (!result) return;
     if (!submit || !result.spoken) {
       textareaRef.current?.focus();
       return;
     }
-    setTimeout(() => textareaRef.current?.form?.requestSubmit(), 60);
+    setTimeout(() => textareaRef.current?.form?.requestSubmit(alternate ? alternateSubmitRef.current ?? undefined : undefined), 60);
   };
 
   useEffect(() => {
@@ -524,7 +528,7 @@ export function Composer({ compact }: { compact?: (focus?: string) => void }) {
           toast("Conversation cleared");
           break;
         case "compact":
-          compact?.(argument || undefined);
+          void compact(argument || undefined);
           break;
         case "new":
           newThread();
@@ -549,9 +553,11 @@ export function Composer({ compact }: { compact?: (focus?: string) => void }) {
   );
 
   const handleSubmit = useCallback(
-    async (message: PromptInputMessage) => {
+    async (message: PromptInputMessage, event: FormEvent<HTMLFormElement>) => {
       const text = message.text.trim();
       if (!text && message.files.length === 0) return;
+      const alternate = Boolean(alternateSubmitRef.current) && (event.nativeEvent as SubmitEvent).submitter === alternateSubmitRef.current;
+      const steer = waiting && sendsNow !== alternate;
       // Images are made ready for the model first, and the chat keeps what was sent (src/lib/prepare-image).
       const desktop = window.endurance;
       const convert = desktop?.platform === "darwin" ? (bytes: Uint8Array) => desktop.convertImage(bytes) : undefined;
@@ -581,7 +587,7 @@ export function Composer({ compact }: { compact?: (focus?: string) => void }) {
         })
       );
       // A question from the agent is waiting: what is typed here is the answer, and the reply goes on.
-      const question = busy ? undefined : waitingQuestion(chat.messages);
+      const question = busy || steer ? undefined : waitingQuestion(chat.messages);
       // Once a message goes, the box lets go of the keyboard; typing again starts with a click.
       const release = () => textareaRef.current?.blur();
       if (question && text && files.length === 0) {
@@ -589,23 +595,29 @@ export function Composer({ compact }: { compact?: (focus?: string) => void }) {
         return release();
       }
       if (waiting) {
-        enqueue({ text, files });
+        enqueue({ text, files }, steer);
+        if (steer) {
+          if (busy) chat.stop();
+          toast("Sending now");
+        }
         return release();
       }
       send({ text, files });
       release();
     },
-    [waiting, busy, chat, enqueue, send]
+    [waiting, busy, sendsNow, chat, enqueue, send]
   );
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    const submit = e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229;
+    const alternate = e.metaKey || e.ctrlKey;
     if (voice.active) {
       if (e.key === "Escape") {
         e.preventDefault();
         voice.cancel();
-      } else if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+      } else if (submit) {
         e.preventDefault();
-        finishVoice(true);
+        finishVoice(true, waiting && alternate);
       }
       return;
     }
@@ -626,7 +638,7 @@ export function Composer({ compact }: { compact?: (focus?: string) => void }) {
         return;
       }
       // Not while an IME is composing: Enter then ends the composition, as in what is typed after /compact.
-      if ((e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) || e.key === "Tab") {
+      if (submit || e.key === "Tab") {
         e.preventDefault();
         const item = menu.items[Math.min(menuIndex, menu.items.length - 1)];
         // Tab on a command that takes an argument writes the command, so the argument can follow.
@@ -652,13 +664,9 @@ export function Composer({ compact }: { compact?: (focus?: string) => void }) {
         return;
       }
     }
-    if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && waiting && hasText) {
+    if (submit && alternate && waiting && hasMessage) {
       e.preventDefault();
-      enqueue({ text: value.trim(), files: [] }, true);
-      setInput("");
-      textareaRef.current?.blur();
-      if (busy) chat.stop();
-      toast("Steering: sending now");
+      e.currentTarget.form?.requestSubmit(alternateSubmitRef.current ?? undefined);
       return;
     }
     if (e.key === "Escape" && busy) {
@@ -667,7 +675,7 @@ export function Composer({ compact }: { compact?: (focus?: string) => void }) {
     }
   };
 
-  const submitStatus = busy && !hasText ? chat.status : undefined;
+  const submitStatus = busy && !hasMessage ? chat.status : undefined;
 
   return (
     <div className="@container/composer relative mx-auto w-full max-w-(--chat-width) px-3 pb-1.5">
@@ -731,7 +739,9 @@ export function Composer({ compact }: { compact?: (focus?: string) => void }) {
               : asked
                 ? "Answer the agent's question…"
                 : waiting
-                  ? "Queue a follow-up…  (⌘↵ to steer now)"
+                  ? sendsNow
+                    ? `Send a follow-up now…  (${modifiedEnter} to queue)`
+                    : `Queue a follow-up…  (${modifiedEnter} to steer now)`
                   : "Ask anything…  (/ for commands, @ for files)"
           }
           ref={textareaRef}
@@ -765,19 +775,28 @@ export function Composer({ compact }: { compact?: (focus?: string) => void }) {
                 >
                   <MicIcon className="size-4" />
                 </PromptInputButton>
-                <PromptInputSubmit
-                  {...(waiting && hasText ? { "aria-label": "Queue message" } : {})}
-                  className="size-7 rounded-full"
-                  onStop={chat.stop}
-                  size="icon-sm"
-                  status={submitStatus}
-                >
-                  {waiting && hasText ? <ListPlusIcon className="size-4" /> : submitStatus ? undefined : <ArrowUpIcon className="size-4" />}
-                </PromptInputSubmit>
+                {waiting && hasMessage ? (
+                  <PromptInputButton
+                    aria-label={submitLabel}
+                    className="size-7 rounded-full"
+                    size="icon-sm"
+                    tooltip={{ content: submitLabel, shortcut: "Enter" }}
+                    type="submit"
+                    variant="default"
+                  >
+                    {sendsNow || answersQuestion ? <ArrowUpIcon className="size-4" /> : <ListPlusIcon className="size-4" />}
+                  </PromptInputButton>
+                ) : (
+                  <PromptInputSubmit className="size-7 rounded-full" onStop={chat.stop} size="icon-sm" status={submitStatus}>
+                    {submitStatus ? undefined : <ArrowUpIcon className="size-4" />}
+                  </PromptInputSubmit>
+                )}
               </div>
             </>
           )}
         </PromptInputFooter>
+        {/* The submitter keeps the shortcut's action attached to the form event while files are prepared. */}
+        <button hidden ref={alternateSubmitRef} type="submit" />
       </PromptInput>
       <div className="mt-1 flex h-7 items-center justify-between px-[5px]">
         {isSide ? (

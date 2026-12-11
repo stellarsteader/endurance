@@ -63,11 +63,11 @@ export function SamplingFields({
     const bad = Boolean(text.trim()) && samplingValue(name, text) === undefined;
     return (
       <label className="flex items-center justify-between gap-3" key={name}>
-        <span className="text-[12px] text-muted-foreground">{spec.label}</span>
+        <span className="text-(length:--settings-text-small) text-muted-foreground">{spec.label}</span>
         <Input
           aria-invalid={bad || undefined}
           aria-label={`${spec.label}${thinks ? (shown === "thinking" ? " with thinking on" : " with thinking off") : ""}`}
-          className={cn("h-7 w-32 rounded-[6px] text-right text-[13px] tabular-nums", bad && "border-destructive")}
+          className={cn("h-7 w-32 rounded-[6px] text-right text-sm tabular-nums", bad && "border-destructive")}
           disabled={disabled}
           inputMode="decimal"
           onChange={(event) => onChange({ ...draft, [shown]: { ...draft[shown], [name]: event.target.value } })}
@@ -82,7 +82,7 @@ export function SamplingFields({
     <div className="space-y-2.5">
       <button
         aria-expanded={advanced}
-        className="flex items-center gap-1 text-[12px] text-muted-foreground outline-none hover:text-foreground focus-visible:text-foreground"
+        className="flex items-center gap-1 text-(length:--settings-text-small) text-muted-foreground outline-none hover:text-foreground focus-visible:text-foreground"
         disabled={disabled}
         onClick={() => setAdvanced((value) => !value)}
         type="button"
@@ -94,11 +94,11 @@ export function SamplingFields({
         <>
           <div className="flex items-start justify-between gap-6">
             <div className="min-w-0 flex-1">
-              <div className="text-[13px] leading-[1.4]">Sampling</div>
-              <div className="mt-1 text-[12px] leading-[1.35] text-muted-foreground">{hint}</div>
+              <div className="text-sm leading-[1.4]">Sampling</div>
+              <div className="mt-1 text-(length:--settings-text-small) leading-[1.35] text-muted-foreground">{hint}</div>
             </div>
             {thinks && (
-              <div className="flex shrink-0 rounded-[7px] bg-muted p-0.5 text-[12px]" role="group" aria-label="Sampling set">
+              <div className="flex shrink-0 rounded-[7px] bg-muted p-0.5 text-(length:--settings-text-small)" role="group" aria-label="Sampling set">
                 {(["thinking", "plain"] as const).map((item) => (
                   <button
                     aria-pressed={set === item}
@@ -116,7 +116,7 @@ export function SamplingFields({
           </div>
           <div className="grid grid-cols-2 gap-x-6 gap-y-2">{SAMPLING_FIELDS.map(field)}</div>
           {changed && (
-            <div className="flex justify-end text-[12px]">
+            <div className="flex justify-end text-(length:--settings-text-small)">
               <button className="text-muted-foreground outline-none hover:text-foreground focus-visible:text-foreground" disabled={disabled} onClick={() => onChange({ ...draft, [shown]: {} })} type="button">
                 Use the model’s values
               </button>

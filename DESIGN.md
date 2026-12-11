@@ -3,15 +3,15 @@
 Type, color, radius, and density for Endurance.
 The values are CSS variables in `src/app/globals.css`.
 
-Reading text is 15px. That is the largest size, headings in replies included. Page titles use it at medium weight.
+Reading text is 15px, headings in replies included. Page titles use it at medium weight. Settings page titles are 17px at the default UI font size.
 
 ## Type
 
 | Role | Size | Line height | Use |
 | --- | --- | --- | --- |
 | Reading | 15px | 1.6 | Chat body, user messages, text being typed. Page titles use this size at medium weight. |
-| UI | 13px | 1.4 | Session titles, settings menu, menu items, window title, settings row labels |
-| Control | 12px | 1.35 | Model name on the composer, effort on a button, menu-row detail, settings hints, settings section labels, workspace tabs, pills |
+| UI | 13px | 1.4 | Session titles, settings navigation, menu items, window title |
+| Control | 12px | 1.35 | Model name on the composer, effort on a button, menu-row detail, settings section labels, workspace tabs, pills |
 | Meta | 11px | 1.3 | Group labels |
 | Micro | 10px | 1.4 | Badges, counts |
 
@@ -50,6 +50,7 @@ Session titles, menus, and body text are regular.
 
 A corner comes from a role in the table, or from the outer radius minus the padding.
 Padding is the inset. The border sits outside the inset.
+Bare text next to a rounded box is inset by its corner radius. A Settings page title is the exception. It heads the whole page and aligns to the column.
 
 A surface without its own role uses the control radius.
 Inside a rounded surface, every nested corner is the outer radius minus the padding, including the first and the last.
@@ -79,6 +80,8 @@ Open is stronger than hover. Hover is a translucent fill. Open, pressed, and sel
 Hovering an open or selected control keeps the full fill.
 
 In the sidebar, every hover fill is `sidebar-accent` at 60%. Selected and open are `sidebar-accent`.
+Single-choice menu and select rows use the same solid fill for the selected item and the 60% fill for highlighted unselected items.
+Multi-select menu items keep their check marks.
 
 A control that appears with a state, such as reset to default, always holds its space.
 It fades in and moves nothing around it.
@@ -206,19 +209,27 @@ Project names in the sidebar, and folder names in project settings, use the same
 
 ## Settings
 
-A settings page is a page title, then cards.
-A named card has a section label above it.
-The first card has no section label.
+A Settings page is a page title, then cards in a centered column up to 680px wide.
+A named card has a section label above it. The first card can have a label.
+Sizes in this table are for UI Font Size 13px. Settings page and navigation text scale with UI Font Size.
 
 | Piece | Size | Line height | Color | Spacing |
 | --- | --- | --- | --- | --- |
-| Page title | 15px medium | 1.6 | Primary | Inset 8px from the card edge. 24px below, before the first card. |
-| Section label | 12px regular | 1.35 | Muted | Inset 8px from the card edge. 8px above the card. 28px below the previous card. |
-| Row label | 13px regular | 1.4 | Primary | Inside 12px padding on every side of the row. |
-| Row hint | 12px regular | 1.35 | Muted | 4px below the row label's line box. |
+| Page title | 17px medium | 1.6 | Primary | Flush with the card edge. 24px before the first card or its section label. |
+| Section label | 12px regular | 1.35 | Muted | Inset 8px from the card edge. 16px above its card. 36px below the previous card. |
+| Row label | 13.5px regular | 1.4 | Primary | Inset 13px from the card edge, including the border. |
+| Row hint | 13.5px regular | 1.35 | Muted | 4px below the row label's line box. |
 
-Settings cards use the card radius, 12px.
+Settings cards use the card fill, the card radius of 12px, and a 1px border. Padding belongs to the rows.
+The 1px dividers between rows stop at the row's text inset on both sides.
+Rows are at least 48px tall, or 60px with a hint. Controls sit on the right, centered vertically.
+Settings row switches are 32 × 20px.
+A select with a short fixed set of options fits its content. A select with model names or other labels of unpredictable length has a 208px trigger.
+Select popups align to the right edge of their trigger. Model and file lists grow leftward from the trigger width up to 22rem, within the available width. Long names end in an ellipsis and trailing details keep their space on the right.
 A section label names a card, such as Typography or Agent Conversations.
+
+A multiline control spans the row below its label. Its character count and any disclosure action sit at the right end of the label line.
+A field with a unit selector keeps it beside the field on the right. The selected unit follows the value in the field.
 
 Reset to default sits at the right end of a section label, or beside the control it resets.
 It is always laid out and fades in when the value differs from the default.

@@ -8,33 +8,31 @@ import {
   AudioLinesIcon,
   CableIcon,
   CpuIcon,
-  FolderGit2Icon,
+  HardDriveIcon,
   HistoryIcon,
   SearchIcon,
   SettingsIcon,
   ShieldIcon,
   SunMoonIcon,
-  UserRoundIcon,
   type LucideIcon,
 } from "lucide-react";
-import { useStore } from "@/lib/store";
+import { useStore, type SettingsSection } from "@/lib/store";
 import { downloadProgress, ProgressRing, useDownloads } from "@/features/model-settings/downloads";
 import { useMemo, useState } from "react";
 
-const ITEMS: { id: string; label: string; icon: LucideIcon }[] = [
+const ITEMS: { id: SettingsSection; label: string; icon: LucideIcon }[] = [
   { id: "general", label: "General", icon: SettingsIcon },
   { id: "permissions", label: "Permissions", icon: ShieldIcon },
   { id: "connections", label: "Connections", icon: CableIcon },
   { id: "models", label: "Models", icon: CpuIcon },
   { id: "history", label: "History", icon: HistoryIcon },
-  { id: "profile", label: "Profile", icon: UserRoundIcon },
+  { id: "storage", label: "Storage", icon: HardDriveIcon },
   { id: "appearance", label: "Appearance", icon: SunMoonIcon },
   { id: "voice", label: "Voice", icon: AudioLinesIcon },
-  { id: "projects", label: "Projects", icon: FolderGit2Icon },
 ];
 
 const row =
-  "flex h-7 w-full items-center gap-2 rounded-[6px] px-2 text-left text-[13px] outline-none transition-colors focus-visible:bg-sidebar-accent/60 [&_svg]:size-[15px] [&_svg]:shrink-0";
+  "flex h-7 w-full items-center gap-2 rounded-[6px] px-2 text-left text-sm outline-none transition-colors focus-visible:bg-sidebar-accent/60 [&_svg]:size-[15px] [&_svg]:shrink-0";
 const idle = "text-sidebar-foreground/80 hover:bg-sidebar-accent/60";
 
 export function SettingsNav({ onBack }: { onBack: () => void }) {
@@ -55,7 +53,7 @@ export function SettingsNav({ onBack }: { onBack: () => void }) {
       <div className="relative">
         <SearchIcon className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-muted-foreground" />
         <Input
-          className="h-7 rounded-[6px] border-transparent bg-sidebar-accent/50 pl-7 text-[13px] shadow-none focus-visible:border-transparent"
+          className="h-7 rounded-[6px] border-transparent bg-sidebar-accent/50 pl-7 text-sm shadow-none focus-visible:border-transparent"
           onChange={(e) => setQuery(e.target.value)}
           placeholder="Search settings"
           value={query}
@@ -89,7 +87,7 @@ export function SettingsNav({ onBack }: { onBack: () => void }) {
               </button>
             );
           })}
-          {items.length === 0 && <p className="px-2 py-6 text-center text-muted-foreground text-xs">No settings match.</p>}
+          {items.length === 0 && <p className="px-2 py-6 text-center text-(length:--settings-text-meta) text-muted-foreground">No settings match.</p>}
         </div>
       </ScrollArea>
     </div>

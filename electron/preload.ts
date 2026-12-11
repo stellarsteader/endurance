@@ -6,6 +6,7 @@ import { installHistoryBridge } from "./history-preload";
 import { installVoiceBridge } from "./voice-preload";
 import { installTerminalBridge } from "./terminal-preload";
 import { installUpdatesBridge } from "./updates-preload";
+import { installStorageBridge } from "./storage-preload";
 import type { AgentBrowserNavigation, CatalogResult, ChatEvent, DesktopAPI } from "../src/lib/desktop";
 import type { ConnectionView } from "../src/lib/connections";
 
@@ -64,3 +65,4 @@ installVoiceBridge();
 installTerminalBridge();
 installBrowserBridge();
 installUpdatesBridge();
+installStorageBridge();

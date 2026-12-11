@@ -18,8 +18,7 @@ import { arrangeModels, formatContext, type ModelCapability } from "@/lib/models
 import { useStore } from "@/lib/store";
 import { runtimeContext } from "@/features/model-settings/preferences";
 import { useSession } from "./session-context";
-import { cn } from "@/lib/utils";
-import { BrainIcon, CheckIcon, EyeIcon, WrenchIcon } from "lucide-react";
+import { BrainIcon, EyeIcon, WrenchIcon } from "lucide-react";
 import { LocationBadge } from "./location-badge";
 
 const capabilityIcon: Record<ModelCapability, typeof BrainIcon> = {
@@ -45,6 +44,7 @@ export function ModelPicker() {
             <ModelSelectorGroup heading={provider} key={provider}>
               {models.filter((m) => m.providerLabel === provider).map((m) => (
                 <ModelSelectorItem
+                  aria-current={m.id === current.id || undefined}
                   className="gap-3 py-2"
                   key={m.id}
                   onSelect={() => {
@@ -68,9 +68,6 @@ export function ModelPicker() {
                     })}
                     <span className="w-9 text-right font-mono text-[11px]">{formatContext(m.runtime ? (runtimeContext(m).tokens ?? 0) : m.context)}</span>
                   </div>
-                  <CheckIcon
-                    className={cn("size-4", m.id === current.id ? "opacity-100" : "opacity-0")}
-                  />
                 </ModelSelectorItem>
               ))}
             </ModelSelectorGroup>

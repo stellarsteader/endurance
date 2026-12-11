@@ -13,6 +13,7 @@ import { DownloadsSync } from "@/features/model-settings/downloads";
 import { ChatSession, closeActiveChatView } from "./chat-session";
 import { LibraryPage } from "./library";
 import { HistorySettings, RecoveryNudge } from "./history-settings";
+import { StorageSettings } from "./storage-settings";
 import { VoiceSettings } from "./voice-settings";
 import { GeneralSettings } from "./general-settings";
 import { PermissionsSettings } from "./permissions-settings";
@@ -203,9 +204,7 @@ function Layout() {
               <Sessions shown={page === null} />
               {librarySection !== null ? (
                 <LibraryPage />
-              ) : settingsSection === null ? null : settingsSection === "general" ? (
-                <GeneralSettings />
-              ) : settingsSection === "appearance" ? (
+              ) : settingsSection === null ? null : settingsSection === "appearance" ? (
                 <AppearanceSettings />
               ) : settingsSection === "connections" ? (
                 <ConnectionsSettings />
@@ -213,12 +212,14 @@ function Layout() {
                 <ModelsSettings />
               ) : settingsSection === "history" ? (
                 <HistorySettings />
+              ) : settingsSection === "storage" ? (
+                <StorageSettings />
               ) : settingsSection === "voice" ? (
                 <VoiceSettings />
               ) : settingsSection === "permissions" ? (
                 <PermissionsSettings />
               ) : (
-                <div className="h-full" />
+                <GeneralSettings />
               )}
             </main>
           </div>

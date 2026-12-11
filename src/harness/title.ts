@@ -1,11 +1,6 @@
-/**
- * A chat's name written by its own model, when Settings → General asks for it. It runs once, after
- * the first reply, as the lowest-ranked call (./limit), with thinking off and a few tokens. Only the chat's own model
- * is used, so nothing goes anywhere the chat did not already go. Any failure leaves the name from the first message.
- */
 import { request as makeRequest } from "./vendor/llm/llm";
 import { Message } from "./vendor/llm/schema";
-import { layer, modelFor, validate, type ChatRequest } from "./chat";
+import { layer, modelFor, thinkingOff, validate, type ChatRequest } from "./chat";
 import { capsFor, guardedStream } from "./guarded";
 import { runAs } from "./limit";
 import { withBody } from "./output";
@@ -43,9 +38,10 @@ export async function titleChat(raw: ChatRequest, signal: AbortSignal): Promise<
   const answered = raw.messages.find((message) => message.role === "assistant");
   if (!asked) return undefined;
   const exchange = [`User: ${textOf(asked).slice(0, EXCERPT)}`, answered ? `Assistant: ${textOf(answered).slice(0, EXCERPT)}` : ""].filter(Boolean).join("\n\n");
-  const thinking = await thinkingRequest(raw, false);
-  const sent = tuned(raw, false, { maxTokens: TITLE_TOKENS });
   return runAs({ chat: raw.id, kind: "title" }, async () => {
+    const thinks = raw.thinking === true && Boolean(raw.reasoningSupported) && !thinkingOff(raw);
+    const thinking = await thinkingRequest(raw, thinks);
+    const sent = tuned(raw, thinks, { maxTokens: TITLE_TOKENS });
     const response = await guardedStream({
       input: makeRequest(
         withBody(

@@ -282,6 +282,7 @@ const FAILURES: Record<FailureKind, { title: string; fix?: "models" | "picker" |
   unreachable: { title: "Can't reach the model's server", fix: "connections" },
   missing: { title: "The server doesn't have this model", fix: "picker" },
   memory: { title: "Not enough memory to load the model", fix: "models" },
+  compactRequired: { title: "Compaction required" },
   overflow: { title: "The conversation doesn't fit the context window", fix: "models" },
   tools: { title: "This server can't run tools for this model" },
   silent: { title: "The model stopped responding" },
@@ -294,7 +295,7 @@ const FAILURES: Record<FailureKind, { title: string; fix?: "models" | "picker" |
 const FIXES = { models: "Models settings", picker: "Choose another model", connections: "Connections" } as const;
 
 function ErrorNotice() {
-  const { chat, model } = useSession();
+  const { chat, model, compact } = useSession();
   const { setSettingsSection, setModelPickerOpen } = useStore();
   const kind = chat.error ? readFailure(chat.error.message).kind : undefined;
   // A model that refuses chat requests leaves the chat models, unless the person set it to chat.
@@ -321,16 +322,20 @@ function ErrorNotice() {
             {FIXES[fix]}
           </Button>
         )}
-        <Button
-          onClick={() => {
-            chat.clearError();
-            chat.regenerate();
-          }}
-          size="sm"
-          variant="outline"
-        >
-          <RotateCcwIcon /> Retry
-        </Button>
+        {failure.kind === "compactRequired" ? (
+          <Button onClick={() => void compact()} size="sm" variant="outline">Compact</Button>
+        ) : (
+          <Button
+            onClick={() => {
+              chat.clearError();
+              chat.regenerate();
+            }}
+            size="sm"
+            variant="outline"
+          >
+            <RotateCcwIcon /> Retry
+          </Button>
+        )}
       </div>
     </div>
   );

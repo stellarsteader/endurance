@@ -1,8 +1,6 @@
 /**
- * Models chosen for features rather than chats: the model that reads scanned documents and photos of pages (a
- * model that takes images; unset, a chat's own model reads them when it takes images), and the speech-to-text
- * model for voice input with its language (unset, voice input is off). Kept in this window's storage beside the
- * model preferences, by model ID.
+ * Models for reading scanned documents, writing chat titles and summaries, and transcribing voice input.
+ * Kept in this window's storage beside the model preferences, by model ID.
  */
 import { MODELS, type ModelInfo } from "../../lib/models";
 import { effectiveCapabilities, modelKind, modelPreferences, notifyPreferences } from "./preferences";
@@ -12,13 +10,19 @@ const KEY = "endurance:feature-models:v1";
 export interface FeatureModels {
   /** The model ID that reads scanned documents and photos of pages. */
   reading?: string;
+  /** The model ID that writes chat titles. Unset uses the chat model. */
+  titles?: string;
+  /** The model ID that summarizes chat history. Unset uses the chat model. */
+  summary?: string;
   /** The speech-to-text model ID for voice input. */
   voice?: string;
+  /** The voice model's display name when selected, in case it leaves the catalog. */
+  voiceName?: string;
   /** The language voice input is recognized in (ISO 639-1); unset lets the model detect it. */
   voiceLanguage?: string;
 }
 
-const KEYS = ["reading", "voice", "voiceLanguage"] as const;
+const KEYS = ["reading", "titles", "summary", "voice", "voiceName", "voiceLanguage"] as const;
 /** Only the fields set to a non-empty string. */
 function clean(value: unknown): FeatureModels {
   const record = value && typeof value === "object" ? (value as Record<string, unknown>) : {};
@@ -54,6 +58,21 @@ export function readingModelFor(chatModel: ModelInfo): ModelInfo | undefined {
   const listed = chosen ? readingModels().find((model) => model.id === chosen) : undefined;
   if (listed) return listed;
   return effectiveCapabilities(chatModel).includes("vision") ? chatModel : undefined;
+}
+
+export const titleModels = (): ModelInfo[] =>
+  MODELS.filter((model) => model.runtime && model.runtimeModelId && modelKind(model) === "chat");
+
+export function titleModel(): ModelInfo | undefined {
+  const chosen = featureModels().titles;
+  return chosen ? titleModels().find((model) => model.id === chosen) : undefined;
+}
+
+export const summaryModels = titleModels;
+
+export function summaryModel(): ModelInfo | undefined {
+  const chosen = featureModels().summary;
+  return chosen ? summaryModels().find((model) => model.id === chosen) : undefined;
 }
 
 /** Models that turn speech into text: from connected runtimes, of the kind Speech to text. */

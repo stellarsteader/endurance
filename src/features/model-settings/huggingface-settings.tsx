@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import { ArrowDownToLineIcon, CheckIcon, LoaderCircleIcon, SearchIcon } from "lucide-react";
+import { SettingsCard, SettingsSection } from "@/components/app/settings-layout";
 import { Button } from "../../components/ui/button";
 import { Input } from "../../components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../../components/ui/select";
 import { abilitiesOf } from "../../model-server/abilities";
 import type { ServerAbilities } from "../../model-server/types";
 import { useStore } from "../../lib/store";
-import { cn } from "../../lib/utils";
 import { downloadable, fileLabel, installable, modalities, projectorBytes } from "./huggingface";
 import {
   ggufAlternative,
@@ -42,23 +42,9 @@ function compatibility(model: HFModel, selector: ServerAbilities["ggufSelector"]
   return null;
 }
 
-function Pill({ children, tone }: { children: React.ReactNode; tone?: "ok" | "muted" }) {
-  return (
-    <span
-      className={cn(
-        "inline-flex h-5 items-center gap-1 rounded-full px-2 text-[12px] leading-[1.35]",
-        tone === "muted" ? "bg-muted/60 text-muted-foreground" : "bg-muted text-foreground/85"
-      )}
-    >
-      {tone === "ok" && <CheckIcon className="size-3 text-emerald-500" />}
-      {children}
-    </span>
-  );
-}
-
 function Installed() {
   return (
-    <span className="flex h-7 shrink-0 items-center gap-1 px-2 text-[12px] text-muted-foreground">
+    <span className="flex h-7 shrink-0 items-center gap-1 px-2 text-(length:--settings-text-small) text-muted-foreground">
       <CheckIcon className="size-3.5 text-emerald-500" />
       Installed
     </span>
@@ -93,20 +79,22 @@ function LibraryResult({
 }) {
   const check = ollamaPreflight(model);
   const blocked = model.missing ? null : !connected ? "Connect Ollama to install" : check.blocked;
+  const detail = blocked ?? (!model.missing && model.capabilities.includes("vision") ? "Accepts images" : undefined);
+  const secondary = detail ? `Ollama library · ${detail}` : "Ollama library";
   const installed = installedModels.some((id) => sameOllamaModel(id, model.id));
   const related = installed ? [] : relatedBuilds(model, installedModels);
   const alternative = check.alternative ?? (model.missing ? ggufAlternative(model) : undefined);
   const page = ollamaPage(model);
   return (
     <div className="space-y-2.5 p-3">
-      <div className="flex items-center gap-3">
-        <a className="min-w-0 flex-1 truncate text-[13px] leading-[1.4] outline-none hover:underline focus-visible:underline" href={page} rel="noreferrer" target="_blank">
+      <div className="space-y-1">
+        <a className="block truncate text-(length:--settings-text-row) leading-[1.4] outline-none hover:underline focus-visible:underline" href={page} rel="noreferrer" target="_blank">
           {model.id}
         </a>
-        <span className="shrink-0 text-[12px] leading-[1.35] text-muted-foreground">Ollama library</span>
+        <p className="truncate text-(length:--settings-text-small) leading-[1.35] text-muted-foreground" title={secondary}>{secondary}</p>
       </div>
       {model.missing ? (
-        <p className="text-[12px] leading-[1.35] text-muted-foreground">
+        <p className="text-(length:--settings-text-small) leading-[1.35] text-muted-foreground">
           The Ollama library has no {model.id}.{" "}
           <a className="text-foreground/85 underline-offset-2 hover:underline" href={`${page}/tags`} rel="noreferrer" target="_blank">
             See {model.name} tags
@@ -114,24 +102,17 @@ function LibraryResult({
         </p>
       ) : (
         <>
-          <div className="flex flex-wrap items-center gap-1.5">
-            {blocked ? <Pill tone="muted">{blocked}</Pill> : <Pill tone="ok">Ollama</Pill>}
-            <Pill>Text</Pill>
-            {model.capabilities.includes("vision") && <Pill>Image</Pill>}
-            {model.mlx && <Pill>MLX</Pill>}
-            {model.quantization && <Pill>{model.quantization.toUpperCase()}</Pill>}
-          </div>
           {check.notes.map((note) => (
-            <p className="text-[12px] leading-[1.35] text-muted-foreground" key={note}>
+            <p className="text-(length:--settings-text-small) leading-[1.35] text-muted-foreground" key={note}>
               {note}
             </p>
           ))}
-          {related.length > 0 && <p className="truncate text-[12px] leading-[1.35] text-muted-foreground">Also installed: {related.join(", ")}</p>}
+          {related.length > 0 && <p className="truncate text-(length:--settings-text-small) leading-[1.35] text-muted-foreground">Also installed: {related.join(", ")}</p>}
         </>
       )}
       {alternative && (
         <Button
-          className="h-7 rounded-[6px] px-2.5 text-[12px]"
+          className="h-7 rounded-[6px] px-2.5 text-(length:--settings-text-small)"
           disabled={busy}
           onClick={() => onCheck(alternative)}
           type="button"
@@ -143,13 +124,13 @@ function LibraryResult({
       {downloading && <DownloadProgress entry={downloading} />}
       {!downloading && !model.missing && !blocked && (
         <div className="flex items-center gap-2">
-          <span className="min-w-0 flex-1 text-[12px] leading-[1.35] text-muted-foreground tabular-nums">{gigabytes(model.bytes)}</span>
+          <span className="min-w-0 flex-1 text-(length:--settings-text-small) leading-[1.35] text-muted-foreground tabular-nums">{gigabytes(model.bytes)}</span>
           {installed ? (
             <Installed />
           ) : (
             <Button
               aria-label={`Download ${model.id}`}
-              className="h-7 shrink-0 rounded-[6px] px-2.5 text-[12px]"
+              className="h-7 shrink-0 rounded-[6px] px-2.5 text-(length:--settings-text-small)"
               onClick={() => onDownload(model)}
               type="button"
               variant="secondary"
@@ -267,9 +248,8 @@ export function HuggingFaceSettings() {
   };
 
   return (
-    <section aria-label="Add model" className="mt-7">
-      <h2 className="mb-2 px-2 text-[12px] leading-[1.35] text-muted-foreground">Add model</h2>
-      <div className="divide-y overflow-hidden rounded-[12px] border bg-card">
+    <SettingsSection label="Add model">
+      <SettingsCard>
         <form
           className="space-y-3 p-3"
           onSubmit={(event) => {
@@ -282,7 +262,7 @@ export function HuggingFaceSettings() {
               <SearchIcon className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-muted-foreground" />
               <Input
                 aria-label="Search models"
-                className="h-7 rounded-[6px] pl-7 text-[13px]"
+                className="h-7 rounded-[6px] pl-7 text-sm"
                 maxLength={120}
                 onChange={(event) => setQuery(event.target.value)}
                 placeholder={ollama ? "Search Hugging Face or enter an Ollama tag" : destination ? `Search models for ${destination.label}` : "Search models"}
@@ -292,10 +272,10 @@ export function HuggingFaceSettings() {
             {/* Ollama tags install only into Ollama, so a tag offers only Ollama servers. */}
             {(tagQuery ? targets.filter((item) => abilitiesOf(item.kind).download === "ollama-tag") : targets).length > 1 && (
               <Select onValueChange={(value) => value && setTargetId(value)} value={tagQuery ? ollama?.id : destination?.id}>
-                <SelectTrigger aria-label="Download runtime" className="h-7 w-36 rounded-[6px] text-[13px]" size="sm">
+                <SelectTrigger aria-label="Download runtime" className="max-w-52 shrink-0" size="sm">
                   <SelectValue>{(tagQuery ? ollama : destination)?.label}</SelectValue>
                 </SelectTrigger>
-                <SelectContent>
+                <SelectContent align="end" className="w-max max-w-(--available-width)">
                   {(tagQuery ? targets.filter((item) => abilitiesOf(item.kind).download === "ollama-tag") : targets).map((item) => (
                     <SelectItem key={item.id} value={item.id}>
                       {item.label}
@@ -306,7 +286,7 @@ export function HuggingFaceSettings() {
             )}
             {searching ? (
               <Button
-                className="h-7 rounded-[6px] text-[12px]"
+                className="h-7 rounded-[6px] text-(length:--settings-text-small)"
                 onClick={() => {
                   if (activeSearch.current) window.enduranceModels?.cancel(activeSearch.current);
                   activeSearch.current = null;
@@ -318,23 +298,23 @@ export function HuggingFaceSettings() {
                 Cancel
               </Button>
             ) : (
-              <Button className="h-7 rounded-[6px] text-[12px]" disabled={!window.enduranceModels || query.trim().length < 2} type="submit" variant="secondary">
+              <Button className="h-7 rounded-[6px] text-(length:--settings-text-small)" disabled={!window.enduranceModels || query.trim().length < 2} type="submit" variant="secondary">
                 {tagQuery ? "Check" : "Search"}
               </Button>
             )}
           </div>
-          <p className="text-[12px] leading-[1.35] text-muted-foreground">
+          <p className="text-(length:--settings-text-small) leading-[1.35] text-muted-foreground">
             {tagQuery ? "Looked up on the Ollama registry. Ollama downloads it; nothing is sent to Hugging Face." : "Search terms are sent to Hugging Face."}
           </p>
           {error && (
-            <p className="text-[12px] leading-[1.4] text-destructive" role="alert">
+            <p className="text-(length:--settings-text-small) leading-[1.4] text-destructive" role="alert">
               {error}
             </p>
           )}
         </form>
         <ActiveDownloads shown={searching ? [] : shown} />
         {searching && (
-          <p className="flex items-center gap-2 p-3 text-[12px] text-muted-foreground" role="status">
+          <p className="flex items-center gap-2 p-3 text-(length:--settings-text-small) text-muted-foreground" role="status">
             <LoaderCircleIcon className="size-3.5 animate-spin" />
             {tagQuery ? "Checking…" : "Searching…"}
           </p>
@@ -354,7 +334,7 @@ export function HuggingFaceSettings() {
           />
         )}
         {searched && !library && results.length === 0 && (
-          <p className="p-3 text-[12px] leading-[1.35] text-muted-foreground">
+          <p className="p-3 text-(length:--settings-text-small) leading-[1.35] text-muted-foreground">
             No matching GGUF models.
             {ollama && " MLX and other Ollama library builds aren't listed here. Enter the Ollama tag instead, such as name:tag."}
           </p>
@@ -369,52 +349,51 @@ export function HuggingFaceSettings() {
             const choice =
               choices.find((file) => file.name === files[model.id]) ?? choices.find((file) => file.quantization === "Q4_K_M") ?? choices[0];
             const kinds = modalities(model);
+            const input = kinds.includes("image") ? " · Accepts images" : kinds.includes("audio") ? " · Accepts audio" : "";
+            const secondary = blocked ?? `Downloads to ${destination.label}${input}`;
             const shown = (file: HFFile) =>
               file.bytes === undefined ? undefined : file.bytes + (abilitiesOf(destination.kind).download === "ollama-tag" ? projectorBytes(model, file) : 0);
             const active = downloading(model.id);
             return (
               <div className="space-y-2.5 p-3" key={model.id}>
-                <div className="flex items-center gap-3">
-                  <a
-                    className="min-w-0 flex-1 truncate text-[13px] leading-[1.4] outline-none hover:underline focus-visible:underline"
-                    href={`https://huggingface.co/${model.id}`}
-                    rel="noreferrer"
-                    target="_blank"
-                  >
-                    {model.id}
-                  </a>
-                  {model.downloads !== undefined && (
-                    <span className="flex shrink-0 items-center gap-1 text-[12px] leading-[1.35] text-muted-foreground tabular-nums">
-                      <ArrowDownToLineIcon className="size-3" />
-                      {count(model.downloads)}
-                    </span>
-                  )}
-                </div>
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {blocked ? <Pill tone="muted">{blocked}</Pill> : <Pill tone="ok">{destination.label}</Pill>}
-                  <Pill>Text</Pill>
-                  {kinds.includes("image") && <Pill>Image</Pill>}
-                  {kinds.includes("audio") && <Pill>Audio</Pill>}
+                <div className="space-y-1">
+                  <div className="flex items-center gap-3">
+                    <a
+                      className="min-w-0 flex-1 truncate text-(length:--settings-text-row) leading-[1.4] outline-none hover:underline focus-visible:underline"
+                      href={`https://huggingface.co/${model.id}`}
+                      rel="noreferrer"
+                      target="_blank"
+                    >
+                      {model.id}
+                    </a>
+                    {model.downloads !== undefined && (
+                      <span className="flex shrink-0 items-center gap-1 text-(length:--settings-text-small) leading-[1.35] text-muted-foreground tabular-nums">
+                        <ArrowDownToLineIcon className="size-3" />
+                        {count(model.downloads)}
+                      </span>
+                    )}
+                  </div>
+                  <p className="truncate text-(length:--settings-text-small) leading-[1.35] text-muted-foreground" title={secondary}>{secondary}</p>
                 </div>
                 {blocked && model.requested && results.length > 1 && (
-                  <p className="text-[12px] leading-[1.35] text-muted-foreground">Install a GGUF conversion listed below.</p>
+                  <p className="text-(length:--settings-text-small) leading-[1.35] text-muted-foreground">Install a GGUF conversion listed below.</p>
                 )}
                 {active && <DownloadProgress entry={active} />}
                 {!blocked && choice && !active && (
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center justify-end gap-2">
                     <Select
                       onValueChange={(value) => value && setFiles((previous) => ({ ...previous, [model.id]: value }))}
                       value={choice.name}
                     >
-                      <SelectTrigger aria-label={`File for ${model.id}`} className="h-7 min-w-0 flex-1 rounded-[6px] text-[12px]" size="sm">
+                      <SelectTrigger aria-label={`File for ${model.id}`} className="w-52 shrink-0 text-(length:--settings-text-small)" size="sm">
                         <SelectValue>
                           {fileLabel(model, choice)} · {gigabytes(shown(choice))}
                         </SelectValue>
                       </SelectTrigger>
-                      <SelectContent>
+                      <SelectContent fit="content">
                         {choices.map((file) => (
-                          <SelectItem key={file.name} value={file.name}>
-                            {fileLabel(model, file)} · {gigabytes(shown(file))}
+                          <SelectItem detail={`· ${gigabytes(shown(file))}`} key={file.name} value={file.name}>
+                            {fileLabel(model, file)}
                           </SelectItem>
                         ))}
                       </SelectContent>
@@ -424,7 +403,7 @@ export function HuggingFaceSettings() {
                     ) : (
                       <Button
                         aria-label={`Download ${model.id}`}
-                        className="h-7 shrink-0 rounded-[6px] px-2.5 text-[12px]"
+                        className="h-7 shrink-0 rounded-[6px] px-2.5 text-(length:--settings-text-small)"
                         onClick={() => download(model, choice)}
                         type="button"
                         variant="secondary"
@@ -437,7 +416,7 @@ export function HuggingFaceSettings() {
               </div>
             );
           })}
-      </div>
-    </section>
+      </SettingsCard>
+    </SettingsSection>
   );
 }

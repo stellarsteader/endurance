@@ -18,6 +18,11 @@
   --text-base--line-height: 1.375rem;
   --code-font-size: 12px;
   --chat-width: 840px;
+  --settings-row-inset: 12px;
+  --settings-text-title: calc(var(--text-sm) * 17 / 13);
+  --settings-text-row: calc(var(--text-sm) * 13.5 / 13);
+  --settings-text-small: calc(var(--text-sm) * 12 / 13);
+  --settings-text-meta: calc(var(--text-sm) * 11 / 13);
 }
 
 body {
@@ -86,6 +91,32 @@ html[data-themed-diff="false"] [data-diff-line] {
   --radius-2xl: calc(var(--radius) * 1.8);
   --radius-3xl: calc(var(--radius) * 2.2);
   --radius-4xl: calc(var(--radius) * 2.6);
+}
+
+@utility settings-row {
+  min-height: 48px;
+  padding: 8px var(--settings-row-inset);
+}
+
+@utility settings-row-with-description {
+  min-height: 60px;
+}
+
+@utility settings-card-dividers {
+  & > :not([hidden]) ~ :not([hidden]) {
+    position: relative;
+    border-top: 1px solid transparent;
+  }
+
+  & > :not([hidden]) ~ :not([hidden])::before {
+    content: "";
+    position: absolute;
+    top: -1px;
+    inset-inline: var(--settings-row-inset);
+    height: 1px;
+    background-color: var(--border);
+    pointer-events: none;
+  }
 }
 
 :root {

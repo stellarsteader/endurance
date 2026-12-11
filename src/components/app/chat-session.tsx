@@ -9,16 +9,17 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { hasPendingApproval, messageText } from "@/lib/derive";
 import { approvalExpired, declineApprovals, settleResumed, skippedNote, unansweredApprovals } from "@/lib/interrupted";
 import { resolveEffort, thinkingControl } from "@/lib/thinking-switch";
-import { currentSettings, currentWorkspace, hasMessages, useStore, type Project, type Thread, type WorkspaceTab } from "@/lib/store";
+import { currentGeneral, currentSettings, currentWorkspace, hasMessages, useStore, type Project, type Thread, type WorkspaceTab } from "@/lib/store";
 import { showChat } from "@/lib/visible-chats";
 import type { AppUIMessage, Approval, ChatChoice, Effort } from "@/lib/types";
 import { chatModelId, nextChoice } from "@/lib/chat-choice";
 import { allowedBy, answeredNow, chatRules, withRules } from "@/lib/permissions";
 import { cn } from "@/lib/utils";
 import { chatFetch, ipcMessage } from "@/lib/desktop";
+import { readFailure } from "@/lib/failure";
 import { getModel, MODELS, type ModelInfo } from "@/lib/models";
 import { defaultEffort, effectiveCapabilities, modelPreferences, runtimeContext } from "@/features/model-settings/preferences";
-import { readingModelFor } from "@/features/model-settings/feature-models";
+import { readingModelFor, summaryModel, titleModel } from "@/features/model-settings/feature-models";
 import { useChat } from "@ai-sdk/react";
 import { useAISDKRuntime } from "@assistant-ui/react-ai-sdk";
 import { AssistantRuntimeProvider } from "@assistant-ui/react";
@@ -78,12 +79,12 @@ function readerFor(model: ModelInfo) {
   };
 }
 
-function currentRuntime(run: ChatRun, project?: { id: string; name: string }) {
-  const model = getModel(run.model);
+function modelRuntime(model: ModelInfo) {
   if (!model.runtime) return {};
   // The decorated model hides reasoning when thinking is off; the runtime still needs to be told.
   const raw = MODELS.find((item) => item.id === model.id) ?? model;
-  const capabilities = effectiveCapabilities(raw);
+  const preferences = modelPreferences(raw);
+  const capabilities = effectiveCapabilities(raw, preferences);
   return {
     // The main process looks up the connection's address, secrets and location from this ID.
     connectionId: raw.connectionId ?? model.runtime,
@@ -92,12 +93,31 @@ function currentRuntime(run: ChatRun, project?: { id: string; name: string }) {
     reasoningSupported: capabilities.includes("reasoning"),
     visionSupported: capabilities.includes("vision"),
     modelName: model.name,
-    thinkingSwitch: modelPreferences(model).thinkingSwitch,
-    sampling: modelPreferences(model).sampling,
-    reader: readerFor(raw),
+    thinkingSwitch: preferences.thinkingSwitch,
+    sampling: preferences.sampling,
+    replyReserve: preferences.replyReserve,
+    compactionStart: preferences.compactionStart,
     contextWindow: runtimeContext(raw).tokens,
     // Ollama stores its window with the model; other runtimes take the person's window from here.
-    contextLimit: raw.runtime && abilitiesOf(raw.runtime).contextStore === "runtime" ? undefined : modelPreferences(raw).contextLimit,
+    contextLimit: raw.runtime && abilitiesOf(raw.runtime).contextStore === "runtime" ? undefined : preferences.contextLimit,
+  };
+}
+
+function currentRuntime(run: ChatRun, project?: { id: string; name: string }) {
+  const model = getModel(run.model);
+  if (!model.runtime) return {};
+  const chosen = summaryModel();
+  const { auto, start, instructions } = currentGeneral.value.compaction;
+  return {
+    ...modelRuntime(model),
+    compaction: { auto, start, instructions },
+    summaryModel: chosen && {
+      ...modelRuntime(chosen),
+      model: chosen.id,
+      thinking: modelPreferences(chosen).thinking !== false,
+      effort: resolveEffort(thinkingControl(chosen), defaultEffort(chosen)),
+    },
+    reader: readerFor(model),
     // The main process replaces this ID with the folder access it saved for the project.
     ...(project ? { projectId: project.id, projectName: project.name } : {}),
   };
@@ -128,17 +148,18 @@ function firstMessageTitle(messages: AppUIMessage[]) {
   return title.length > 42 ? `${title.slice(0, 42)}…` : title || "Untitled";
 }
 
-/**
- * Settings → General "Written by the chat's model": after the first reply the chat's own model names it (harness/title).
- * The name is kept only if the chat still has its first-message name, so a chat the person renamed meanwhile stays.
- */
+/** A generated name only replaces the automatic name from the first message. */
 async function nameWithModel(threadId: string, messages: AppUIMessage[], update: (id: string, patch: Partial<Thread>) => void) {
   const run = chatRuns.get(threadId);
   const desktop = window.endurance;
-  const runtime = run ? currentRuntime(run) : {};
-  if (!desktop || !run || !("runtime" in runtime)) return;
+  if (!desktop || !run) return;
+  const chosen = titleModel();
+  const model = getModel(chosen?.id ?? run.model);
+  if (!model.runtime || !model.runtimeModelId) return;
+  const effort = chosen ? resolveEffort(thinkingControl(model), defaultEffort(model)) : run.effort;
+  const thinking = chosen ? modelPreferences(model).thinking !== false : false;
   const exchange = [messages.find((m) => m.role === "user"), messages.find((m) => m.role === "assistant")].filter((m): m is AppUIMessage => Boolean(m));
-  const title = await desktop.titleChat(JSON.stringify({ id: threadId, messages: exchange, ...run, ...runtime })).catch(() => undefined);
+  const title = await desktop.titleChat(JSON.stringify({ ...run, ...modelRuntime(model), id: threadId, messages: exchange, model: model.id, effort, thinking })).catch(() => undefined);
   const now = currentWorkspace.threads.find((item) => item.id === threadId)?.title;
   if (title && (now === firstMessageTitle(messages) || now === "New chat")) update(threadId, { title });
 }
@@ -263,7 +284,7 @@ function useSessionCore({
           body: now.title,
           sound: now.general.notifySound,
         });
-      // The first finished reply: the chat's model may name it.
+      // The first finished reply can give the chat its name.
       if (!failed && !waiting && now.general.chatTitles === "model" && !now.temporary && messages.filter((m) => m.role === "assistant").length === 1)
         void nameWithModel(thread.id, messages, now.updateThread);
     },
@@ -306,6 +327,7 @@ function useSessionCore({
    * `keep` is what the person wrote after /compact for the summary to keep, sent to the harness as `focus`.
    */
   const compacting = useRef(false);
+  const waitForSendAfterCompaction = useRef(false);
   const compact = useCallback(async (keep?: string) => {
     if (!model.runtime) return void toast("Choose a model first.");
     const desktop = window.endurance;
@@ -317,7 +339,7 @@ function useSessionCore({
     const id = toast.loading("Compacting conversation…");
     try {
       const result = await desktop.compactChat(
-        JSON.stringify({ model: model.id, id: thread.id, messages, ...currentRuntime({ model: model.id, effort, approval, planFirst }, project), ...(keep?.trim() ? { focus: keep.trim() } : {}) })
+        JSON.stringify({ model: model.id, id: thread.id, messages, effort, ...currentRuntime({ model: model.id, effort, approval, planFirst }, project), ...(keep?.trim() ? { focus: keep.trim() } : {}) })
       );
       if ("skipped" in result) {
         toast(result.skipped === "short" ? "Nothing to compact yet" : "Couldn't compact", {
@@ -342,6 +364,10 @@ function useSessionCore({
         );
       });
       if (!stored) return void toast("Conversation changed while compacting", { id, description: "Nothing was stored. Try /compact again." });
+      if (chat.error && readFailure(chat.error.message).kind === "compactRequired") {
+        waitForSendAfterCompaction.current = true;
+        chat.clearError();
+      }
       const tokens = (n: number) => `~${n.toLocaleString()}`;
       toast.success("Conversation compacted", {
         id,
@@ -357,6 +383,7 @@ function useSessionCore({
 
   const send = useCallback<SessionValue["send"]>(
     (message, overrides) => {
+      waitForSendAfterCompaction.current = false;
       // A chat keeps the mode it sends in: a later change of the default reaches only new chats.
       if (!choice?.approval) choose({ approval });
       chat.sendMessage(
@@ -368,7 +395,7 @@ function useSessionCore({
   );
 
   const enqueue = useCallback<SessionValue["enqueue"]>((message, front) => {
-    // Put at the front, a message is sent now (⌘↵ in the composer): it steers instead of waiting its turn.
+    // A message sent now goes before queued messages.
     const item = { ...message, id: nanoid(8), ...(front ? { steer: true } : {}) };
     setQueue((q) => (front ? [item, ...q] : [...q, item]));
     if (!front) toast("Message queued", { description: "It will send when the current run finishes." });
@@ -389,6 +416,7 @@ function useSessionCore({
 
   const sendNow = useCallback(
     (id: string) => {
+      waitForSendAfterCompaction.current = false;
       setQueue((q) => {
         const item = q.find((m) => m.id === id);
         return item ? [{ ...item, steer: true }, ...q.filter((m) => m.id !== id)] : q;
@@ -399,7 +427,7 @@ function useSessionCore({
   );
 
   useEffect(() => {
-    if (busy || queue.length === 0) return;
+    if (busy || queue.length === 0 || waitForSendAfterCompaction.current) return;
     const [next, ...rest] = queue;
     // A queued message waits for an approval to be answered and does not go out after a failure; one sent now does.
     if ((pendingApproval || chat.status === "error") && !next.steer) return;
@@ -454,6 +482,7 @@ function useSessionCore({
       sendNow,
       moveQueued,
       send,
+      compact,
       workspaceTab,
       openWorkspace,
       focus,
@@ -469,13 +498,13 @@ function useSessionCore({
       planFirst,
       choose,
     }),
-    [thread, chat, busy, pendingApproval, queue, enqueue, removeQueued, sendNow, moveQueued, send, workspaceTab, openWorkspace, focus, agentId, openAgent, openSideChat, ephemeral, active, waitStatus, model, effort, approval, planFirst, choose]
+    [thread, chat, busy, pendingApproval, queue, enqueue, removeQueued, sendNow, moveQueued, send, compact, workspaceTab, openWorkspace, focus, agentId, openAgent, openSideChat, ephemeral, active, waitStatus, model, effort, approval, planFirst, choose]
   );
 
-  return { value, runtime, compact };
+  return { value, runtime };
 }
 
-function SessionProviders({ value, runtime, children }: Omit<ReturnType<typeof useSessionCore>, "compact"> & { children: ReactNode }) {
+function SessionProviders({ value, runtime, children }: ReturnType<typeof useSessionCore> & { children: ReactNode }) {
   return (
     <AssistantRuntimeProvider runtime={runtime}>
       <SessionContext.Provider value={value}>
@@ -545,7 +574,7 @@ function SideChat({
       {active && host && createPortal(
         <div className="flex h-full min-h-0 flex-col" data-drop-zone="side">
           <ThreadView compact empty={<SideChatEmpty />} />
-          <Composer compact={core.compact} />
+          <Composer />
         </div>,
         host
       )}
@@ -776,7 +805,7 @@ export function ChatSession({ thread, active }: { thread: Thread; active: boolea
               <div className="flex h-full flex-col overflow-hidden" data-drop-zone="main">
                 <ChatTitleBar end={showRight ? undefined : <WorkspaceToggle />} showWindowControls={!sidebarOpen} thread={thread} />
                 <ThreadView />
-                <Composer compact={core.compact} />
+                <Composer />
               </div>
             </ResizablePanel>
           )}

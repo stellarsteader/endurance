@@ -34,7 +34,7 @@ import type { OllamaStatus } from "@/lib/workspace-api";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { ArrowUpRightIcon, CheckIcon, ChevronDownIcon, CopyIcon, LoaderCircleIcon, PlusIcon, RefreshCwIcon, SettingsIcon } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { PageScroll } from "./page-scroll";
+import { SettingsCard, SettingsCollapse, SettingsPage } from "./settings-layout";
 import { toast } from "sonner";
 
 const OLLAMA_DOWNLOAD = "https://ollama.com/download";
@@ -219,7 +219,6 @@ function statusLine(result: CatalogResult | undefined, ollama: OllamaStatus | nu
   return reasonText(result.reason, hasKey, undefined, result.detected);
 }
 
-const gigabytes = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(1)} GB`;
 
 /**
  * Why the values being saved would not work, in a full sentence, or undefined when they may be saved. A server
@@ -258,7 +257,7 @@ function OllamaAction({ status, onStatus }: { status: OllamaStatus; onStatus: (s
   if (status.running || !status.installed) return null;
   return (
     <Button
-      className="h-7 shrink-0 rounded-[6px] px-2.5 text-[12px]"
+      className="h-7 shrink-0 rounded-[6px] px-2.5 text-(length:--settings-text-small)"
       disabled={opening}
       onClick={async () => {
         setOpening(true);
@@ -277,21 +276,6 @@ function OllamaAction({ status, onStatus }: { status: OllamaStatus; onStatus: (s
   );
 }
 
-function Collapse({ open, children }: { open: boolean; children: ReactNode }) {
-  return (
-    <div
-      className={cn(
-        "grid transition-[grid-template-rows] duration-200 ease-out motion-reduce:transition-none",
-        open ? "grid-rows-[1fr]" : "grid-rows-[0fr]"
-      )}
-    >
-      <div className="min-h-0 overflow-hidden" inert={!open}>
-        {children}
-      </div>
-    </div>
-  );
-}
-
 function Command({ value }: { value: string }) {
   const [copied, setCopied] = useState(false);
   useEffect(() => {
@@ -301,7 +285,7 @@ function Command({ value }: { value: string }) {
   }, [copied]);
   return (
     <div className="mt-1.5 flex items-center gap-2 rounded-[8px] border bg-background/60 py-1 pr-1 pl-2.5">
-      <code className="min-w-0 flex-1 overflow-x-auto whitespace-nowrap font-mono text-[12px] leading-[1.6] [scrollbar-width:none]">
+      <code className="min-w-0 flex-1 overflow-x-auto whitespace-nowrap font-mono text-(length:--settings-text-small) leading-[1.6] [scrollbar-width:none]">
         <span className="select-none text-muted-foreground">$ </span>
         {value}
       </code>
@@ -328,34 +312,29 @@ function SetupGuide({ runtimeId, onEditAddress }: { runtimeId: RuntimeId; onEdit
   const { steps, docs } = guide;
   return (
     <div className="px-3 pt-1 pb-3">
-      <ol className="space-y-3">
-        {steps.map((step, index) => (
-          <li className="flex gap-2.5" key={step.title}>
-            <span className="mt-px flex size-[18px] shrink-0 items-center justify-center rounded-full border font-mono text-[10px] text-muted-foreground tabular-nums">
-              {index + 1}
-            </span>
-            <div className="min-w-0 flex-1">
-              <div className="flex min-h-[18px] items-center justify-between gap-3">
-                <span className="text-[12px] leading-[1.4]">{step.title}</span>
-                {step.link && (
-                  <Button className="h-6 shrink-0 rounded-[6px] px-2 text-[12px]" onClick={() => openExternal(step.link!.url)} size="sm" variant="secondary">
-                    {step.link.label}
-                    <ArrowUpRightIcon className="size-3" />
-                  </Button>
-                )}
-                {step.editAddress && (
-                  <Button className="h-6 shrink-0 rounded-[6px] px-2 text-[12px]" onClick={onEditAddress} size="sm" variant="secondary">
-                    Edit address
-                  </Button>
-                )}
-              </div>
-              {step.detail && <div className="text-[12px] leading-[1.4] text-muted-foreground">{step.detail}</div>}
-              {step.command && <Command value={step.command} />}
+      <ol className="list-decimal space-y-3 pl-5 text-(length:--settings-text-small) leading-[1.4] marker:tabular-nums">
+        {steps.map((step) => (
+          <li key={step.title}>
+            <div className="flex min-h-[18px] items-center justify-between gap-3">
+              <span>{step.title}</span>
+              {step.link && (
+                <Button className="h-6 shrink-0 rounded-[6px] px-2 text-(length:--settings-text-small)" onClick={() => openExternal(step.link!.url)} size="sm" variant="secondary">
+                  {step.link.label}
+                  <ArrowUpRightIcon className="size-3" />
+                </Button>
+              )}
+              {step.editAddress && (
+                <Button className="h-6 shrink-0 rounded-[6px] px-2 text-(length:--settings-text-small)" onClick={onEditAddress} size="sm" variant="secondary">
+                  Edit address
+                </Button>
+              )}
             </div>
+            {step.detail && <div className="text-muted-foreground">{step.detail}</div>}
+            {step.command && <Command value={step.command} />}
           </li>
         ))}
       </ol>
-      <div className="mt-3 flex items-center justify-between gap-3 border-t pt-2.5 text-[12px] leading-[1.4] text-muted-foreground">
+      <div className="mt-3 flex items-center justify-between gap-3 border-t pt-2.5 text-(length:--settings-text-small) leading-[1.4] text-muted-foreground">
         <span>Checks again when you return to this window.</span>
         <button className="inline-flex shrink-0 items-center gap-0.5 hover:text-foreground" onClick={() => openExternal(docs)} type="button">
           Docs
@@ -378,7 +357,7 @@ function CountField({ value, onChange, fallback }: { value: number; onChange: (v
   return (
     <Input
       aria-label="Requests at once"
-      className="h-7 rounded-[6px] text-[13px] tabular-nums"
+      className="h-7 w-40 rounded-[6px] text-sm tabular-nums"
       inputMode="numeric"
       onChange={(event) => {
         const typed = Number(event.target.value.replace(/\D/g, "").slice(0, 2));
@@ -418,7 +397,7 @@ function OllamaCapNote({ connectionId, address, cap, savedCap }: { connectionId:
   }
   const fewer = cap === savedCap ? measured.filter((item) => item.cap === cap && item.served < cap) : [];
   return (
-    <div className="!mt-1 space-y-1 px-1.5 text-[12px] leading-[1.35] text-muted-foreground">
+    <div className="!mt-1 space-y-1 px-1.5 text-(length:--settings-text-small) leading-[1.35] text-muted-foreground">
       {local ? (
         <>
           <p>Applies after Ollama restarts. Run the command, then quit and reopen Ollama.</p>
@@ -456,10 +435,10 @@ function Row({ label, hint, children }: { label: string; hint?: string; children
     <div className="flex items-center gap-6">
       {/* Bare text starts where the field's straight edge does: in by its 6px corner radius. */}
       <div className="min-w-0 flex-1 pl-1.5">
-        <div className="text-[13px] leading-[1.4]">{label}</div>
-        {hint && <div className="mt-1 text-pretty text-[12px] leading-[1.35] text-muted-foreground">{hint}</div>}
+        <div className="text-sm leading-[1.4]">{label}</div>
+        {hint && <div className="mt-1 text-pretty text-(length:--settings-text-small) leading-[1.35] text-muted-foreground">{hint}</div>}
       </div>
-      <div className="flex w-40 shrink-0 justify-end">{children}</div>
+      <div className="flex shrink-0 justify-end">{children}</div>
     </div>
   );
 }
@@ -470,7 +449,7 @@ function LabelAction({ visible, onClick, children }: { visible: boolean; onClick
     <button
       aria-hidden={!visible}
       className={cn(
-        "text-[12px] leading-[1.35] text-muted-foreground outline-none transition-opacity hover:text-foreground focus-visible:text-foreground",
+        "text-(length:--settings-text-small) leading-[1.35] text-muted-foreground outline-none transition-opacity hover:text-foreground focus-visible:text-foreground",
         visible ? "opacity-100" : "pointer-events-none opacity-0"
       )}
       onClick={onClick}
@@ -497,12 +476,12 @@ function Dot({ state }: { state: CatalogResult["state"] | undefined }) {
 function RemoveConfirm({ label, onCancel, onRemove }: { label: string; onCancel: () => void; onRemove: () => void }) {
   return (
     <div aria-label={`Remove ${label}`} className="flex items-center justify-between gap-3" role="group">
-      <p className="min-w-0 text-[12px] leading-[1.35] text-muted-foreground">Remove {label}? Its saved key and headers are deleted.</p>
+      <p className="min-w-0 text-(length:--settings-text-small) leading-[1.35] text-muted-foreground">Remove {label}? Its saved key and headers are deleted.</p>
       <div className="flex shrink-0 items-center gap-2">
-        <Button className="h-7 rounded-[6px] text-[12px]" onClick={onCancel} type="button" variant="ghost">
+        <Button className="h-7 rounded-[6px] text-(length:--settings-text-small)" onClick={onCancel} type="button" variant="ghost">
           Cancel
         </Button>
-        <Button autoFocus className="h-7 rounded-[6px] text-[12px]" onClick={onRemove} type="button" variant="destructive">
+        <Button autoFocus className="h-7 rounded-[6px] text-(length:--settings-text-small)" onClick={onRemove} type="button" variant="destructive">
           Remove
         </Button>
       </div>
@@ -543,15 +522,15 @@ function ServerDetails({ connection }: { connection: ConnectionView }) {
     <div className="px-3 pb-3 -mt-1">
       <button
         aria-expanded={open}
-        className="flex items-center gap-1 text-[12px] leading-[1.35] text-muted-foreground outline-none hover:text-foreground focus-visible:text-foreground"
+        className="flex items-center gap-1 text-(length:--settings-text-small) leading-[1.35] text-muted-foreground outline-none hover:text-foreground focus-visible:text-foreground"
         onClick={() => setOpen((value) => !value)}
         type="button"
       >
         Server info
         <ChevronDownIcon className={cn("size-3.5 transition-transform duration-200 motion-reduce:transition-none", open && "rotate-180")} />
       </button>
-      <Collapse open={open}>
-        <div className="space-y-1 pt-2 text-[12px] leading-[1.35]">
+      <SettingsCollapse open={open}>
+        <div className="space-y-1 pt-2 text-(length:--settings-text-small) leading-[1.35]">
           {info === undefined && <p className="text-muted-foreground">Reading…</p>}
           {info !== undefined && rows.length === 0 && <p className="text-muted-foreground">The server did not report its metrics.</p>}
           {rows.map(([label, value]) => (
@@ -566,7 +545,7 @@ function ServerDetails({ connection }: { connection: ConnectionView }) {
             </p>
           )}
         </div>
-      </Collapse>
+      </SettingsCollapse>
     </div>
   );
 }
@@ -587,15 +566,15 @@ function IdentityNotice({ connection, identified }: { connection: ConnectionView
   const api = window.endurance;
   return (
     <div className="space-y-2 pt-1">
-      <p className="text-[12px] leading-[1.35] text-muted-foreground">
+      <p className="text-(length:--settings-text-small) leading-[1.35] text-muted-foreground">
         {connection.kind === "openai" ? `The server identifies as ${found}.` : `The server identifies as ${found}, not ${current}.`}
         {connection.builtin && " Switching starts this server's model settings over."}
       </p>
       <div className="flex items-center gap-2">
-        <Button className="h-7 rounded-[6px] text-[12px]" disabled={busy} onClick={() => act(() => api.switchToIdentified(connection.id))} variant="secondary">
+        <Button className="h-7 rounded-[6px] text-(length:--settings-text-small)" disabled={busy} onClick={() => act(() => api.switchToIdentified(connection.id))} variant="secondary">
           Switch to {found}
         </Button>
-        <Button className="h-7 rounded-[6px] text-[12px]" disabled={busy} onClick={() => act(() => api.keepRuntime(connection.id))} variant="ghost">
+        <Button className="h-7 rounded-[6px] text-(length:--settings-text-small)" disabled={busy} onClick={() => act(() => api.keepRuntime(connection.id))} variant="ghost">
           Keep {current}
         </Button>
       </div>
@@ -608,21 +587,21 @@ function FoundRow({ server, onAdd, onDismiss }: { server: FoundServer; onAdd: ()
   const models = `${server.models} ${server.models === 1 ? "model" : "models"}`;
   const status = server.needsKey ? "Needs an API key" : server.confirmed ? models : `OpenAI-compatible · ${models}`;
   return (
-    <div className="flex items-center gap-6 p-3">
+    <div className="settings-row settings-row-with-description flex items-center gap-6">
       <div className="min-w-0 flex-1 space-y-1">
-        <div className="text-[13px] leading-[1.4]">{server.confirmed ? `${runtimeName(server.kind)} found` : "Server found"}</div>
-        <div className="truncate font-mono text-[12px] leading-[1.35] text-muted-foreground">{endpointLabel(server.baseUrl)}</div>
+        <div className="text-(length:--settings-text-row) leading-[1.4]">{server.confirmed ? `${runtimeName(server.kind)} found` : "Server found"}</div>
+        <div className="truncate font-mono text-(length:--settings-text-row) leading-[1.35] text-muted-foreground">{endpointLabel(server.baseUrl)}</div>
         <div
-          className="truncate text-[12px] leading-[1.35] text-muted-foreground"
+          className="truncate text-(length:--settings-text-row) leading-[1.35] text-muted-foreground"
           title={server.confirmed ? undefined : "The server does not name its runtime. It is added as an OpenAI-compatible server."}
         >
           {status}
         </div>
       </div>
-      <Button className="h-7 shrink-0 rounded-[6px] text-[12px]" onClick={onDismiss} variant="ghost">
+      <Button className="h-7 shrink-0 rounded-[6px] text-(length:--settings-text-small)" onClick={onDismiss} variant="ghost">
         Dismiss
       </Button>
-      <Button className="h-7 shrink-0 rounded-[6px] text-[12px]" onClick={onAdd} variant="secondary">
+      <Button className="h-7 shrink-0 rounded-[6px] text-(length:--settings-text-small)" onClick={onAdd} variant="secondary">
         Add
       </Button>
     </div>
@@ -783,15 +762,15 @@ function ConnectionRow({
   return (
     <div className={cn("relative", dragging && "opacity-40")} ref={setDrop}>
       <DropIndicator placement={placement} />
-      <div className="flex items-center gap-6 p-3" ref={setDrag} {...handle}>
+      <div className="settings-row settings-row-with-description flex items-center gap-6" ref={setDrag} {...handle}>
         <div className="min-w-0 flex-1 space-y-1">
-          <div className="truncate text-[13px] leading-[1.4]">{connection.label}</div>
-          <div className="truncate font-mono text-[12px] leading-[1.35] text-muted-foreground">{endpointLabel(connection.baseUrl)}</div>
-          <div className="flex items-center gap-1.5 text-[12px] leading-[1.35] text-muted-foreground">
+          <div className="truncate text-(length:--settings-text-row) leading-[1.4]">{connection.label}</div>
+          <div className="truncate font-mono text-(length:--settings-text-row) leading-[1.35] text-muted-foreground">{endpointLabel(connection.baseUrl)}</div>
+          <div className="flex items-center gap-1.5 text-(length:--settings-text-row) leading-[1.35] text-muted-foreground">
             <Dot state={savedRefusal ? "unavailable" : catalog?.state} />
             <span className="truncate">{status}</span>
           </div>
-          {savedRefusal && !open && <p className="text-[12px] leading-[1.35] text-destructive">{savedRefusal}</p>}
+          {savedRefusal && !open && <p className="text-(length:--settings-text-small) leading-[1.35] text-destructive">{savedRefusal}</p>}
           {other && <IdentityNotice connection={connection} identified={other} />}
         </div>
         {connection.id === "ollama" && ollama && !connected && onOllama && <OllamaAction onStatus={onOllama} status={ollama} />}
@@ -799,7 +778,7 @@ function ConnectionRow({
           <Button
             aria-controls={setupId}
             aria-expanded={setupOpen}
-            className="h-7 shrink-0 gap-1 rounded-[6px] pr-2 pl-2.5 text-[12px]"
+            className="h-7 shrink-0 gap-1 rounded-[6px] pr-2 pl-2.5 text-(length:--settings-text-small)"
             onClick={() => onPanelChange(setupOpen ? null : "setup")}
             variant="secondary"
           >
@@ -834,13 +813,13 @@ function ConnectionRow({
       {/* vLLM's load and setup hints only for a server that confirmed it is vLLM. */}
       {connected && (catalog?.management?.status === "managed" || (abilitiesOf(connection.kind).metrics && catalog?.identified && catalog.identified !== "unknown" && abilitiesOf(catalog.identified).metrics)) && <ServerDetails connection={connection} />}
       {connection.builtin && (
-        <Collapse open={setupOpen}>
+        <SettingsCollapse open={setupOpen}>
           <div id={setupId}>
             <SetupGuide onEditAddress={() => onPanelChange("settings")} runtimeId={connection.kind} />
           </div>
-        </Collapse>
+        </SettingsCollapse>
       )}
-      <Collapse open={open}>
+      <SettingsCollapse open={open}>
         <form
           className="space-y-4 px-3 pt-1 pb-3"
           id={formId}
@@ -852,13 +831,13 @@ function ConnectionRow({
             void save();
           }}
         >
-          <div className="space-y-px">
-            <label className="block px-1.5 text-[12px] leading-[1.35] text-muted-foreground" htmlFor={`${formId}-name`}>
+          <div>
+            <label className="mb-1.5 block px-1.5 text-(length:--settings-text-small) leading-[1.35] text-muted-foreground" htmlFor={`${formId}-name`}>
               Name
             </label>
             <Input
               autoFocus={focusName}
-              className="rounded-[6px] text-[13px]"
+              className="rounded-[6px] text-sm"
               id={`${formId}-name`}
               maxLength={80}
               onChange={(event) => edit(() => setName(event.target.value))}
@@ -867,9 +846,9 @@ function ConnectionRow({
               value={name}
             />
           </div>
-          <div className="space-y-px">
-            <div className="flex items-center justify-between px-1.5">
-              <label className="text-[12px] leading-[1.35] text-muted-foreground" htmlFor={`${formId}-address`}>
+          <div>
+            <div className="mb-1.5 flex items-center justify-between px-1.5">
+              <label className="text-(length:--settings-text-small) leading-[1.35] text-muted-foreground" htmlFor={`${formId}-address`}>
                 API address
               </label>
               {defaults?.baseUrl && (
@@ -882,7 +861,7 @@ function ConnectionRow({
               aria-describedby={shownRefusal ? `${formId}-address-error` : undefined}
               aria-invalid={Boolean(shownRefusal)}
               autoCapitalize="off"
-              className="rounded-[6px] font-mono text-[13px]"
+              className="rounded-[6px] font-mono text-sm"
               id={`${formId}-address`}
               onChange={(event) => edit(() => setBaseUrl(event.target.value))}
 
@@ -890,12 +869,12 @@ function ConnectionRow({
               value={baseUrl}
             />
             {shownRefusal && (
-              <p className="!mt-1 px-1.5 text-[12px] leading-[1.35] text-destructive" id={`${formId}-address-error`}>
+              <p className="mt-1 px-1.5 text-(length:--settings-text-small) leading-[1.35] text-destructive" id={`${formId}-address-error`}>
                 {shownRefusal}
               </p>
             )}
             {hasSaved && (addressChanged || saved.elsewhere) && (
-              <label className="!mt-2 flex items-start gap-2 px-1.5 text-[12px] leading-[1.35] text-muted-foreground">
+              <label className="mt-2 flex items-start gap-2 px-1.5 text-(length:--settings-text-small) leading-[1.35] text-muted-foreground">
                 <input
                   checked={moveSecrets}
                   className="mt-[2px] accent-foreground"
@@ -909,9 +888,9 @@ function ConnectionRow({
               </label>
             )}
           </div>
-          <div className="space-y-px">
-            <div className="flex items-center justify-between px-1.5">
-              <label className="text-[12px] leading-[1.35] text-muted-foreground" htmlFor={`${formId}-key`}>
+          <div>
+            <div className="mb-1.5 flex items-center justify-between px-1.5">
+              <label className="text-(length:--settings-text-small) leading-[1.35] text-muted-foreground" htmlFor={`${formId}-key`}>
                 API key
               </label>
               <LabelAction onClick={() => edit(() => setKeyRemoved((value) => !value))} visible={saved.hasKey && key === null}>
@@ -921,7 +900,7 @@ function ConnectionRow({
             <Input
               autoCapitalize="off"
               autoComplete="off"
-              className="rounded-[6px] font-mono text-[13px] placeholder:font-sans"
+              className="rounded-[6px] font-mono text-sm placeholder:font-sans"
               id={`${formId}-key`}
               onChange={(event) => edit(() => setKey(event.target.value || null))}
               placeholder={saved.hasKey && !keyRemoved ? (secretsUsable ? "Saved in Keychain" : "Saved for another address") : "Leave empty unless the server asks for one"}
@@ -935,7 +914,7 @@ function ConnectionRow({
               <div className="flex items-center justify-between">
                 <button
                   aria-expanded={advanced}
-                  className="flex items-center gap-1 px-1.5 text-[12px] leading-[1.35] text-muted-foreground outline-none hover:text-foreground focus-visible:text-foreground"
+                  className="flex items-center gap-1 px-1.5 text-(length:--settings-text-small) leading-[1.35] text-muted-foreground outline-none hover:text-foreground focus-visible:text-foreground"
                   onClick={() => setAdvanced((value) => !value)}
                   type="button"
                 >
@@ -943,11 +922,11 @@ function ConnectionRow({
                   <ChevronDownIcon className={cn("size-3.5 transition-transform duration-200 motion-reduce:transition-none", advanced && "rotate-180")} />
                 </button>
               </div>
-              <Collapse open={advanced}>
+              <SettingsCollapse open={advanced}>
                 <div className="space-y-4 pt-3">
-                  <div className="space-y-px">
-                    <div className="flex items-center justify-between px-1.5">
-                      <label className="text-[12px] leading-[1.35] text-muted-foreground" htmlFor={`${formId}-headers`}>
+                  <div>
+                    <div className="mb-1.5 flex items-center justify-between px-1.5">
+                      <label className="text-(length:--settings-text-small) leading-[1.35] text-muted-foreground" htmlFor={`${formId}-headers`}>
                         Extra headers
                       </label>
                       <LabelAction
@@ -959,7 +938,7 @@ function ConnectionRow({
                     </div>
                     <textarea
                       aria-invalid={Boolean(shownHeadersError)}
-                      className="block min-h-16 w-full resize-y rounded-[6px] border border-input bg-transparent px-2.5 py-2 font-mono text-[12px] leading-[1.5] outline-none placeholder:text-muted-foreground focus-visible:border-ring/70 aria-invalid:border-destructive dark:bg-input/30"
+                      className="block min-h-16 w-full resize-y rounded-[6px] border border-input bg-transparent px-2.5 py-2 font-mono text-(length:--settings-text-small) leading-[1.5] outline-none placeholder:text-muted-foreground focus-visible:border-ring/70 aria-invalid:border-destructive dark:bg-input/30"
                       id={`${formId}-headers`}
                       onChange={(event) => edit(() => setHeadersText(event.target.value || null))}
                       placeholder={
@@ -970,12 +949,12 @@ function ConnectionRow({
                       value={headersText ?? ""}
                     />
                     {/* The format error takes the hint's place, so the form does not grow. */}
-                    <p className={cn("!mt-1 px-1.5 text-[12px] leading-[1.35]", shownHeadersError ? "text-destructive" : "text-muted-foreground")}>
+                    <p className={cn("mt-1 px-1.5 text-(length:--settings-text-small) leading-[1.35]", shownHeadersError ? "text-destructive" : "text-muted-foreground")}>
                       {shownHeadersError || "Only for hosts that require one, such as a preview access token. One per line."}
                     </p>
                   </div>
                   {Boolean(saved.queryNames?.length) && (
-                    <p className="px-1.5 text-[12px] leading-[1.35] text-muted-foreground">
+                    <p className="px-1.5 text-(length:--settings-text-small) leading-[1.35] text-muted-foreground">
                       Signed address: {saved.queryNames!.join(", ")} saved in Keychain and added to each request to this server.
                     </p>
                   )}
@@ -998,10 +977,10 @@ function ConnectionRow({
                   {/* The person's own permission line: what Endurance may change on the server. */}
                   <Row hint="Endurance manages models only on self-hosted servers" label="Hosting">
                       <Select onValueChange={(value) => (value === "self-hosted" || value === "third-party") && edit(() => setHosting(value))} value={hosting}>
-                        <SelectTrigger aria-label="Hosting" className="h-7 w-full rounded-[6px] text-[13px]" size="sm">
+                        <SelectTrigger aria-label="Hosting" size="sm">
                           <SelectValue>{HOSTING.find((item) => item.id === hosting)?.label}</SelectValue>
                         </SelectTrigger>
-                        <SelectContent>
+                        <SelectContent align="end" className="w-max max-w-(--available-width)">
                           {HOSTING.map((item) => (
                             <SelectItem key={item.id} value={item.id}>
                               {item.label}
@@ -1011,11 +990,11 @@ function ConnectionRow({
                       </Select>
                   </Row>
                 </div>
-              </Collapse>
+              </SettingsCollapse>
             </div>
           )}
           {saveError && (
-            <p className="px-1.5 text-[12px] leading-[1.35] text-destructive" role="alert">
+            <p className="px-1.5 text-(length:--settings-text-small) leading-[1.35] text-destructive" role="alert">
               {saveError}
             </p>
           )}
@@ -1032,22 +1011,22 @@ function ConnectionRow({
             <div className="flex items-center gap-3">
               {/* Removing sits apart from Save, at the opposite end, so it is not pressed by mistake. */}
               {!connection.primary && window.endurance && (
-                <Button className="h-7 shrink-0 rounded-[6px] text-[12px]" onClick={() => setConfirmRemove(true)} type="button" variant="destructive">
+                <Button className="h-7 shrink-0 rounded-[6px] text-(length:--settings-text-small)" onClick={() => setConfirmRemove(true)} type="button" variant="destructive">
                   Remove Connection
                 </Button>
               )}
               <div className="flex-1" />
-              <Button className="h-7 shrink-0 rounded-[6px] text-[12px]" onClick={() => onOpenChange(false)} type="button" variant="ghost">
+              <Button className="h-7 shrink-0 rounded-[6px] text-(length:--settings-text-small)" onClick={() => onOpenChange(false)} type="button" variant="ghost">
                 Cancel
               </Button>
-              <Button className="h-7 shrink-0 gap-1.5 rounded-[6px] text-[12px]" disabled={saving} type="submit">
+              <Button className="h-7 shrink-0 gap-1.5 rounded-[6px] text-(length:--settings-text-small)" disabled={saving} type="submit">
                 {saving && <LoaderCircleIcon className="size-3.5 animate-spin" />}
                 {saving ? "Saving…" : "Save"}
               </Button>
             </div>
           )}
         </form>
-      </Collapse>
+      </SettingsCollapse>
     </div>
   );
 }
@@ -1149,18 +1128,18 @@ function AddServerForm({
       }}
     >
       {/* Opens in place of the "Add server" row, so the title stays where it was clicked. */}
-      <div className="flex items-center gap-2 p-3 text-[13px] leading-[1.4]">
+      <div className="flex items-center gap-2 p-3 text-sm leading-[1.4]">
         <PlusIcon className="size-3.5 text-muted-foreground" />
         {runtime ? `Add ${runtimeName(runtime)}` : "Add server"}
       </div>
       <div className="space-y-4 px-3 pt-1 pb-3">
         {/* Optional, so its placeholder is the name used when it stays empty. Same order as a server's own settings. */}
-        <div className="space-y-px">
-          <label className="block px-1.5 text-[12px] leading-[1.35] text-muted-foreground" htmlFor="add-server-name">
+        <div>
+          <label className="mb-1.5 block px-1.5 text-(length:--settings-text-small) leading-[1.35] text-muted-foreground" htmlFor="add-server-name">
             Name
           </label>
           <Input
-            className="rounded-[6px] text-[13px]"
+            className="rounded-[6px] text-sm"
             id="add-server-name"
             maxLength={80}
             onChange={(event) => setName(event.target.value)}
@@ -1168,13 +1147,13 @@ function AddServerForm({
             value={name}
           />
         </div>
-        <div className="space-y-px">
-          <label className="block px-1.5 text-[12px] leading-[1.35] text-muted-foreground" htmlFor="add-server-input">
+        <div>
+          <label className="mb-1.5 block px-1.5 text-(length:--settings-text-small) leading-[1.35] text-muted-foreground" htmlFor="add-server-input">
             Server address or curl command
           </label>
           <textarea
             autoCapitalize="off"
-            className="block min-h-[52px] w-full resize-y rounded-[6px] border border-input bg-transparent px-2.5 py-2 font-mono text-[12.5px] leading-[1.5] outline-none placeholder:text-muted-foreground focus-visible:border-ring/70 dark:bg-input/30"
+            className="block min-h-[52px] w-full resize-y rounded-[6px] border border-input bg-transparent px-2.5 py-2 font-mono text-[length:calc(var(--text-sm)*12.5/13)] leading-[1.5] outline-none placeholder:text-muted-foreground focus-visible:border-ring/70 dark:bg-input/30"
             id="add-server-input"
             onChange={(event) => {
               setInput(event.target.value);
@@ -1195,18 +1174,18 @@ function AddServerForm({
             spellCheck={false}
             value={input}
           />
-          {tried && parseError && <p className="px-1.5 text-[12px] leading-[1.35] text-destructive">{parseError}</p>}
+          {tried && parseError && <p className="mt-1 px-1.5 text-(length:--settings-text-small) leading-[1.35] text-destructive">{parseError}</p>}
         </div>
         {showKey && (
-          <div className="space-y-px">
-            <label className="block px-1.5 text-[12px] leading-[1.35] text-muted-foreground" htmlFor={keyId}>
+          <div>
+            <label className="mb-1.5 block px-1.5 text-(length:--settings-text-small) leading-[1.35] text-muted-foreground" htmlFor={keyId}>
               API key
             </label>
             <Input
               autoCapitalize="off"
               autoComplete="off"
               autoFocus={needsKey}
-              className="rounded-[6px] font-mono text-[13px]"
+              className="rounded-[6px] font-mono text-sm"
               id={keyId}
               onChange={(event) => setKey(event.target.value)}
               spellCheck={false}
@@ -1214,7 +1193,7 @@ function AddServerForm({
               value={key}
             />
             {unresolved.length > 0 && (
-              <p className="!mt-1 px-1.5 text-[12px] leading-[1.35] text-muted-foreground">
+              <p className="mt-1 px-1.5 text-(length:--settings-text-small) leading-[1.35] text-muted-foreground">
                 The command uses {unresolved.map((name) => `$${name}`).join(", ")}. Paste the key here, or replace the variable in the command with its value.
               </p>
             )}
@@ -1223,21 +1202,21 @@ function AddServerForm({
         <div>
           <button
             aria-expanded={advanced}
-            className="flex items-center gap-1 px-1.5 text-[12px] leading-[1.35] text-muted-foreground outline-none hover:text-foreground focus-visible:text-foreground"
+            className="flex items-center gap-1 px-1.5 text-(length:--settings-text-small) leading-[1.35] text-muted-foreground outline-none hover:text-foreground focus-visible:text-foreground"
             onClick={() => setAdvanced((value) => !value)}
             type="button"
           >
             Advanced
             <ChevronDownIcon className={cn("size-3.5 transition-transform duration-200 motion-reduce:transition-none", advanced && "rotate-180")} />
           </button>
-          <Collapse open={advanced}>
-            <div className="space-y-px pt-3">
-              <label className="block px-1.5 text-[12px] leading-[1.35] text-muted-foreground" htmlFor="add-server-headers">
+          <SettingsCollapse open={advanced}>
+            <div className="pt-3">
+              <label className="mb-1.5 block px-1.5 text-(length:--settings-text-small) leading-[1.35] text-muted-foreground" htmlFor="add-server-headers">
                 Extra headers
               </label>
               <textarea
                 aria-invalid={tried && Boolean(headersError)}
-                className="block min-h-14 w-full resize-y rounded-[6px] border border-input bg-transparent px-2.5 py-2 font-mono text-[12px] leading-[1.5] outline-none placeholder:text-muted-foreground focus-visible:border-ring/70 aria-invalid:border-destructive dark:bg-input/30"
+                className="block min-h-14 w-full resize-y rounded-[6px] border border-input bg-transparent px-2.5 py-2 font-mono text-(length:--settings-text-small) leading-[1.5] outline-none placeholder:text-muted-foreground focus-visible:border-ring/70 aria-invalid:border-destructive dark:bg-input/30"
                 id="add-server-headers"
                 onChange={(event) => {
                   setHeadersText(event.target.value);
@@ -1248,22 +1227,22 @@ function AddServerForm({
                 spellCheck={false}
                 value={headersText}
               />
-              <p className={cn("!mt-1 px-1.5 text-[12px] leading-[1.35]", tried && headersError ? "text-destructive" : "text-muted-foreground")}>
+              <p className={cn("mt-1 px-1.5 text-(length:--settings-text-small) leading-[1.35]", tried && headersError ? "text-destructive" : "text-muted-foreground")}>
                 {(tried && headersError) || "Headers in a pasted curl command are read automatically."}
               </p>
             </div>
-          </Collapse>
+          </SettingsCollapse>
         </div>
         {(outcome || error) && (
-          <p aria-live="polite" className="px-1.5 text-[12px] leading-[1.35] text-destructive" role="alert">
+          <p aria-live="polite" className="px-1.5 text-(length:--settings-text-small) leading-[1.35] text-destructive" role="alert">
             {error || outcome}
           </p>
         )}
         <div className="flex items-center justify-end gap-2">
-          <Button className="h-7 rounded-[6px] text-[12px]" onClick={onCancel} type="button" variant="ghost">
+          <Button className="h-7 rounded-[6px] text-(length:--settings-text-small)" onClick={onCancel} type="button" variant="ghost">
             Cancel
           </Button>
-          <Button className="h-7 gap-1.5 rounded-[6px] text-[12px]" disabled={!input.trim() || busy} type="submit">
+          <Button className="h-7 gap-1.5 rounded-[6px] text-(length:--settings-text-small)" disabled={!input.trim() || busy} type="submit">
             {busy && <LoaderCircleIcon className="size-3.5 animate-spin" />}
             {busy ? (runtime ? "Adding…" : "Connecting…") : runtime ? "Add" : "Connect"}
           </Button>
@@ -1320,23 +1299,21 @@ export function ConnectionsSettings() {
   }, [refreshModels, detect]);
 
   return (
-    <PageScroll>
-      <div className="mx-auto flex w-full max-w-xl flex-col">
-        <h1 className="mb-6 pl-2 font-medium text-[15px] leading-[1.6]">Connections</h1>
-        <section className="divide-y overflow-hidden rounded-[12px] border bg-card">
-          <Reorderable
-            canDrop={(item, target) => item.id !== target.id}
-            label={(item) => connections.find((connection) => connection.id === item.id)?.label ?? "Server"}
-            onDrop={(item, target) => {
-              const ids = moveId(shown.map((connection) => connection.id), item.id, target.id, target.placement as DropPosition);
-              setOrder(ids);
-              window.endurance?.reorderConnections(ids).catch((error: Error) => {
-                setOrder(null);
-                toast.error("Couldn't save the order", { description: ipcMessage(error) });
-              });
-            }}
-            overlay={(item) => <DragCard>{connections.find((connection) => connection.id === item.id)?.label}</DragCard>}
-          >
+    <SettingsPage title="Connections">
+      <SettingsCard>
+        <Reorderable
+          canDrop={(item, target) => item.id !== target.id}
+          label={(item) => connections.find((connection) => connection.id === item.id)?.label ?? "Server"}
+          onDrop={(item, target) => {
+            const ids = moveId(shown.map((connection) => connection.id), item.id, target.id, target.placement as DropPosition);
+            setOrder(ids);
+            window.endurance?.reorderConnections(ids).catch((error: Error) => {
+              setOrder(null);
+              toast.error("Couldn't save the order", { description: ipcMessage(error) });
+            });
+          }}
+          overlay={(item) => <DragCard className="text-sm">{connections.find((connection) => connection.id === item.id)?.label}</DragCard>}
+        >
           {shown.map((connection) => (
             <ConnectionRow
               connection={connection}
@@ -1351,71 +1328,70 @@ export function ConnectionsSettings() {
               panel={panel?.id === connection.id ? panel.kind : null}
             />
           ))}
-          </Reorderable>
-          {suggestions.map((server) => (
-            <FoundRow
-              key={server.baseUrl}
-              onAdd={() => {
-                setFound((list) => list.filter((item) => item !== server));
-                window.endurance
-                  ?.addFound(server.baseUrl)
-                  .then((connection) => {
-                    if (!connection) return;
-                    setJustAdded(connection.id);
-                    setPanel({ id: connection.id, kind: "settings" });
-                  })
-                  .catch((error: Error) => toast.error("Couldn't add this server", { description: ipcMessage(error) }));
-              }}
-              onDismiss={() => {
-                setFound((list) => list.filter((item) => item !== server));
-                window.endurance?.ignoreFound(server.baseUrl).catch(() => {});
-              }}
-              server={server}
-            />
-          ))}
-          {adding && (
-            <AddServerForm
-              key={adding}
-              onCancel={() => setAdding(null)}
-              onDone={(connection) => {
-                setAdding(null);
-                setJustAdded(connection.id);
-                // A runtime that is not answering yet opens its setup steps; anything else opens its settings.
-                setPanel({ id: connection.id, kind: connection.builtin ? "setup" : "settings" });
-              }}
-              defaultName={adding !== "url" && !connections.some((item) => item.id === adding) ? runtimeName(adding) : undefined}
-              runtime={adding === "url" ? undefined : adding}
-            />
-          )}
-          {!adding && window.endurance && (
-            <DropdownMenu>
-              <DropdownMenuTrigger
-                render={
-                  <button
-                    className="flex w-full items-center gap-2 p-3 text-left text-[13px] leading-[1.4] text-muted-foreground outline-none hover:bg-muted/30 hover:text-foreground focus-visible:bg-muted/30 data-popup-open:bg-muted/30 data-popup-open:text-foreground"
-                    type="button"
-                  />
-                }
-              >
-                <PlusIcon className="size-3.5" />
-                Add server
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="start" className="w-72 p-1" sideOffset={4}>
-                {choices.map((item) => (
-                  <DropdownMenuItem className="h-[26px] rounded-md py-0 text-[13px] font-normal" key={item.id} onClick={() => setAdding(item.id)}>
-                    <span className="truncate">{item.name}</span>
-                  </DropdownMenuItem>
-                ))}
-                <DropdownMenuSeparator />
-                <DropdownMenuItem className="h-[26px] gap-4 rounded-md py-0 text-[13px] font-normal" onClick={() => setAdding("url")}>
-                  <span className="truncate">Server URL…</span>
-                  <span className="ml-auto shrink-0 text-[12px] text-muted-foreground">URL or curl</span>
+        </Reorderable>
+        {suggestions.map((server) => (
+          <FoundRow
+            key={server.baseUrl}
+            onAdd={() => {
+              setFound((list) => list.filter((item) => item !== server));
+              window.endurance
+                ?.addFound(server.baseUrl)
+                .then((connection) => {
+                  if (!connection) return;
+                  setJustAdded(connection.id);
+                  setPanel({ id: connection.id, kind: "settings" });
+                })
+                .catch((error: Error) => toast.error("Couldn't add this server", { description: ipcMessage(error) }));
+            }}
+            onDismiss={() => {
+              setFound((list) => list.filter((item) => item !== server));
+              window.endurance?.ignoreFound(server.baseUrl).catch(() => {});
+            }}
+            server={server}
+          />
+        ))}
+        {adding && (
+          <AddServerForm
+            key={adding}
+            onCancel={() => setAdding(null)}
+            onDone={(connection) => {
+              setAdding(null);
+              setJustAdded(connection.id);
+              // A runtime that is not answering yet opens its setup steps; anything else opens its settings.
+              setPanel({ id: connection.id, kind: connection.builtin ? "setup" : "settings" });
+            }}
+            defaultName={adding !== "url" && !connections.some((item) => item.id === adding) ? runtimeName(adding) : undefined}
+            runtime={adding === "url" ? undefined : adding}
+          />
+        )}
+        {!adding && window.endurance && (
+          <DropdownMenu>
+            <DropdownMenuTrigger
+              render={
+                <button
+                  className="settings-row flex w-full items-center gap-2 text-left text-(length:--settings-text-row) leading-[1.4] text-muted-foreground outline-none hover:bg-muted/30 hover:text-foreground focus-visible:bg-muted/30 data-popup-open:bg-muted/30 data-popup-open:text-foreground"
+                  type="button"
+                />
+              }
+            >
+              <PlusIcon className="size-3.5" />
+              Add server
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="start" className="w-72 p-1" sideOffset={4}>
+              {choices.map((item) => (
+                <DropdownMenuItem className="h-[26px] rounded-md py-0 text-sm font-normal" key={item.id} onClick={() => setAdding(item.id)}>
+                  <span className="truncate">{item.name}</span>
                 </DropdownMenuItem>
-              </DropdownMenuContent>
-            </DropdownMenu>
-          )}
-        </section>
-      </div>
-    </PageScroll>
+              ))}
+              <DropdownMenuSeparator />
+              <DropdownMenuItem className="h-[26px] gap-4 rounded-md py-0 text-sm font-normal" onClick={() => setAdding("url")}>
+                <span className="truncate">Server URL…</span>
+                <span className="ml-auto shrink-0 text-(length:--settings-text-small) text-muted-foreground">URL or curl</span>
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+        )}
+      </SettingsCard>
+    </SettingsPage>
   );
 }

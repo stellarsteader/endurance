@@ -1,16 +1,19 @@
 "use client";
 
 import { Button } from "@/components/ui/button";
-import { Switch } from "@/components/ui/switch";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { hasDraft } from "@/lib/drafts";
 import { getModel, runtimeName, type RuntimeId } from "@/lib/models";
-import { useStore } from "@/lib/store";
+import { hasMessages, useStore } from "@/lib/store";
 import { cn } from "@/lib/utils";
 import type { HistoryRequest } from "@/lib/history-api";
 import { ipcMessage } from "@/lib/desktop";
 import { ChevronRightIcon, LoaderCircleIcon } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { toast } from "sonner";
-import { PageScroll } from "./page-scroll";
+import { exportAllChats } from "./export-chat";
+import { SettingsCard, SettingsPage, SettingsRow, SettingsSection, SettingsSwitch } from "./settings-layout";
 import { percent, useReopenHistory, useVaultProgress } from "./vault-gate";
 
 const tokens = (value: number) => (value >= 1000 ? `${(value / 1000).toFixed(value >= 10_000 ? 0 : 1)}K` : String(value));
@@ -41,19 +44,19 @@ function RequestRow({ record, onDelete }: { record: HistoryRequest; onDelete: ()
               .join(" · ");
   return (
     <div>
-      <button aria-expanded={open} className="flex w-full items-center gap-3 p-3 text-left outline-none hover:bg-muted/30 focus-visible:bg-muted/30" onClick={() => setOpen((value) => !value)} type="button">
+      <button aria-expanded={open} className="settings-row settings-row-with-description flex w-full items-center gap-3 text-left outline-none hover:bg-muted/30 focus-visible:bg-muted/30" onClick={() => setOpen((value) => !value)} type="button">
         <div className="min-w-0 flex-1 space-y-1">
           <div className="flex items-baseline gap-2">
-            <span className="min-w-0 truncate text-[13px] leading-[1.4]">{name}</span>
-            <span className="shrink-0 text-[12px] leading-[1.35] text-muted-foreground tabular-nums">{when(record.time)}</span>
+            <span className="min-w-0 truncate text-(length:--settings-text-row) leading-[1.4]">{name}</span>
+            <span className="shrink-0 text-(length:--settings-text-small) leading-[1.35] text-muted-foreground tabular-nums">{when(record.time)}</span>
           </div>
-          <div className={cn("truncate text-[12px] leading-[1.35] tabular-nums", record.status === "error" ? "text-destructive" : "text-muted-foreground")}>{outcome}</div>
+          <div className={cn("truncate text-(length:--settings-text-row) leading-[1.35] tabular-nums", record.status === "error" ? "text-destructive" : "text-muted-foreground")}>{outcome}</div>
         </div>
         <ChevronRightIcon className={cn("size-3.5 shrink-0 text-muted-foreground transition-transform", open && "rotate-90")} />
       </button>
       {open && (
         <div className="space-y-3 px-3 pb-3">
-          <dl className="grid grid-cols-[6rem_1fr] gap-x-3 gap-y-1 text-[12px] leading-[1.35]">
+          <dl className="grid grid-cols-[6rem_1fr] gap-x-3 gap-y-1 text-(length:--settings-text-small) leading-[1.35]">
             <dt className="text-muted-foreground">Chat</dt>
             <dd className="min-w-0 truncate">
               {chat ? (
@@ -79,7 +82,7 @@ function RequestRow({ record, onDelete }: { record: HistoryRequest; onDelete: ()
             <dd className="min-w-0 truncate font-mono">{record.model}</dd>
           </dl>
           {record.content && (
-            <pre className="max-h-64 overflow-auto rounded-[6px] bg-muted/40 p-3 font-mono text-[12px] leading-[1.35] whitespace-pre-wrap">
+            <pre className="max-h-64 overflow-auto rounded-[6px] bg-muted/40 p-3 font-mono text-(length:--settings-text-small) leading-[1.35] whitespace-pre-wrap">
               {(() => {
                 try {
                   const value = JSON.parse(record.content) as { messages?: { role?: string; content?: string }[] };
@@ -90,7 +93,7 @@ function RequestRow({ record, onDelete }: { record: HistoryRequest; onDelete: ()
               })()}
             </pre>
           )}
-          <button className="text-[12px] text-muted-foreground outline-none hover:text-destructive focus-visible:text-destructive" onClick={onDelete} type="button">
+          <button className="text-(length:--settings-text-small) text-muted-foreground outline-none hover:text-destructive focus-visible:text-destructive" onClick={onDelete} type="button">
             Delete record
           </button>
         </div>
@@ -129,23 +132,20 @@ function RecoveryKey() {
     }
   };
   return (
-    <section className="mt-3 rounded-[12px] border bg-card">
-      <div className="flex items-center gap-6 p-3">
-        <div className="min-w-0 flex-1">
-          <div className="text-[13px] leading-[1.4]">Recovery key</div>
-          <div className="mt-1 text-[12px] leading-[1.35] text-muted-foreground">
-            Opens your chats if the system's secure storage loses Endurance's key. {made ? "A recovery key is set up." : "Not set up yet."}
-          </div>
-        </div>
+    <div>
+      <SettingsRow
+        hint={`Opens your chats if the system's secure storage loses Endurance's key. ${made ? "A recovery key is set up." : "Not set up yet."}`}
+        label="Recovery key"
+      >
         {!confirming && !shown && (
           <Button disabled={!history || made === undefined} onClick={() => (made ? setConfirming(true) : void make())} size="sm" variant="outline">
             {made ? "Make a new key" : "Create"}
           </Button>
         )}
-      </div>
+      </SettingsRow>
       {confirming && (
         <div className="flex items-center gap-2 px-3 pb-3">
-          <span className="mr-auto text-[12px] leading-[1.35] text-muted-foreground">The current recovery key will stop working.</span>
+          <span className="mr-auto text-(length:--settings-text-small) leading-[1.35] text-muted-foreground">The current recovery key will stop working.</span>
           <Button onClick={() => setConfirming(false)} size="sm" variant="ghost">
             Cancel
           </Button>
@@ -156,8 +156,8 @@ function RecoveryKey() {
       )}
       {shown && (
         <div className="space-y-2 px-3 pb-3">
-          <p className="px-1.5 text-[12px] leading-[1.35] text-muted-foreground">Endurance shows this key only now. It asks for the key if it can't open your chats when it starts.</p>
-          <code className="block select-all break-all rounded-[6px] bg-muted/40 p-3 font-mono text-[12px] leading-[1.5]">{shown}</code>
+          <p className="px-1.5 text-(length:--settings-text-small) leading-[1.35] text-muted-foreground">Endurance shows this key only now. It asks for the key if it can't open your chats when it starts.</p>
+          <code className="block select-all break-all rounded-[6px] bg-muted/40 p-3 font-mono text-(length:--settings-text-small) leading-[1.5]">{shown}</code>
           <div className="flex justify-end gap-2">
             <Button onClick={() => navigator.clipboard.writeText(shown).then(() => toast("Copied"), () => toast("Couldn't copy"))} size="sm" variant="ghost">
               Copy
@@ -171,7 +171,7 @@ function RecoveryKey() {
           </div>
         </div>
       )}
-    </section>
+    </div>
   );
 }
 
@@ -196,23 +196,20 @@ function KeyRotation() {
     }
   };
   return (
-    <section className="mt-3 rounded-[12px] border bg-card">
-      <div className="flex items-center gap-6 p-3">
-        <div className="min-w-0 flex-1">
-          <div className="text-[13px] leading-[1.4]">Encryption key</div>
-          <div className="mt-1 text-[12px] leading-[1.35] text-muted-foreground">
-            Chats, projects, and attachments are encrypted with a key stored in the system's secure storage. If you think it was exposed, change it to re-encrypt everything.
-          </div>
-        </div>
+    <div>
+      <SettingsRow
+        hint="Chats, projects, and attachments are encrypted with a key stored in the system's secure storage. If you think it was exposed, change it to re-encrypt everything."
+        label="Encryption key"
+      >
         {!confirming && (
           <Button disabled={!history} onClick={() => setConfirming(true)} size="sm" variant="outline">
             Change key
           </Button>
         )}
-      </div>
+      </SettingsRow>
       {confirming && (
         <div className="flex items-center gap-2 px-3 pb-3">
-          <span className="mr-auto text-[12px] leading-[1.35] text-muted-foreground">The recovery key will stop working. Large histories take a moment.</span>
+          <span className="mr-auto text-(length:--settings-text-small) leading-[1.35] text-muted-foreground">The recovery key will stop working. Large histories take a moment.</span>
           <Button disabled={busy} onClick={() => setConfirming(false)} size="sm" variant="ghost">
             Cancel
           </Button>
@@ -228,7 +225,7 @@ function KeyRotation() {
           </Button>
         </div>
       )}
-    </section>
+    </div>
   );
 }
 
@@ -269,10 +266,100 @@ export function RecoveryNudge() {
   return null;
 }
 
+function ChatHistorySettings({ available }: { available: boolean }) {
+  const { threads, statuses, deleteAllChats } = useStore();
+  const [exporting, setExporting] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [open, setOpen] = useState(false);
+  const [confirmation, setConfirmation] = useState("");
+  const cancel = useRef<HTMLButtonElement>(null);
+  const input = useId();
+  const count = threads.filter((thread) => thread.loaded === false || thread.temporary || thread.pinned || hasMessages(thread) || hasDraft(thread.id)).length;
+  const chats = `${count} ${count === 1 ? "chat" : "chats"}`;
+  const running = threads.some(({ id }) => statuses[id] === "streaming" || statuses[id] === "awaiting");
+  const confirmed = available && !running && !deleting && confirmation.trim() === String(count);
+
+  const exportChats = async () => {
+    setExporting(true);
+    try {
+      await exportAllChats();
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const removeChats = async () => {
+    if (!confirmed) return;
+    setDeleting(true);
+    try {
+      const { cleanupError } = await deleteAllChats();
+      setOpen(false);
+      if (cleanupError) {
+        toast.error("Chats deleted. Attachment cleanup is pending.", { description: cleanupError });
+      } else {
+        toast("All chats deleted");
+      }
+    } catch (error) {
+      toast.error("Couldn't delete chats", { description: error instanceof Error ? ipcMessage(error) : String(error) });
+    } finally {
+      setDeleting(false);
+    }
+  };
+
+  return (
+    <SettingsSection label="Chats">
+      <SettingsCard>
+        <SettingsRow label="Export all chats" hint="Saves every chat as a file you can read. The export is not encrypted.">
+          <Button aria-busy={exporting} disabled={!available || exporting || deleting} onClick={() => void exportChats()} size="sm" variant="outline">
+            {exporting && <LoaderCircleIcon className="animate-spin" />}
+            {exporting ? "Exporting…" : "Export…"}
+          </Button>
+        </SettingsRow>
+        <SettingsRow label="Delete all chats" hint="Removes every chat and its attachments from this device. Projects, connections and settings stay.">
+          <Dialog open={open} onOpenChange={(next) => {
+            if (deleting) return;
+            setConfirmation("");
+            setOpen(next);
+          }}>
+            <DialogTrigger render={<Button disabled={!available || exporting} size="sm" variant="destructive" />}>Delete…</DialogTrigger>
+            <DialogContent className="rounded-[12px]" initialFocus={cancel} showCloseButton={false}>
+              <DialogHeader>
+                <DialogTitle className="text-[15px] leading-[1.6]">Delete all chats?</DialogTitle>
+                <DialogDescription className="text-[12px] leading-[1.45]">
+                  <span className="block">{chats}, their attachments, saved file copies for undo, and request records.</span>
+                  <span className="mt-1 block">Projects, connections and settings stay.</span>
+                </DialogDescription>
+              </DialogHeader>
+              <form className="grid gap-4" onSubmit={(event) => {
+                event.preventDefault();
+                void removeChats();
+              }}>
+                <div className="space-y-1.5">
+                  <label className="block text-[12px]" htmlFor={input}>Type {count} to confirm.</label>
+                  <Input autoComplete="off" className="rounded-[6px]" disabled={deleting} id={input} inputMode="numeric" onChange={(event) => setConfirmation(event.target.value)} value={confirmation} />
+                  {running && <p className="text-[12px] text-destructive" role="status">Stop running chats first.</p>}
+                </div>
+                <DialogFooter>
+                  <Button className="rounded-[6px]" disabled={deleting} onClick={() => setOpen(false)} ref={cancel} size="sm" type="button" variant="outline">Cancel</Button>
+                  <Button className="rounded-[6px]" disabled={!confirmed} size="sm" type="submit" variant="destructive">
+                    {deleting && <LoaderCircleIcon className="animate-spin" />}
+                    Delete {chats}
+                  </Button>
+                </DialogFooter>
+              </form>
+            </DialogContent>
+          </Dialog>
+        </SettingsRow>
+      </SettingsCard>
+    </SettingsSection>
+  );
+}
+
 export function HistorySettings() {
   const history = typeof window === "undefined" ? undefined : window.enduranceHistory;
   const [records, setRecords] = useState<HistoryRequest[] | null>(history ? null : []);
   const [retain, setRetain] = useState(false);
+  const [available, setAvailable] = useState(false);
   const load = useCallback(() => {
     window.enduranceHistory
       ?.requests()
@@ -281,39 +368,40 @@ export function HistorySettings() {
   }, []);
   useEffect(() => {
     load();
-    window.enduranceHistory?.settings().then((value) => setRetain(value.retainRequests)).catch(() => {});
+    window.enduranceHistory?.settings().then((value) => {
+      setRetain(value.retainRequests);
+      setAvailable(true);
+    }).catch(() => setAvailable(false));
   }, [load]);
   const total = (records ?? []).reduce((sum, record) => sum + record.tokens.input + record.tokens.output + record.tokens.reasoning, 0);
   return (
-    <PageScroll>
-      <div className="mx-auto flex w-full max-w-xl flex-col">
-        <h1 className="mb-6 pl-2 font-medium text-[15px] leading-[1.6]">History</h1>
-        <section className="rounded-[12px] border bg-card">
-          <div className="flex items-center gap-6 p-3">
-            <div className="min-w-0 flex-1">
-              <div className="text-[13px] leading-[1.4]">Keep request contents</div>
-              <div className="mt-1 text-[12px] leading-[1.35] text-muted-foreground">Store the messages sent with each request. Images are not stored.</div>
-            </div>
-            <Switch
-              aria-label="Keep request contents"
+    <SettingsPage title="History">
+      <div className="space-y-3">
+        <SettingsCard className="overflow-visible">
+          <SettingsRow hint="Store the messages sent with each request. Images are not stored." label="Keep request contents">
+            <SettingsSwitch
+              label="Keep request contents"
               checked={retain}
               disabled={!history}
-              onCheckedChange={async (value) => {
+              onChange={async (value) => {
                 try {
                   setRetain((await window.enduranceHistory!.setSettings({ retainRequests: value })).retainRequests);
                 } catch {
                   toast("Couldn't change this setting");
                 }
               }}
-              size="sm"
             />
-          </div>
-        </section>
-        <RecoveryKey />
-        <KeyRotation />
-        <div className="mt-7 mb-2 flex items-center justify-between px-2">
-          <h2 className="text-[12px] leading-[1.35] text-muted-foreground">Requests</h2>
-          <div className={cn("flex items-center gap-3 text-[12px] leading-[1.35] text-muted-foreground transition-opacity", records?.length ? "opacity-100" : "pointer-events-none opacity-0")}>
+          </SettingsRow>
+        </SettingsCard>
+        <SettingsCard className="overflow-visible">
+          <RecoveryKey />
+          <KeyRotation />
+        </SettingsCard>
+      </div>
+      <ChatHistorySettings available={available} />
+      <SettingsSection
+        action={
+          <div className={cn("flex items-center gap-3 text-(length:--settings-text-small) leading-[1.35] text-muted-foreground transition-opacity", records?.length ? "opacity-100" : "pointer-events-none opacity-0")}>
             <span className="tabular-nums">
               {records?.length ?? 0} {records?.length === 1 ? "request" : "requests"} · {tokens(total)} tokens
             </span>
@@ -328,14 +416,16 @@ export function HistorySettings() {
               Clear
             </button>
           </div>
-        </div>
-        <section aria-label="Requests" className="divide-y overflow-hidden rounded-[12px] border bg-card">
+        }
+        label="Requests"
+      >
+        <SettingsCard>
           {records === null && (
             <div className="p-3">
               <LoaderCircleIcon className="size-3.5 animate-spin text-muted-foreground" />
             </div>
           )}
-          {records?.length === 0 && <p className="p-3 text-[12px] leading-[1.35] text-muted-foreground">No requests yet.</p>}
+          {records?.length === 0 && <p className="p-3 text-(length:--settings-text-small) leading-[1.35] text-muted-foreground">No requests yet.</p>}
           {records?.map((record) => (
             <RequestRow
               key={record.id}
@@ -346,9 +436,9 @@ export function HistorySettings() {
               record={record}
             />
           ))}
-        </section>
-        <p className="mt-2 px-2 text-[12px] leading-[1.35] text-muted-foreground">Requests to local models are kept for 30 days, up to 100. Deleting a chat deletes its requests.</p>
-      </div>
-    </PageScroll>
+        </SettingsCard>
+        <p className="mt-2 px-2 text-(length:--settings-text-small) leading-[1.35] text-muted-foreground">Requests to local models are kept for 30 days, up to 100. Deleting a chat deletes its requests.</p>
+      </SettingsSection>
+    </SettingsPage>
   );
 }

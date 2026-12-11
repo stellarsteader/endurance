@@ -2,32 +2,21 @@
 
 import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { featureModels, saveFeatureModels, voiceModel, voiceModels } from "@/features/model-settings/feature-models";
-import { decorateModel } from "@/features/model-settings/preferences";
+import { featureModels, saveFeatureModels, voiceModels } from "@/features/model-settings/feature-models";
+import { decorateModel, modelPreferences } from "@/features/model-settings/preferences";
 import { usePreferenceRevision } from "@/features/model-settings/use-chat-models";
 import { locationLabel } from "@/lib/connections";
+import { getModel } from "@/lib/models";
 import { useStore } from "@/lib/store";
 import { cn } from "@/lib/utils";
 import { VOICE_LANGUAGES } from "@/lib/voice-api";
 import { LoaderCircleIcon, MicIcon, SquareIcon } from "lucide-react";
-import { useState, type ReactNode } from "react";
-import { PageScroll } from "./page-scroll";
+import { useState } from "react";
+import { SettingsCard, SettingsPage, SettingsRow } from "./settings-layout";
 import { useVoiceRecording } from "./voice-recorder";
 
-function Row({ label, hint, children }: { label: string; hint: ReactNode; children?: ReactNode }) {
-  return (
-    <div className="flex items-center gap-6 px-3 py-3">
-      <div className="min-w-0 flex-1 space-y-1">
-        <div className="text-[13px] leading-[1.4]">{label}</div>
-        <div className="text-[12px] leading-[1.35] text-muted-foreground">{hint}</div>
-      </div>
-      {children && <div className="flex w-52 shrink-0 justify-end">{children}</div>}
-    </div>
-  );
-}
-
-const trigger = "h-7 w-full rounded-[6px] text-[13px]";
-const button = "h-7 shrink-0 rounded-[6px] px-2.5 text-[12px]";
+const trigger = "h-7 w-full rounded-[6px] text-sm";
+const button = "h-7 shrink-0 rounded-[6px] px-2.5 text-(length:--settings-text-small)";
 
 /** Records a few words and shows what the chosen model heard, through the same path as the composer. */
 function TestRecording({ ready }: { ready: boolean }) {
@@ -46,7 +35,7 @@ function TestRecording({ ready }: { ready: boolean }) {
     "Record a few words to check the model and language."
   );
   return (
-    <Row hint={hint} label="Test">
+    <SettingsRow controlClassName="w-52" hint={hint} label="Test">
       {voice.state === "recording" ? (
         <Button className={button} onClick={() => void voice.stop()} variant="secondary">
           <SquareIcon className="size-3 fill-current" />
@@ -72,7 +61,7 @@ function TestRecording({ ready }: { ready: boolean }) {
           Record
         </Button>
       )}
-    </Row>
+    </SettingsRow>
   );
 }
 
@@ -80,84 +69,86 @@ export function VoiceSettings() {
   const { connections, setSettingsSection } = useStore();
   usePreferenceRevision();
   const choices = voiceModels().map(decorateModel);
-  const { voice: chosen, voiceLanguage } = featureModels();
-  const current = voiceModel();
+  const { voice: chosen, voiceName, voiceLanguage } = featureModels();
+  const current = choices.find((model) => model.id === chosen);
+  const missing = chosen && !current ? getModel(chosen) : undefined;
+  const missingName = missing ? modelPreferences(missing).displayName ?? voiceName ?? (missing.id ? missing.name : chosen) : undefined;
   const language = VOICE_LANGUAGES.find((item) => item.code === voiceLanguage);
   const connection = current ? connections.find((item) => item.id === (current.connectionId ?? current.runtime)) : undefined;
 
   return (
-    <PageScroll>
-      <div className="mx-auto flex w-full max-w-xl flex-col">
-        <h1 className="mb-6 pl-2 font-medium text-[15px] leading-[1.6]">Voice</h1>
-        <section className="divide-y overflow-hidden rounded-[12px] border bg-card">
-          <Row
-            hint={
-              choices.length === 0
-                ? "No speech-to-text model is listed. Run Whisper on the Endurance vLLM server, or Qwen3-ASR on Ollama (frozenlab/qwen3-asr:0.6b, a community model). Another model can be set to Speech to text in Models settings."
-                : chosen && !current
-                  ? "The chosen model is no longer available. Voice input is off until you choose one."
-                  : "Transcribes what you record in the message box. Without a model, voice input is off."
-            }
-            label="Speech-to-text model"
-          >
-            {choices.length === 0 ? (
-              <Button className={button} onClick={() => setSettingsSection("models")} variant="secondary">
+    <SettingsPage title="Voice">
+      <SettingsCard>
+        <SettingsRow
+          controlClassName="w-52"
+          hint={
+            <>
+              {missing
+                ? "The chosen model is no longer available. Voice input is off until you choose one."
+                : choices.length === 0
+                  ? "No speech-to-text model is listed. Run Whisper on the Endurance vLLM server, or Qwen3-ASR on Ollama (frozenlab/qwen3-asr:0.6b, a community model)."
+                  : "Transcribes what you record in the message box. Without a model, voice input is off."}{" "}
+              A model appears here when its type is Speech to text.{" "}
+              <Button className="inline h-auto border-0 p-0 text-(length:--settings-text-row) leading-[inherit] font-normal text-inherit underline underline-offset-2" onClick={() => setSettingsSection("models")} variant="link">
                 Models
               </Button>
-            ) : (
-              <Select
-                onValueChange={(value) => {
-                  if (value === null) return;
-                  saveFeatureModels({ voice: value === "none" ? undefined : value });
-                }}
-                value={current ? current.id : "none"}
-              >
-                <SelectTrigger aria-label="Speech-to-text model" className={trigger} size="sm">
-                  <SelectValue>{current ? (choices.find((model) => model.id === current.id)?.name ?? current.name) : "None"}</SelectValue>
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="none">None</SelectItem>
-                  {choices.map((model) => (
-                    <SelectItem key={model.id} value={model.id}>
-                      <span className="truncate">{model.name}</span>
-                      <span className="text-[12px] leading-[1.35] text-muted-foreground">{model.providerLabel}</span>
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            )}
-          </Row>
-          <Row hint="Automatic lets the model detect the language you speak." label="Language">
-            <Select
-              onValueChange={(value) => {
-                if (value === null) return;
-                saveFeatureModels({ voiceLanguage: value === "auto" ? undefined : value });
-              }}
-              value={language ? language.code : "auto"}
-            >
-              <SelectTrigger aria-label="Recognition language" className={trigger} size="sm">
-                <SelectValue>{language ? language.label : "Automatic"}</SelectValue>
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="auto">Automatic</SelectItem>
-                {VOICE_LANGUAGES.map((item) => (
-                  <SelectItem key={item.code} value={item.code}>
-                    {item.label}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </Row>
-          {connection && (
-            <Row hint="Each recording is sent there to be transcribed. Endurance doesn't keep recordings." label="Where recordings go">
-              <span className={cn("truncate text-[13px] leading-[1.4]", connection.location === "public" ? "text-foreground" : "text-muted-foreground")}>
-                {connection.label} · {locationLabel(connection.location)}
-              </span>
-            </Row>
-          )}
-          <TestRecording ready={Boolean(current)} />
-        </section>
-      </div>
-    </PageScroll>
+            </>
+          }
+          label="Speech-to-text model"
+        >
+          <Select
+            disabled={!chosen && choices.length === 0}
+            onValueChange={(value) => {
+              if (value === null) return;
+              const model = choices.find((item) => item.id === value);
+              saveFeatureModels({ voice: model?.id, voiceName: model?.name });
+            }}
+            value={chosen ?? "none"}
+          >
+            <SelectTrigger aria-label="Speech-to-text model" className={trigger} size="sm">
+              <SelectValue>{current?.name ?? missingName ?? "None"}</SelectValue>
+            </SelectTrigger>
+            <SelectContent fit="content">
+              <SelectItem value="none">None</SelectItem>
+              {missingName && chosen && <SelectItem disabled value={chosen}>{missingName}</SelectItem>}
+              {choices.map((model) => (
+                <SelectItem detail={model.providerLabel} key={model.id} value={model.id}>
+                  {model.name}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </SettingsRow>
+        <SettingsRow hint="Automatic lets the model detect the language you speak." label="Language">
+          <Select
+            onValueChange={(value) => {
+              if (value === null) return;
+              saveFeatureModels({ voiceLanguage: value === "auto" ? undefined : value });
+            }}
+            value={language ? language.code : "auto"}
+          >
+            <SelectTrigger aria-label="Recognition language" size="sm">
+              <SelectValue>{language ? language.label : "Automatic"}</SelectValue>
+            </SelectTrigger>
+            <SelectContent align="end" className="w-max max-w-(--available-width)">
+              <SelectItem value="auto">Automatic</SelectItem>
+              {VOICE_LANGUAGES.map((item) => (
+                <SelectItem key={item.code} value={item.code}>
+                  {item.label}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </SettingsRow>
+        {connection && (
+          <SettingsRow controlClassName="w-52" hint="Each recording is sent there to be transcribed. Endurance doesn't keep recordings." label="Where recordings go">
+            <span className={cn("max-w-full truncate text-sm leading-[1.4]", connection.location === "public" ? "text-foreground" : "text-muted-foreground")}>
+              {connection.label} · {locationLabel(connection.location)}
+            </span>
+          </SettingsRow>
+        )}
+        <TestRecording ready={Boolean(current)} />
+      </SettingsCard>
+    </SettingsPage>
   );
 }

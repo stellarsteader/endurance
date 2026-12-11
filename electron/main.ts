@@ -9,6 +9,7 @@ import { registerModelSettingsIPC } from "./model-settings-ipc";
 import { attachWorkspace, registerWorkspaceIPC } from "./workspace-ipc";
 import { recordCancel, recordEvent, recordStart, registerHistoryIPC } from "./history-ipc";
 import { registerConnectionsIPC, resolveConnection } from "./connections-ipc";
+import { InsecureAddressError } from "../src/lib/connections";
 import { answerAttachment, registerAttachmentsIPC } from "./attachments-ipc";
 import { registerHfTokenIPC } from "./hf-token";
 import { registerFileUndoIPC, routeFileUndo } from "./file-undo-ipc";
@@ -17,6 +18,7 @@ import { configureIdentity } from "./identity";
 import { registerExportIPC } from "./export-ipc";
 import { registerTerminalIPC, stopTerminals, terminalsRunning } from "./terminal-ipc";
 import { registerUpdatesIPC } from "./updates-ipc";
+import { registerStorageIPC } from "./storage-ipc";
 import type { ChatEvent, ChatNotice, CompactEvent, CompactResult, TitleEvent } from "../src/lib/desktop";
 import { IMAGE_SIDE } from "../src/lib/attachments";
 import type { AttachmentAsk } from "../src/harness/attachments";
@@ -132,14 +134,18 @@ function resolveRuntime(request: Record<string, unknown>) {
   const resolved = resolveConnection(connectionId);
   if (!resolved) throw new Error("This model's server is no longer listed. Choose another model.");
   Object.assign(request, { connectionId, runtime: resolved.runtime, connection: resolved.value, location: resolved.location, host: resolved.host });
-  // The model that reads scanned pages is named the same way; one no longer listed is dropped, and chats go on without it.
-  // One at a plain http:// address to another computer throws the HTTPS refusal like the chat's own server,
-  // so pages are not skipped without a word.
-  const reader = request.reader as Record<string, unknown> | undefined;
-  if (reader && typeof reader === "object") {
-    const found = typeof reader.connectionId === "string" && typeof reader.runtimeModelId === "string" ? resolveConnection(reader.connectionId) : undefined;
-    if (found) Object.assign(reader, { runtime: found.runtime, connection: found.value });
-    else delete request.reader;
+  // Optional feature targets use the same saved connection lookup.
+  // An unavailable summary target falls back to the chat model. A refused reader reports the error.
+  for (const key of ["reader", "summaryModel"]) {
+    const target = request[key] as Record<string, unknown> | undefined;
+    delete request[key];
+    if (!target || typeof target !== "object" || typeof target.connectionId !== "string" || typeof target.runtimeModelId !== "string") continue;
+    try {
+      const found = resolveConnection(target.connectionId);
+      if (found) request[key] = { ...target, runtime: found.runtime, connection: found.value };
+    } catch (error) {
+      if (key !== "summaryModel" || !(error instanceof InsecureAddressError)) throw error;
+    }
   }
 }
 async function openWindow() {
@@ -214,7 +220,7 @@ else {
     ]));
     // Development runs inside the stock Electron.app, whose bundle carries Electron's icon. Packaged builds get
     // resources/icons/icon.icns from electron-builder instead.
-    if (!app.isPackaged) app.dock?.setIcon(resolve(import.meta.dirname, "../../resources/icons/icon.png"));
+    if (!app.isPackaged) app.dock?.setIcon(resolve(import.meta.dirname, "../../resources/icons/icon-dev.png"));
     ipcMain.on("window:terminal-focus", (event, focused: unknown) => {
       trusted(event);
       if (focused === true) focusedTerminals.add(event.sender);
@@ -238,7 +244,7 @@ else {
         engine().postMessage({ id, type: "chat", body: JSON.stringify(request) });
       } catch (error) { clients.delete(id); endBrowserRun(id); throw error; }
     });
-    // /compact for a runtime model: the worker summarizes with the chat's own model and returns the summary.
+    // /compact for a runtime model: the worker writes and returns the summary.
     ipcMain.handle("chat:compact", async (event, body: string) => {
       trusted(event);
       if (typeof body !== "string" || body.length > 32 * 1024 * 1024) throw new Error("Invalid compaction request");
@@ -306,6 +312,7 @@ else {
     registerTerminalIPC(trusted);
     registerBrowserIPC(trusted);
     registerUpdatesIPC(trusted);
+    registerStorageIPC(trusted);
     await openWindow();
     app.on("activate", () => { if (BrowserWindow.getAllWindows().length === 0) void openWindow(); });
   });
