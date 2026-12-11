@@ -13,13 +13,14 @@ import type { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 // @ts-expect-error zip-stream does not ship TypeScript declarations.
 import ZipStream from "zip-stream";
+import { sameApproval, type ApprovalCheckpoint, type ApprovalIdentity } from "../lib/approval-checkpoint";
 import { attachmentId } from "../lib/attachments";
 import { chatJSON } from "../lib/chat-export";
 import type { DeleteChatsResult, HistoryRequest, HistorySession, HistorySettings, RequestStatus, SessionInput } from "../lib/history-api";
 import { MAX_INSTRUCTIONS, type StoredProject } from "../lib/workspace-api";
 import { isApproval, isEffort, type AppUIMessage, type ChatChoice } from "../lib/types";
-import { cleanRules } from "../lib/permissions";
-import { sanitizePolicy } from "../lib/workspace-policy";
+import { bindLegacyRules, cleanRules } from "../lib/permissions";
+import { firstAccessibleRoot, sanitizePolicy } from "../lib/workspace-policy";
 import type { AttachmentFolder } from "./attachment-folder";
 import type { Vault } from "./vault";
 
@@ -31,6 +32,7 @@ const ID = /^[A-Za-z0-9_-]{1,100}$/;
 const ENCRYPTED = 4;
 /** Projects keep their Always allow rules (lib/permissions). */
 const PROJECT_RULES = 5;
+const DURABLE_APPROVALS = 6;
 
 /** Where each encrypted value is stored; a value only opens in the place it was sealed for. */
 export const at = {
@@ -40,6 +42,7 @@ export const at = {
   instructions: (project: string) => `project.instructions/${project}`,
   access: (project: string) => `project.access/${project}`,
   rules: (project: string) => `project.rules/${project}`,
+  approval: (session: string) => `approval.data/${session}`,
   content: (request: string) => `request.content/${request}`,
 };
 
@@ -87,12 +90,13 @@ function withChoice(text: unknown): { choice?: ChatChoice } {
   }
 }
 
-function cleanProject(input: StoredProject): StoredProject {
+function cleanProject(input: StoredProject, previousRoot?: string): StoredProject {
   if (!input || !validId(input.id)) throw new Error("Invalid project ID");
   const name = typeof input.name === "string" ? input.name.trim().slice(0, 200) : "";
   if (!name) throw new Error("Name the project.");
   const access = input.access ? sanitizePolicy(input.access) : undefined;
-  const alwaysAllowed = cleanRules(input.alwaysAllowed);
+  const rules = cleanRules(input.alwaysAllowed);
+  const alwaysAllowed = rules && bindLegacyRules(rules, previousRoot ?? firstAccessibleRoot(access)?.path);
   return {
     id: input.id,
     name,
@@ -312,12 +316,15 @@ export class HistoryStore {
       const columns = this.db.prepare("PRAGMA table_info(project)").all() as { name: string }[];
       if (!columns.some((column) => column.name === "rules")) this.db.exec("ALTER TABLE project ADD COLUMN rules TEXT;");
     }
+    if (version < DURABLE_APPROVALS) {
+      this.db.exec("CREATE TABLE IF NOT EXISTS approval (session_id TEXT PRIMARY KEY, data BLOB NOT NULL);");
+    }
     if (version < ENCRYPTED) {
       this.transaction(() => this.encryptAll(key));
       // The plaintext is gone from the tables; rebuild the file so none is left in free pages or the log.
       this.db.exec("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);");
     }
-    if (version < PROJECT_RULES) this.db.exec(`PRAGMA user_version = ${PROJECT_RULES};`);
+    if (version < DURABLE_APPROVALS) this.db.exec(`PRAGMA user_version = ${DURABLE_APPROVALS};`);
   }
 
   /** Encrypts what an older version stored as text, in one transaction. Values already encrypted are left as they are. */
@@ -333,7 +340,7 @@ export class HistoryStore {
    */
   private rewriteAll(read: (value: unknown, context: string) => string | undefined, to: Vault, renamed?: Map<string, string>, onProgress?: Progress) {
     const count = (table: string) => (this.db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n;
-    const total = ["session", "message", "project", "request"].reduce((sum, table) => sum + count(table), 0);
+    const total = ["session", "message", "project", "request", "approval"].reduce((sum, table) => sum + count(table), 0);
     let done = 0;
     const write = (value: unknown, context: string, change = (text: string) => text) => {
       const text = value === null ? undefined : read(value, context);
@@ -359,6 +366,9 @@ export class HistoryStore {
       write(row.access, at.access(row.id)),
       write(row.rules, at.rules(row.id)),
       row.id,
+    ]);
+    run("SELECT session_id, data FROM approval", "UPDATE approval SET data = ? WHERE session_id = ?", (row) => [
+      write(row.data, at.approval(row.session_id), (text) => renameAttachments(text, renamed)), row.session_id,
     ]);
     run("SELECT id, content FROM request", "UPDATE request SET content = ? WHERE id = ?", (row) => [write(row.content, at.content(row.id)), row.id]);
   }
@@ -422,6 +432,12 @@ export class HistoryStore {
       const model = reply ? (JSON.parse(this.open(reply.data, at.message(id, reply.id))) as StoredMessage & { metadata?: { model?: unknown } }).metadata?.model : undefined;
       return { ...this.sessionOf(row), messageCount: counts.get(id) ?? 0, ...(typeof model === "string" ? { replyModel: model } : {}) };
     });
+  }
+
+  session(id: string) {
+    if (!validId(id)) return;
+    const row = this.db.prepare("SELECT * FROM session WHERE id = ?").get(id) as Record<string, unknown> | undefined;
+    return row && this.sessionOf(row);
   }
 
   /** One chat's messages, in order. */
@@ -537,12 +553,38 @@ export class HistoryStore {
       );
   }
 
+  pendingApproval(chatId: string): ApprovalCheckpoint | undefined {
+    if (!validId(chatId)) return;
+    const row = this.db.prepare("SELECT data FROM approval WHERE session_id = ?").get(chatId) as { data: unknown } | undefined;
+    return row ? JSON.parse(this.open(row.data, at.approval(chatId))) as ApprovalCheckpoint : undefined;
+  }
+
+  saveApproval(checkpoint: ApprovalCheckpoint) {
+    if (!validId(checkpoint.chatId)) throw new Error("Invalid chat ID");
+    this.db.prepare("INSERT INTO approval (session_id, data) VALUES (?, ?) ON CONFLICT(session_id) DO UPDATE SET data = excluded.data")
+      .run(checkpoint.chatId, this.seal(JSON.stringify(checkpoint), at.approval(checkpoint.chatId)));
+  }
+
+  replaceApproval(expected: ApprovalIdentity, checkpoint?: ApprovalCheckpoint) {
+    return this.transaction(() => {
+      if (!sameApproval(this.pendingApproval(expected.chatId), expected)) return false;
+      if (checkpoint) this.saveApproval(checkpoint);
+      else this.discardApproval(expected.chatId);
+      return true;
+    });
+  }
+
+  discardApproval(chatId: string) {
+    if (validId(chatId)) this.db.prepare("DELETE FROM approval WHERE session_id = ?").run(chatId);
+  }
+
   /** Deleting a chat also deletes its request records, as in the original project lifecycle. */
   deleteSession(id: string, browserIds: string[] = []) {
     if (!validId(id)) throw new Error("Invalid chat ID");
     this.transaction(() => {
       this.db.prepare("DELETE FROM session WHERE id = ?").run(id);
       this.db.prepare("DELETE FROM request WHERE session_id = ?").run(id);
+      this.discardApproval(id);
       this.markBrowserCleanup(browserIds);
     });
     this.written.delete(id);
@@ -551,6 +593,7 @@ export class HistoryStore {
   deleteAllChats(folder: Pick<AttachmentFolder, "removeUnreferenced">, browserIds: string[] = []): DeleteChatsResult & { browserIds: string[] } {
     let deleted: string[] = [];
     this.transaction(() => {
+      if (this.db.prepare("SELECT 1 FROM approval LIMIT 1").get()) throw new Error("Stop chats waiting for approval first.");
       const stored = this.db.prepare("SELECT id FROM session UNION SELECT session_id AS id FROM request").all() as { id: string }[];
       deleted = [...new Set([...stored.map(({ id }) => id).filter(validId), ...browserIds])];
       this.markBrowserCleanup(deleted);
@@ -663,6 +706,7 @@ export class HistoryStore {
   listProjects(): StoredProject[] {
     return (this.db.prepare("SELECT * FROM project ORDER BY time_created, id").all() as Record<string, unknown>[]).map((row) => {
       const id = String(row.id);
+      const access = row.access ? sanitizePolicy(JSON.parse(this.open(row.access, at.access(id)))) : undefined;
       return {
         id,
         name: this.open(row.name, at.name(id)),
@@ -671,8 +715,8 @@ export class HistoryStore {
         ...(row.pinned ? { pinned: true } : {}),
         ...(row.collapsed ? { collapsed: true } : {}),
         ...(row.instructions ? { instructions: this.open(row.instructions, at.instructions(id)) } : {}),
-        ...(row.access ? { access: sanitizePolicy(JSON.parse(this.open(row.access, at.access(id)))) } : {}),
-        ...(row.rules ? { alwaysAllowed: cleanRules(JSON.parse(this.open(row.rules, at.rules(id)))) } : {}),
+        ...(access ? { access } : {}),
+        ...(row.rules ? { alwaysAllowed: bindLegacyRules(cleanRules(JSON.parse(this.open(row.rules, at.rules(id)))) ?? [], firstAccessibleRoot(access)?.path) } : {}),
       };
     });
   }
@@ -682,7 +726,7 @@ export class HistoryStore {
   }
 
   saveProject(input: StoredProject): StoredProject {
-    const project = cleanProject(input);
+    const project = cleanProject(input, firstAccessibleRoot(this.project(input?.id)?.access)?.path);
     this.transaction(() => {
       this.upsertProject(project);
       this.markProjectsImported();

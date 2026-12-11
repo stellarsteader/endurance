@@ -37,6 +37,8 @@ const matching = (policy: WorkspacePolicy, target: string) => [
   ...policy.rules.filter((rule) => within(rule.path, target)),
 ];
 
+export const firstAccessibleRoot = (policy?: WorkspacePolicy) => policy?.folders.find((folder) => folder.access !== "none");
+
 export function rootOf(policy: WorkspacePolicy, target: string) {
   return policy.folders.find((folder) => within(folder.path, target));
 }

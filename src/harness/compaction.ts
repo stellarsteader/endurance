@@ -382,10 +382,17 @@ const answersIn = (steps: Message[]) =>
     )
   );
 
+const isStepsSummary = (part: Message["content"][number]) => part.type === "text" && part.text.startsWith(STEPS_NOTE);
+
+export function stepsSummaryText(message?: Message) {
+  const part = message?.content.find(isStepsSummary);
+  return part?.type === "text" ? part.text : undefined;
+}
+
 /** The summary note and the message it was taken out of, when the request's last user message carries one. */
 function stepsNoteOf(message: Message | undefined) {
   if (message?.role !== "user") return undefined;
-  const index = message.content.findIndex((part) => part.type === "text" && part.text.startsWith(STEPS_NOTE));
+  const index = message.content.findIndex(isStepsSummary);
   if (index < 0) return undefined;
   const part = message.content[index];
   const text = part.type === "text" ? part.text.slice(STEPS_NOTE.length).replace(/^ Summary:\n/, "").replace(STEPS_END, "") : "";

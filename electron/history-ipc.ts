@@ -12,6 +12,7 @@ import { EOL } from "node:os";
 import { join } from "node:path";
 import { Worker } from "node:worker_threads";
 import { HistoryStore } from "../src/history/store";
+import { reconcileApproval } from "../src/lib/approval-checkpoint";
 import { sitesIn } from "../src/browser/policy";
 import { keyOf, parseRecoveryKey } from "../src/history/vault";
 import type { ChatEvent } from "../src/lib/desktop";
@@ -241,14 +242,15 @@ export function recordCancel(id: string) {
   recordEvent({ id, type: "error", message: "Cancelled" });
 }
 
-export function registerHistoryIPC(trusted: (event: IpcMainInvokeEvent | IpcMainEvent) => void, idle: () => void) {
+export function registerHistoryIPC(trusted: (event: IpcMainInvokeEvent | IpcMainEvent) => void, idle: () => void, deletedChat: (id: string) => void) {
   ipcMain.handle("history:sessions", (event) => {
     trusted(event);
     return history("listSessions");
   });
   ipcMain.handle("history:messages", async (event, id: string) => {
     trusted(event);
-    const messages = await history("messages", id);
+    const [saved, checkpoint] = await Promise.all([history("messages", id), history("pendingApproval", id)]);
+    const messages = reconcileApproval(saved, checkpoint);
     if (validBrowserChat(id)) setBrowserLocalGrants(id, sitesIn(messages, true));
     return messages;
   });
@@ -260,6 +262,7 @@ export function registerHistoryIPC(trusted: (event: IpcMainInvokeEvent | IpcMain
     trusted(event);
     const ids = browserCleanupIds(browserIds);
     await history("deleteSession", id, ids);
+    deletedChat(id);
     await acknowledgeBrowserCleanup(await removeBrowserProfiles(ids, event.sender));
   });
   ipcMain.handle("history:delete-all", async (event, ids: unknown) => {
@@ -272,6 +275,7 @@ export function registerHistoryIPC(trusted: (event: IpcMainInvokeEvent | IpcMain
       throw new Error("Stop running chats first.");
     }
     const { browserIds: deleted, ...result } = await send("deleteAllChats", browserIds);
+    for (const id of deleted) deletedChat(id);
     await acknowledgeBrowserCleanup(await removeBrowserProfiles(deleted, event.sender));
     return result;
   });

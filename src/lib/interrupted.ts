@@ -2,6 +2,7 @@
  * A reply that ended without finishing, and the steps whose outcome nobody saw. Pure functions
  * over the saved message, so a reply stopped a moment ago and one found after the app restarted read the same.
  */
+import { isApprovalPart } from "./approval-checkpoint";
 import { abilitiesOf } from "../model-server/abilities";
 import type { RuntimeId } from "./models";
 import { isToolPart, toolNameOf } from "./derive";
@@ -17,15 +18,10 @@ export interface Interruption {
   unknown: string[];
 }
 
-/** The worker keeps a paused run this long (agent.ts PAUSE_MS); an approval older than that has nothing to resume. */
-export const PAUSE_MS = 30 * 60_000;
-/** The worker's paused runs live only as long as the app; approvals asked before this start are gone. */
-const APP_STARTED = Date.now();
-
-/** An approval card that can no longer be answered: asked before this app started, or longer ago than the worker waits. */
-export function approvalExpired(message: AppUIMessage, now = Date.now()) {
-  const asked = (message.metadata?.createdAt ?? 0) + (message.metadata?.durationMs ?? 0);
-  return asked < APP_STARTED || now - asked > PAUSE_MS;
+/** Legacy cards have no checkpoint and cannot resume. */
+export function approvalExpired(message: AppUIMessage) {
+  return message.parts.some((part) => isApprovalPart(part) && part.state === "approval-requested" &&
+    !message.parts.some((marker) => marker.type === "data-approval-pending" && marker.data.toolCallId === part.toolCallId));
 }
 
 const waitsOnApproval = (message: AppUIMessage) => message.parts.some((part) => isToolPart(part) && part.state === "approval-requested");
@@ -56,11 +52,11 @@ function unknownSteps(message: AppUIMessage) {
  * its duration (the worker's finish event); a reply paused on approval also does, and is interrupted only once that
  * approval has expired.
  */
-export function interruptionOf(message: AppUIMessage, live: boolean, now = Date.now()): Interruption | undefined {
+export function interruptionOf(message: AppUIMessage, live: boolean): Interruption | undefined {
   if (live || message.role !== "assistant") return undefined;
   const marked = message.metadata?.interrupted;
   if (message.metadata?.durationMs !== undefined && !marked) {
-    if (!waitsOnApproval(message) || !approvalExpired(message, now)) return undefined;
+    if (!waitsOnApproval(message) || !approvalExpired(message)) return undefined;
     return { cause: "expired", unknown: unknownSteps(message) };
   }
   return { cause: marked ?? "closed", unknown: unknownSteps(message) };
@@ -73,9 +69,9 @@ export function interruptionNote(interruption: Interruption) {
 }
 
 /** The approval ID of a question from the agent that still waits for an answer, so the composer can answer it. */
-export function waitingQuestion(messages: AppUIMessage[], now = Date.now()) {
+export function waitingQuestion(messages: AppUIMessage[]) {
   const last = messages.at(-1);
-  if (!last || last.role !== "assistant" || approvalExpired(last, now)) return undefined;
+  if (!last || last.role !== "assistant" || approvalExpired(last)) return undefined;
   for (const part of last.parts)
     if (isToolPart(part) && toolNameOf(part) === "user_question" && part.state === "approval-requested" && "approval" in part && part.approval) return part.approval.id;
   return undefined;
@@ -125,11 +121,11 @@ export function unansweredApprovals(messages: AppUIMessage[]) {
 }
 
 /** The waiting cards of a reply, closed as not run, so no button on them can resume a run that has moved on. */
-export function declineApprovals(message: AppUIMessage): AppUIMessage {
+export function declineApprovals(message: AppUIMessage, reason?: string): AppUIMessage {
   return {
     ...message,
     parts: message.parts.map((part) =>
-      isToolPart(part) && part.state === "approval-requested" ? { ...part, state: "output-denied" as const, approval: { ...part.approval, approved: false as const } } : part
+      isToolPart(part) && part.state === "approval-requested" ? { ...part, state: "output-denied" as const, approval: { ...part.approval, approved: false as const, ...(reason ? { reason } : {}) } } : part
     ),
   };
 }

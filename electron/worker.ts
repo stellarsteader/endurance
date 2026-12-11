@@ -1,10 +1,11 @@
+import type { ApprovalCheckpoint, ApprovalRequest, ApprovalStore } from "../src/lib/approval-checkpoint";
 import { contextModelKey, learnedCalibration, resetCalibration, type ContextTarget } from "../src/harness/context-memory";
 import { clearContextAnchors, invalidateContext } from "../src/harness/context-projection";
 import { browserWorker } from "../src/harness/browser";
 import type { BrowserAnswer } from "../src/browser/bridge";
 import { chatResponse, compactChat } from "../src/harness/chat";
 import { titleChat } from "../src/harness/title";
-import { agentResponse, dismissLiveTodos, editPendingPlan, usesAgent } from "../src/harness/agent";
+import { agentResponse, discardVolatileApproval, dismissLiveTodos, editPendingPlan, usesAgent } from "../src/harness/agent";
 import { resumeResponse } from "../src/harness/resume";
 import { setVisibleChats } from "../src/harness/limit";
 import { stopAllShells } from "../src/harness/shell";
@@ -38,6 +39,27 @@ setAttachmentFiles({
 // Copies of files from before the agent's edits are kept the same way, and undoing those edits runs here.
 const fileUndo = fileUndoWorker((message) => process.parentPort.postMessage(message));
 
+function approvalStore(port: Electron.MessagePortMain): ApprovalStore {
+  const request = <T,>(value: ApprovalRequest) => new Promise<T>((resolve, reject) => {
+    const closed = () => reject(new Error("The approval store closed."));
+    port.once("close", closed);
+    port.once("message", ({ data }) => {
+      port.off("close", closed);
+      if (data.ok) resolve(data.value);
+      else reject(new Error(data.error));
+    });
+    port.postMessage(value);
+  });
+  port.start();
+  return {
+    read: () => request<ApprovalCheckpoint | undefined>({ kind: "read" }),
+    save: (checkpoint) => request<void>({ kind: "save", checkpoint }),
+    consume: (expected) => request<boolean>({ kind: "consume", expected }),
+    replace: (expected, checkpoint) => request<boolean>({ kind: "replace", expected, checkpoint }),
+    discard: () => request<void>({ kind: "discard" }),
+  };
+}
+
 process.on("SIGTERM", () => { stopAllShells(); process.exit(0); });
 
 process.parentPort.on("message", async ({ data, ports }: { ports: Electron.MessagePortMain[]; data: { id: string; type: string; body?: string; ids?: string[]; dismissedTodos?: string[] } | AttachmentAnswer | BrowserAnswer }) => {
@@ -45,7 +67,7 @@ process.parentPort.on("message", async ({ data, ports }: { ports: Electron.Messa
   if (data.type === "attachment") { const answer = data as AttachmentAnswer; asked.get(answer.request)?.(answer); asked.delete(answer.request); return; }
   if (fileUndo.handle(data)) return;
   if (data.type === "edit-plan" && "body" in data) {
-    ports[0]?.postMessage(editPendingPlan(JSON.parse(data.body ?? "{}")));
+    ports[0]?.postMessage(await editPendingPlan(JSON.parse(data.body ?? "{}")));
     return;
   }
   if (data.type === "token-estimate" && "body" in data) {
@@ -69,6 +91,7 @@ process.parentPort.on("message", async ({ data, ports }: { ports: Electron.Messa
   if (data.type === "shutdown") { stopAllShells(); process.exit(0); }
   if (!("id" in data)) return;
   if (data.type === "dismiss-todos") { if (data.body) dismissLiveTodos(data.id, data.body); return; }
+  if (data.type === "stop-approval") { await discardVolatileApproval(data.id); return; }
   if (data.type === "cancel") { active.get(data.id)?.abort(); return; }
   // Voice input: the recording goes to the chosen speech-to-text model (src/harness/transcribe).
   if (data.type === "transcribe" && !active.has(data.id)) {
@@ -112,7 +135,7 @@ process.parentPort.on("message", async ({ data, ports }: { ports: Electron.Messa
       const request = new Request("http://localhost/api/chat", { method: "POST", body: JSON.stringify(body), signal: controller.signal });
       // A chat with no model from a connected runtime is refused by validate(), with what to do.
       // An interrupted text reply goes on in place (src/harness/resume); everything else answers anew.
-      const response = body.resume ? await resumeResponse(request) : usesAgent(body) ? await agentResponse(request, data.dismissedTodos) : await chatResponse(request, data.dismissedTodos);
+      const response = body.resume ? await resumeResponse(request) : usesAgent(body) ? await agentResponse(request, data.dismissedTodos, ports[0] ? approvalStore(ports[0]) : undefined) : await chatResponse(request, data.dismissedTodos);
       send({ id: data.id, type: "headers", status: response.status, headers: Object.fromEntries(response.headers) });
       const reader = response.body?.getReader();
       const decoder = new TextDecoder();
@@ -126,6 +149,6 @@ process.parentPort.on("message", async ({ data, ports }: { ports: Electron.Messa
       send({ id: data.id, type: "done" });
     } catch (error) {
       send({ id: data.id, type: "error", message: controller.signal.aborted ? "Cancelled" : error instanceof Error ? error.message : "Chat failed" });
-    } finally { active.delete(data.id); }
+    } finally { ports[0]?.close(); active.delete(data.id); }
   });
 });

@@ -5,6 +5,7 @@ import { existsSync, promises as fs } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { mentionedSkills, readSkill, scanSkills } from "../src/harness/skills";
+import { allowedBy } from "../src/lib/permissions";
 import { Workspace } from "../src/harness/workspace-tools";
 import { folderName, sanitizePolicy, within, type WorkspacePolicy } from "../src/lib/workspace-policy";
 import type { OllamaStatus, SkillFolder, StoredProject } from "../src/lib/workspace-api";
@@ -137,8 +138,11 @@ export async function attachWorkspace(body: Record<string, unknown>) {
   const policy = await projectPolicy(body.projectId);
   if (policy) body.workspace = policy;
   // What the person wrote for the project; the worker fits it to the model's window (harness/instructions).
-  const instructions = typeof body.projectId === "string" ? (await history("project", body.projectId))?.instructions : undefined;
-  if (instructions) body.projectInstructions = instructions;
+  if (typeof body.projectId === "string") {
+    const project = await history("project", body.projectId);
+    body.allowed = allowedBy(project?.alwaysAllowed ?? []);
+    if (project?.instructions) body.projectInstructions = project.instructions;
+  }
   const messages = Array.isArray(body.messages) ? body.messages : [];
   const last = [...messages].reverse().find((message) => message?.role === "user");
   const text = Array.isArray(last?.parts)

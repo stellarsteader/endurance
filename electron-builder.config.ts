@@ -48,7 +48,7 @@ const config: Configuration = {
     identity: null,
     entitlements: "resources/entitlements.mac.plist",
     entitlementsInherit: "resources/entitlements.mac.plist",
-    extendInfo: { NSMicrophoneUsageDescription: `Record voice messages in ${distribution.name}.` },
+    extendInfo: { NSUserNotificationAlertStyle: "alert", NSMicrophoneUsageDescription: `Record voice messages in ${distribution.name}.` },
   },
   dmg: {
     title: distribution.name,

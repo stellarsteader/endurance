@@ -7,7 +7,7 @@ import { pathToFileURL } from "node:url";
 import { readFileSync, writeFileSync } from "node:fs";
 import { registerModelSettingsIPC } from "./model-settings-ipc";
 import { attachWorkspace, registerWorkspaceIPC } from "./workspace-ipc";
-import { deleteEphemeralBrowser, recordCancel, recordEvent, recordStart, registerHistoryIPC } from "./history-ipc";
+import { deleteEphemeralBrowser, history, recordCancel, recordEvent, recordStart, registerHistoryIPC } from "./history-ipc";
 import { registerConnectionsIPC, resolveConnection } from "./connections-ipc";
 import { InsecureAddressError, validConnectionId } from "../src/lib/connections";
 import { answerAttachment, registerAttachmentsIPC } from "./attachments-ipc";
@@ -22,12 +22,16 @@ import { registerStorageIPC } from "./storage-ipc";
 import type { ChatEvent, ChatNotice, CompactEvent, CompactResult, TitleEvent } from "../src/lib/desktop";
 import type { TextCalibration } from "../src/lib/token-estimate";
 import { IMAGE_SIDE } from "../src/lib/attachments";
+import { approvalNotification, type ApprovalNotificationAnswer } from "../src/lib/approval-notification";
+import { approvalResponse, isApprovalPart, sameApproval, type ApprovalRequest } from "../src/lib/approval-checkpoint";
 import type { AttachmentAsk } from "../src/harness/attachments";
-import { validPlanDraft, type PlanEdit, type PlanProposal } from "../src/lib/plans";
+import { editPlanRevision, planApprovalId, planKey, validPlanDraft, type PlanEdit, type PlanProposal } from "../src/lib/plans";
 
 const identity = configureIdentity(app);
 protocol.registerSchemesAsPrivileged([{ scheme: "endurance", privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true } }]);
 const clients = new Map<string, WebContents>();
+const approvalPorts = new Map<string, Electron.MessagePortMain>();
+const closeApprovalPort = (id: string) => { approvalPorts.get(id)?.close(); approvalPorts.delete(id); };
 const startingTodoDismissals = new Map<string, Set<string>>();
 const focusedTerminals = new WeakSet<WebContents>();
 /** /compact requests waiting for the worker, with the window that asked. */
@@ -38,6 +42,15 @@ let worker: UtilityProcess | undefined;
 /** The chats on screen, as the window last said; a worker started later is told at once. */
 let visibleChats: string[] = [];
 let mainWindow: BrowserWindow | undefined;
+let notificationChat: string | undefined;
+const notificationAnswers = new Map<string, ApprovalNotificationAnswer>();
+const approvalNotices = new Map<string, Notification>();
+function closeApprovalNotice(chatId: string) {
+  const notice = approvalNotices.get(chatId);
+  approvalNotices.delete(chatId);
+  notice?.close();
+  notificationAnswers.delete(chatId);
+}
 const devURL = process.env.ELECTRON_RENDERER_URL;
 
 function trusted(event: IpcMainInvokeEvent | IpcMainEvent) {
@@ -75,7 +88,7 @@ function engine() {
     recordEvent(event);
     const owner = clients.get(event.id);
     if (owner && !owner.isDestroyed()) owner.send("chat:event", event);
-    if (event.type === "done" || event.type === "error") { clients.delete(event.id); endBrowserRun(event.id); }
+    if (event.type === "done" || event.type === "error") { clients.delete(event.id); closeApprovalPort(event.id); endBrowserRun(event.id); }
   });
   child.once("exit", () => {
     worker = undefined;
@@ -85,6 +98,7 @@ function engine() {
       if (!owner.isDestroyed()) owner.send("chat:event", { id, type: "error", message });
     }
     clients.clear();
+    for (const id of approvalPorts.keys()) closeApprovalPort(id);
     closeBrowserRuns();
     for (const compaction of compactions.values()) compaction.reject(new Error("The local chat process stopped. Try /compact again."));
     compactions.clear();
@@ -120,8 +134,35 @@ function prepareImages(request: Record<string, unknown>) {
       part.mediaType = png ? "image/png" : "image/jpeg";
     }
 }
+function approvalPort(id: string, chatId: string) {
+  const { port1, port2 } = new MessageChannelMain();
+  approvalPorts.set(id, port1);
+  port1.on("message", async ({ data }: { data: ApprovalRequest }) => {
+    try {
+      let value: unknown;
+      if (data.kind === "read") value = await history("pendingApproval", chatId);
+      else if (data.kind === "discard") await history("discardApproval", chatId);
+      else if (data.kind === "save" && data.checkpoint.chatId === chatId && clients.has(id)) {
+        await history("saveApproval", data.checkpoint);
+        if (!clients.has(id)) await history("replaceApproval", data.checkpoint);
+      } else if (("expected" in data) && data.expected.chatId === chatId && (!data.checkpoint || data.checkpoint.chatId === chatId))
+        value = await history("replaceApproval", data.expected, data.checkpoint);
+      else throw new Error("This approval does not belong to the chat.");
+      if (data.kind === "consume" && value === true) {
+        closeApprovalNotice(chatId);
+        const next = notificationAnswers.keys().next().value;
+        if (next) clients.get(id)?.send("chat:open", next);
+      }
+      port1.postMessage({ ok: true, value });
+    } catch (error) {
+      port1.postMessage({ ok: false, error: error instanceof Error ? error.message : "Could not save the approval." });
+    }
+  });
+  port1.start();
+  return port2;
+}
 function cancelOwned(owner: WebContents) {
-  for (const [id, client] of clients) if (client === owner) { worker?.postMessage({ id, type: "cancel" }); recordCancel(id); clients.delete(id); endBrowserRun(id); }
+  for (const [id, client] of clients) if (client === owner) { worker?.postMessage({ id, type: "cancel" }); recordCancel(id); clients.delete(id); closeApprovalPort(id); endBrowserRun(id); }
   for (const [id, compaction] of compactions)
     if (compaction.owner === owner) { worker?.postMessage({ id, type: "cancel" }); compaction.reject(new Error("Cancelled")); compactions.delete(id); }
   for (const [id, title] of titles)
@@ -151,7 +192,7 @@ function resolveRuntime(request: Record<string, unknown>) {
     }
   }
 }
-async function openWindow() {
+async function openWindow(show = true) {
   let bounds: { width?: number; height?: number; x?: number; y?: number } = {};
   try { bounds = JSON.parse(readFileSync(join(app.getPath("userData"), "window.json"), "utf8")); } catch { /* First launch. */ }
   const window = new BrowserWindow({
@@ -163,7 +204,7 @@ async function openWindow() {
   mainWindow = window;
   watchCloseActive(window.webContents, window.webContents, () => process.platform !== "darwin" && focusedTerminals.has(window.webContents));
   window.on("page-title-updated", (event) => { event.preventDefault(); window.setTitle(identity.name); });
-  window.once("ready-to-show", () => window.show());
+  if (show) window.once("ready-to-show", () => window.show());
   window.on("close", () => {
     if (!window.isMaximized() && !window.isFullScreen()) writeFileSync(join(app.getPath("userData"), "window.json"), JSON.stringify(window.getBounds()));
     cancelOwned(window.webContents);
@@ -184,6 +225,18 @@ async function openWindow() {
   if (devURL) await window.loadURL(devURL);
   else await window.loadURL("endurance://app/index.html");
 }
+async function revealNotificationChat(chatId: string, show: boolean) {
+  notificationChat = chatId;
+  if (!mainWindow || mainWindow.isDestroyed()) await openWindow(show);
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (show) {
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+  }
+  mainWindow.webContents.send("chat:open", chatId);
+}
+
 if (!app.requestSingleInstanceLock()) app.quit();
 else {
   app.on("second-instance", () => { if (mainWindow?.isMinimized()) mainWindow.restore(); mainWindow?.show(); });
@@ -241,15 +294,52 @@ else {
         chatId = typeof request.id === "string" ? request.id : undefined;
         if (chatId) startingTodoDismissals.set(chatId, dismissedTodos);
         // Folder access and skill text come from this process, never from the renderer request.
-        if (request.runtime || request.connectionId) {
-          resolveRuntime(request);
+        const messages = Array.isArray(request.messages) ? request.messages : [];
+        const decision = approvalResponse(messages);
+        const persistent = request.approvalEphemeral === true ? undefined : chatId;
+        const checkpoint = decision && persistent ? await history("pendingApproval", persistent) : undefined;
+        if (checkpoint) {
+          const session = await history("session", checkpoint.chatId);
+          if (session) request.projectId = session.projectId;
+        }
+        delete request.approvalUnavailable;
+        if (request.runtime || request.connectionId || decision) {
+          try {
+            resolveRuntime(request);
+          } catch (error) {
+            if (!decision) throw error;
+            request.approvalUnavailable = true;
+          }
           await attachWorkspace(request);
           prepareImages(request);
-          recordStart(id, request);
+          if (!request.approvalUnavailable) recordStart(id, request);
         }
-        bindBrowserRun(id, event.sender, request);
-        engine().postMessage({ id, type: "chat", body: JSON.stringify(request), dismissedTodos: [...dismissedTodos] });
-      } catch (error) { clients.delete(id); endBrowserRun(id); throw error; }
+        const last = messages.at(-1);
+        if (last && decision && persistent) {
+          const trustedDecision = sameApproval(checkpoint, { ...decision, chatId: persistent });
+          const browserRequest = { ...request, browserAvailable: false, messages: [...messages.slice(0, -1), {
+            ...last, parts: last.parts.flatMap((part: Parameters<typeof isApprovalPart>[0]) => {
+              if (!isApprovalPart(part) || part.toolCallId !== decision.toolCallId) return [part];
+              return checkpoint && trustedDecision && !request.approvalUnavailable ? [{ ...part, input: checkpoint.input }] : [];
+            }),
+          }] };
+          bindBrowserRun(id, event.sender, browserRequest);
+          request.browserAvailable = browserRequest.browserAvailable;
+        } else {
+          bindBrowserRun(id, event.sender, request);
+        }
+        const ports = persistent ? [approvalPort(id, persistent)] : [];
+        if (persistent && !decision) {
+          await history("discardApproval", persistent).catch(() => {});
+          closeApprovalNotice(persistent);
+        }
+        if (clients.get(id) !== event.sender) {
+          closeApprovalPort(id);
+          endBrowserRun(id);
+          return;
+        }
+        engine().postMessage({ id, type: "chat", body: JSON.stringify(request), dismissedTodos: [...dismissedTodos] }, ports);
+      } catch (error) { clients.delete(id); closeApprovalPort(id); endBrowserRun(id); throw error; }
       finally {
         if (chatId && startingTodoDismissals.get(chatId) === dismissedTodos) startingTodoDismissals.delete(chatId);
       }
@@ -288,24 +378,62 @@ else {
       return result;
     });
     // Notifications only while the window is in the background; in front, the chat itself shows what happened.
+    ipcMain.handle("chat:notification-chat", (event) => {
+      trusted(event);
+      const chatId = notificationChat ?? notificationAnswers.keys().next().value;
+      notificationChat = undefined;
+      return chatId;
+    });
+    ipcMain.handle("chat:notification-answer", async (event, chatId: string) => {
+      trusted(event);
+      const answer = notificationAnswers.get(chatId);
+      if (!answer) return;
+      notificationAnswers.delete(chatId);
+      const current = await history("pendingApproval", chatId);
+      if (current?.approvalId === answer.approvalId) return answer;
+    });
     ipcMain.on("chat:notify", (event, notice: ChatNotice) => {
       trusted(event);
-      if (!Notification.isSupported() || !mainWindow || mainWindow.isDestroyed() || mainWindow.isFocused()) return;
+      if (!Notification.isSupported() || (mainWindow && !mainWindow.isDestroyed() && mainWindow.isFocused())) return;
       if (typeof notice?.chatId !== "string" || typeof notice.title !== "string" || typeof notice.body !== "string") return;
-      const shown = new Notification({ title: notice.title.slice(0, 120), body: notice.body.slice(0, 200), silent: notice.sound !== true });
-      shown.on("click", () => {
-        if (!mainWindow || mainWindow.isDestroyed()) return;
-        if (mainWindow.isMinimized()) mainWindow.restore();
-        mainWindow.show();
-        mainWindow.focus();
-        mainWindow.webContents.send("chat:open", notice.chatId);
-      });
-      shown.show();
+      void (async () => {
+        const checkpoint = notice.approvalId && process.platform === "darwin" ? await history("pendingApproval", notice.chatId) : undefined;
+        if (notice.approvalId && checkpoint && checkpoint.approvalId !== notice.approvalId) return;
+        const preview = notice.approvalId && process.platform === "darwin"
+          ? approvalNotification(checkpoint, notice.body.slice(0, 200), app.isPackaged)
+          : { title: notice.title.slice(0, 120), body: notice.body.slice(0, 200), actions: [] };
+        const shown = new Notification({
+          title: preview.title, body: preview.body, silent: notice.sound !== true,
+          ...(preview.actions.length ? { actions: preview.actions.map((text) => ({ type: "button" as const, text })) } : {}),
+        });
+        shown.on("click", () => { void revealNotificationChat(notice.chatId, true); });
+        if (notice.title === "Action required") {
+          closeApprovalNotice(notice.chatId);
+          approvalNotices.set(notice.chatId, shown);
+          const forget = () => { if (approvalNotices.get(notice.chatId) === shown) approvalNotices.delete(notice.chatId); };
+          shown.once("close", forget);
+          shown.once("failed", forget);
+        }
+        if (checkpoint && preview.actions.length) {
+          let answered = false;
+          shown.on("action", ({ actionIndex: index }) => {
+            if (answered || !preview.actions[index]) return;
+            answered = true;
+            void (async () => {
+              const current = await history("pendingApproval", notice.chatId);
+              if (current?.approvalId !== checkpoint.approvalId || notificationAnswers.has(notice.chatId)) return;
+              notificationAnswers.set(notice.chatId, { approvalId: current.approvalId, approved: index === 0 });
+              await revealNotificationChat(notice.chatId, false);
+            })().catch(() => {});
+          });
+        }
+        shown.show();
+      })().catch(() => {});
     });
     ipcMain.on("chat:cancel", (event, id: string) => {
       trusted(event);
       if (clients.get(id) !== event.sender) return;
-      worker?.postMessage({ id, type: "cancel" }); recordCancel(id); clients.delete(id); endBrowserRun(id);
+      worker?.postMessage({ id, type: "cancel" }); recordCancel(id); clients.delete(id); closeApprovalPort(id); endBrowserRun(id);
     });
     ipcMain.on("chat:dismiss-todos", (event, chatId: unknown, listId: unknown) => {
       trusted(event);
@@ -314,11 +442,28 @@ else {
       if (starting) starting.add(listId);
       else worker?.postMessage({ type: "dismiss-todos", id: chatId, body: listId });
     });
+    ipcMain.handle("chat:stop-approval", async (event, chatId: string, ephemeral?: boolean) => {
+      trusted(event);
+      if (!ephemeral) await history("discardApproval", chatId);
+      closeApprovalNotice(chatId);
+      worker?.postMessage({ type: "stop-approval", id: chatId });
+    });
     ipcMain.handle("chat:edit-plan", async (event, edit: PlanEdit) => {
       trusted(event);
       const target = worker;
-      if (!target || !edit || typeof edit.chatId !== "string" || typeof edit.toolCallId !== "string" ||
+      if (!edit || typeof edit.chatId !== "string" || typeof edit.toolCallId !== "string" ||
           typeof edit.planId !== "string" || !Number.isSafeInteger(edit.revision) || !validPlanDraft(edit.draft)) return;
+      const waiting = await history("pendingApproval", edit.chatId);
+      if (waiting) {
+        if (!waiting.plan || waiting.toolCallId !== edit.toolCallId || planKey(waiting.plan) !== planKey(edit)) return;
+        const plan = editPlanRevision(waiting.plan, edit.draft);
+        if (plan && await history("replaceApproval", waiting, { ...waiting, input: plan, plan, approvalId: planApprovalId(plan) })) {
+          closeApprovalNotice(edit.chatId);
+          return plan;
+        }
+        return;
+      }
+      if (!target) return;
       const { port1, port2 } = new MessageChannelMain();
       try {
         return await new Promise<PlanProposal | undefined>((resolve) => {
@@ -358,6 +503,9 @@ else {
     registerWorkspaceIPC(trusted, () => resolveConnection("ollama")?.value);
     registerHistoryIPC(trusted, () => {
       if (clients.size || compactions.size) throw new Error("Stop active replies before changing the key.");
+    }, (id) => {
+      closeApprovalNotice(id);
+      worker?.postMessage({ type: "stop-approval", id });
     });
     registerAttachmentsIPC(trusted);
     registerFileUndoIPC(trusted, engine);
@@ -369,7 +517,7 @@ else {
     registerUpdatesIPC(trusted);
     registerStorageIPC(trusted);
     await openWindow();
-    app.on("activate", () => { if (BrowserWindow.getAllWindows().length === 0) void openWindow(); });
+    app.on("activate", () => { if (!mainWindow || mainWindow.isDestroyed()) void openWindow(); else mainWindow.show(); });
   });
   // Quitting asks the worker to end its running commands first (they are detached and would outlive it), then ends it.
   // The terminal process ends the person's shells at the same time (terminal-ipc).

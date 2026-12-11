@@ -3,6 +3,7 @@
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
+import { CANNOT_RESUME } from "@/lib/approval-checkpoint";
 import { moveId } from "@/lib/ordering";
 import {
   MAX_PLAN_STEPS, PLAN_DETAIL_LENGTH, PLAN_TITLE_LENGTH, isPlanCard, planContent, planOfCard, replacePlanCard,
@@ -50,7 +51,7 @@ export function PlanCard({ part, expired }: { part: PlanPart; expired: boolean }
       setSaving(false);
     }
   };
-  const outcome = part.state === "output-available" ? "Approved"
+  const outcome = approval?.reason === "Stopped" ? "Stopped" : part.errorText === CANNOT_RESUME ? "Cannot continue" : part.state === "output-available" ? "Approved"
     : part.state === "output-denied" || approval?.approved === false ? approval?.reason && approval.reason !== "cancel" ? "Changes requested" : "Cancelled"
     : part.state === "output-error" || (expired && part.state === "approval-requested") ? "Expired"
     : undefined;
@@ -63,6 +64,7 @@ export function PlanCard({ part, expired }: { part: PlanPart; expired: boolean }
         </div>
         {outcome && <span className="text-[12px] text-muted-foreground">{outcome}</span>}
       </div>
+      {part.errorText && <p className="mb-2 text-[12px] text-destructive">{part.errorText}</p>}
       {plan.author === "user" && <p className="mb-2 text-[12px] text-muted-foreground">You edited this plan.</p>}
       {asking && mode === "edit" ? (
         <PlanEditor

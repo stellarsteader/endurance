@@ -136,16 +136,21 @@ function useCloseActive() {
 
 /** A clicked notification opens the chat it was about (Settings → General). */
 function NotificationOpener() {
-  const { selectThread, setSettingsSection, setLibrarySection } = useStore();
-  useEffect(
-    () =>
-      window.endurance?.onOpenChat((chatId) => {
-        setSettingsSection(null);
-        setLibrarySection(null);
-        selectThread(chatId);
-      }),
-    [selectThread, setSettingsSection, setLibrarySection]
-  );
+  const { threads, selectThread, setSettingsSection, setLibrarySection } = useStore();
+  const [target, setTarget] = useState<string>();
+  useEffect(() => {
+    const desktop = window.endurance;
+    void desktop?.notificationChat().then((id) => { if (id) setTarget(id); }).catch(() => {});
+    return desktop?.onOpenChat(setTarget);
+  }, []);
+  useEffect(() => {
+    if (!target || !threads.some((thread) => thread.id === target)) return;
+    setSettingsSection(null);
+    setLibrarySection(null);
+    selectThread(target);
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    setTarget(undefined);
+  }, [target, threads, selectThread, setSettingsSection, setLibrarySection]);
   return null;
 }
 

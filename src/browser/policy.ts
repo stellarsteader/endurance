@@ -16,7 +16,7 @@ export function sitesIn(messages: AppUIMessage[], local = false) {
   for (const message of messages)
     if (message?.role === "assistant" && Array.isArray(message.parts))
       for (const part of message.parts)
-        if (part?.type === "dynamic-tool" && (part.toolName === "fetch_access" || part.toolName === "browser_access") && "approval" in part && part.approval?.approved) {
+        if (part?.type === "dynamic-tool" && (part.toolName === "fetch_access" || part.toolName === "browser_access") && part.state !== "output-error" && "approval" in part && part.approval?.approved && part.approval.reason !== "once") {
           const input = part.input as { host?: unknown; local?: boolean } | undefined;
           if (typeof input?.host === "string" && input.host && Boolean(input.local) === local) sites.add(input.host);
         }
@@ -87,7 +87,7 @@ export function browserAddress(value: string, main = true) {
   try {
     const url = new URL(value);
     if (/^https?:$/.test(url.protocol) && !url.username && !url.password) return url.href;
-  } catch {}
+  } catch { /* An invalid URL has no origin to remember. */ }
   return undefined;
 }
 

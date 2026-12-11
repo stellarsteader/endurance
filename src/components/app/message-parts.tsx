@@ -18,6 +18,7 @@ import { Sources, SourcesContent, SourcesTrigger } from "@/components/ai-element
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { APPROVAL_EXPIRED, CANNOT_RESUME, pendingApprovalOf } from "@/lib/approval-checkpoint";
 import { commandKeys, commandKeysApply } from "@/lib/command-key";
 import { isToolPart, settleSubagent, toolNameOf, type ToolPartLike } from "@/lib/derive";
 import { todoListId } from "@/lib/todos";
@@ -778,16 +779,19 @@ function QuestionCard({ part, expired }: { part: ToolPartLike; expired: boolean 
   const multiple = Boolean(asked.multiple);
   const [picked, setPicked] = useState<string[]>([]);
   const approval = "approval" in part ? part.approval : undefined;
-  const asking = part.state === "approval-requested" && !expired;
+  const asking = part.state === "approval-requested" && !expired && pendingApprovalOf(chat.messages)?.part.toolCallId === part.toolCallId;
   const [choice, setChoice] = useState<string>();
   const [own, setOwn] = useState("");
   const output = part.state === "output-available" ? (part.output as { answer?: string; skipped?: boolean } | undefined) : undefined;
-  const given = output?.answer ?? (approval?.approved ? approval.reason : undefined);
+  const given = output?.answer ?? (part.state !== "output-error" && approval?.approved ? approval.reason : undefined);
   // Skipped with its button, or passed over by a message sent instead (chat-session declines it).
   const skipped = output?.skipped || approval?.approved === false || part.state === "output-denied";
   const answer = multiple ? [...options.filter((option) => picked.includes(option)), own.trim()].filter(Boolean).join("\n") : own.trim() || choice;
   const respond = (approved: boolean, reason?: string) => approval && chat.addToolApprovalResponse({ id: approval.id, approved, reason });
-  const status = given ? undefined : skipped ? "Skipped" : expired && part.state === "approval-requested" ? "Expired" : undefined;
+  const status = part.errorText === CANNOT_RESUME ? "Cannot continue"
+    : part.errorText === APPROVAL_EXPIRED || (expired && part.state === "approval-requested") ? "Expired"
+    : approval?.reason === "Stopped" ? "Stopped"
+    : given ? undefined : skipped ? "Skipped" : undefined;
   return (
     <div className="rounded-[12px] border bg-card p-4" role="group" aria-label="Question from the agent">
       <div className="mb-1 flex items-center justify-between gap-3">
@@ -797,6 +801,7 @@ function QuestionCard({ part, expired }: { part: ToolPartLike; expired: boolean 
         {status && <span className="text-[12px] text-muted-foreground">{status}</span>}
       </div>
       <div className="text-[15px] leading-[1.45]">{asked.question}</div>
+      {part.errorText && <p className="mt-2 text-[12px] text-destructive">{part.errorText}</p>}
       {given ? (
         <ul className="mt-3 flex flex-col gap-1 text-[13px] leading-[1.4]">
           {given.split("\n").map((line, index) => (
@@ -954,8 +959,8 @@ function ToolBlock({ part, live, expired }: { part: ToolPartLike; live: boolean;
   const elsewhere = location === "private" || location === "public";
   const name = toolNameOf(part);
   const approval = "approval" in part ? part.approval : undefined;
-  const asking = part.state === "approval-requested" && !expired;
-  const [open, setOpen] = useState(asking);
+  const asking = part.state === "approval-requested" && !expired && pendingApprovalOf(chat.messages)?.part.toolCallId === part.toolCallId;
+  const [open, setOpen] = useState(asking || part.state === "output-error");
   // A card that starts asking for approval opens; adjusted while rendering rather than in an effect.
   const [wasAsking, setWasAsking] = useState(asking);
   if (asking !== wasAsking) {
@@ -982,12 +987,12 @@ function ToolBlock({ part, live, expired }: { part: ToolPartLike; live: boolean;
   const keys = name === "run_shell" && commandKeysApply(platform) ? commandKeys((part.input as { command?: string } | undefined)?.command ?? "") : [];
   // Always allow holds for the chat's project, or for the chat alone when it has none, such as a side chat.
   const scope = thread.projectId ? "project" : "chat";
-  const respond = (approved: boolean, always = false) => {
+  const respond = (approved: boolean, always = false, once = false) => {
     if (!approval) return;
     // "always" lets the local agent skip asking again: in every chat of the project, or in this chat when it has none
     // (lib/permissions, recorded when the answer is sent).
-    chat.addToolApprovalResponse({ id: approval.id, approved, reason: approved ? (always ? "always" : undefined) : "User denied" });
-    if (always) toast.success(`${web ? "Web access" : keys.length === 1 ? keys[0] : "Commands"} allowed in this ${scope}`);
+    chat.addToolApprovalResponse({ id: approval.id, approved, reason: approved ? (always ? "always" : once ? "once" : undefined) : "User denied" });
+    if (always) toast.success(`${web ? "Web access" : keys.length === 1 ? keys[0] : "Commands"} allowed in this ${web || !thread.projectId ? scope : "folder"}`);
   };
 
   if (name === "run_tests" && part.state === "output-available") {
@@ -1006,10 +1011,11 @@ function ToolBlock({ part, live, expired }: { part: ToolPartLike; live: boolean;
     );
   }
 
-  const shell = name === "run_shell" ? (part.input as { command?: string; cwd?: string; network?: boolean; untrusted?: string[] } | undefined) : undefined;
+  const shell = name === "run_shell" ? (part.input as { command?: string; cwd?: string; folderName?: string; network?: boolean; untrusted?: string[] } | undefined) : undefined;
   // Parts of the command that came from a file or page the agent read (harness/untrusted), asked about in every mode.
   const untrusted = Array.isArray(shell?.untrusted) ? shell.untrusted.filter((item): item is string => typeof item === "string") : [];
   const command = shell?.command;
+  const canRemember = keys.length > 0 && !shell?.network && !untrusted.length && (!thread.projectId || Boolean(shell?.folderName));
   const ran = name === "run_shell" && part.state === "output-available" ? (part.output as ShellOutput) : undefined;
   const readText = name === "read_file" ? textOf(part.output, "content") : null;
   const searchFiles = name === "grep" ? filesOf(part.output) : null;
@@ -1036,7 +1042,11 @@ function ToolBlock({ part, live, expired }: { part: ToolPartLike; live: boolean;
     title
   );
   const lapsed = expired && part.state === "approval-requested";
-  const detail = denied
+  const detail = approval?.reason === "Stopped" ? "Stopped"
+    : part.errorText === CANNOT_RESUME ? "Cannot continue"
+    : part.errorText === APPROVAL_EXPIRED ? "Expired"
+    : part.state === "output-error" ? "Could not run"
+    : denied
     ? "Denied"
     : shell
       ? shellDetail(ran, asking, unknown, lapsed)
@@ -1107,15 +1117,17 @@ function ToolBlock({ part, live, expired }: { part: ToolPartLike; live: boolean;
             <Button className="h-7 rounded-[6px] text-[12px]" onClick={() => respond(false)} size="sm" variant="outline">
               Deny
             </Button>
-            {(web || (keys.length > 0 && !shell?.network && !untrusted.length)) && (
+            {(web || canRemember) && (
               <Button className="h-7 max-w-full min-w-0 rounded-[6px] text-[12px]" onClick={() => respond(true, true)} size="sm" variant="outline">
-                {web ? `Always allow in this ${scope}` : <AllowKeys keys={keys} scope={scope} />}
+                {web ? `Always allow in this ${scope}` : <AllowKeys keys={keys} scope={thread.projectId ? "folder" : "chat"} />}
               </Button>
             )}
+            {site && <Button className="h-7 rounded-[6px] text-[12px]" onClick={() => respond(true, false, true)} size="sm" variant="outline">Allow once</Button>}
             <Button className="h-7 rounded-[6px] text-[12px]" onClick={() => respond(true)} size="sm">
-              {site ? `Allow ${site.host ?? "site"}` : web ? "Allow once" : "Run once"}
+              {site ? `Allow ${site.host ?? "site"}` : web || sensitive ? "Allow once" : "Run once"}
             </Button>
           </div>
+          {canRemember && thread.projectId && <p className="text-[12px] text-muted-foreground">Always allow applies to {keys.join(", ")} in {shell?.folderName}.</p>}
         </div>
       )}
       {readText && <QuietPre>{readText}</QuietPre>}

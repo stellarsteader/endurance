@@ -252,6 +252,7 @@ export type DataTypes = {
   "todos-closed": TodoClosure;
   "todos-noticed": { listIds: string[] };
   plan: PlanData;
+  "approval-pending": { approvalId: string; toolCallId: string };
   "plan-completed": { planId: string; revision: number };
   commit: CommitData;
   suggestions: { items: string[] };

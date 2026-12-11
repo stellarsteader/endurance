@@ -464,6 +464,15 @@ export class Workspace {
     return this.resolve(raw);
   }
 
+  async shellDirectory(input: string) {
+    const { absolute, resolved, shown } = await this.check(input, "read");
+    if (!(await fs.stat(resolved).catch(() => undefined))?.isDirectory())
+      throw new AccessDenied(`${shown} is no longer an accessible folder.`, shown);
+    const root = rootOf(this.policy, resolved)!;
+    const access: "read" | "write" = accessFor(this.policy, absolute) === "write" && accessFor(this.policy, resolved) === "write" ? "write" : "read";
+    return { cwd: resolved, label: shown, folder: await fs.realpath(root.path), folderName: this.label(root.path), access };
+  }
+
   async uploadPath(input: string) {
     const { resolved, shown } = await this.check(input, "read");
     if (!(await fs.stat(resolved)).isFile()) throw new AccessDenied("Choose a project file to upload.", shown);

@@ -1,3 +1,4 @@
+import type { ApprovalNotificationAnswer } from "./approval-notification";
 import type { RuntimeId } from "./models";
 export type SecretChange<T> = { keep: true } | { replace: T } | { remove: true };
 import type { ModelInfo } from "./models";
@@ -75,6 +76,7 @@ export interface ChatNotice {
   title: string;
   body: string;
   sound: boolean;
+  approvalId?: string;
 }
 /** A sent document read to be shown: its bytes, or why there are none. */
 export type AttachmentRead = { state: "ok"; bytes: Uint8Array } | { state: "missing" } | { state: "too-large"; size: number };
@@ -174,6 +176,7 @@ export interface DesktopAPI {
    */
   undoEdits(chatId: string, projectId: string | undefined, files: FileUndo[]): Promise<UndoResult[]>;
   cancelChat(id: string): void;
+  stopApproval(chatId: string, ephemeral?: boolean): Promise<void>;
   dismissTodos(chatId: string, listId: string): void;
   editPlan(edit: PlanEdit): Promise<PlanProposal | undefined>;
   /** The chats on screen now (the open chat and an open side chat), so their requests go first. */
@@ -196,6 +199,8 @@ export interface DesktopAPI {
   /** Shows a system notification when the window is in the background; nothing when it is in front. */
   notify(notice: ChatNotice): void;
   /** A notification was clicked: the chat it was about should open. */
+  notificationChat(): Promise<string | undefined>;
+  takeApprovalAction(chatId: string): Promise<ApprovalNotificationAnswer | undefined>;
   onOpenChat(listener: (chatId: string) => void): () => void;
   onCloseActive(listener: () => void): () => void;
   setTerminalFocused(focused: boolean): void;

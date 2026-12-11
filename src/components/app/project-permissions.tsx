@@ -2,6 +2,7 @@
 
 import { useStore, type Thread } from "@/lib/store";
 import { decisionsIn, withoutRules, withRules, type AllowRule, type Decision, type Outcome } from "@/lib/permissions";
+import { folderLabels, folderName } from "@/lib/workspace-policy";
 import { ipcMessage } from "@/lib/desktop";
 import type { AppUIMessage } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -85,10 +86,10 @@ function keepFocus(list: HTMLElement | null, index: number | undefined) {
 }
 
 const ruleName = (rule: AllowRule) => (rule.kind === "web" ? "Web access" : rule.key);
-const ruleId = (rule: AllowRule) => (rule.kind === "web" ? "web" : `command:${rule.key}`);
+const ruleId = (rule: AllowRule) => (rule.kind === "web" ? "web" : `command:${rule.folder ?? ""}:${rule.key}`);
 
 /** A project rule: what it allows, the command it was given on, when, and in which chat (`chat`, unless deleted since). */
-function RuleRow({ rule, chat, onRemove }: { rule: AllowRule; chat?: Thread; onRemove: () => void }) {
+function RuleRow({ rule, chat, folder, onRemove }: { rule: AllowRule; chat?: Thread; folder?: string; onRemove: () => void }) {
   const web = rule.kind === "web";
   const Icon = web ? GlobeIcon : TerminalSquareIcon;
   const name = ruleName(rule);
@@ -114,7 +115,9 @@ function RuleRow({ rule, chat, onRemove }: { rule: AllowRule; chat?: Thread; onR
         </div>
         <div className={meta} title={chat ? `Allowed in “${chat.title}”` : undefined}>
           {rule.at > 0 && <span className="shrink-0 tabular-nums">{when(rule.at)}</span>}
-          {rule.at > 0 && chat && <span className="shrink-0">·</span>}
+          {rule.at > 0 && (folder || chat) && <span className="shrink-0">·</span>}
+          {folder && <span className="min-w-0 truncate" title={folder}>{folder}</span>}
+          {folder && chat && <span className="shrink-0">·</span>}
           {chat && <span className={fade}>in {chat.title}</span>}
         </div>
       </div>
@@ -228,6 +231,7 @@ const Empty = ({ children }: { children: string }) => <p className="px-2 py-1.5 
 export function ProjectPermissions({ projectId }: { projectId: string }) {
   const { threads, projects, updateProject } = useStore();
   const project = projects.find((item) => item.id === projectId);
+  const folders = project?.access && folderLabels(project.access);
   const chats = useMemo(() => threads.filter((thread) => thread.projectId === projectId && !thread.temporary), [threads, projectId]);
   const { messagesOf, loading, failed } = useChatMessages(chats);
   const [rulesShown, setRulesShown] = useState(FIRST);
@@ -285,7 +289,7 @@ export function ProjectPermissions({ projectId }: { projectId: string }) {
             </Empty>
           ) : (
             rules.slice(0, rulesShown).map((rule, index) => (
-              <RuleRow chat={rule.chatId ? threads.find((thread) => thread.id === rule.chatId) : undefined} key={ruleId(rule)} onRemove={() => remove([rule], index)} rule={rule} />
+              <RuleRow chat={rule.chatId ? threads.find((thread) => thread.id === rule.chatId) : undefined} folder={rule.kind === "command" && rule.folder ? folders?.get(rule.folder) ?? folderName(rule.folder) : undefined} key={ruleId(rule)} onRemove={() => remove([rule], index)} rule={rule} />
             ))
           )}
         </div>

@@ -20,8 +20,7 @@ const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const WORD = /^[A-Za-z0-9][\w:@+-]*$/;
 /**
  * Programs whose next word is a subcommand, and subcommands that take one more. The key stops after the last of them.
- * The entries are from opencode's table of the same (ARITY in packages/core/src/shell/parse.ts), keeping the tools a
- * project uses without the network; a program not here is remembered one whole command at a time.
+ * OpenCode's shell parser ARITY table (MIT, packages/core/src/shell/parse.ts) supplies the offline tool entries.
  */
 const SUBCOMMANDS = new Set([
   "bazel",
@@ -60,7 +59,7 @@ const READS = new Set(["ls", "pwd", "cat", "head", "tail", "wc", "grep", "file",
 /** Interpreters: their first argument is the code they run (or, for bun and deno, a subcommand). */
 const INTERPRETER = /^(python[\d.]*|node|bun|deno|ruby|perl|php|lua|sh|bash|zsh|dash|ksh|fish|tsx|ts-node)$/;
 /** A script an interpreter runs: a file path, or a plain word. */
-const SCRIPT = /^[\w@+:.\/][\w@+:.\/-]*$/;
+const SCRIPT = /^[\w@+:./][\w@+:./-]*$/;
 const MODULE = /^[A-Za-z_][\w.]*$/;
 /** Programs that run the command after them, and subcommands that do. */
 const RUNS_NEXT = new Set(["npx", "bunx", "pnpx", "uvx"]);

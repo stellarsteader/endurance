@@ -372,6 +372,26 @@ export interface DiscoverySource {
   label: string;
   location?: ServerLocation;
 }
+/** Checks a saved approval's model without loading it or inspecting the other models. */
+export async function runtimeHasModel(runtime: RuntimeId, connection: RuntimeConnection, id: string) {
+  try {
+    const base = endpoint(connection);
+    const ollama = runtime === "ollama";
+    const response = await fetch(runtimeUrl(connection, ollama ? `${Ollama.baseURL(base)}/api/show` : `${base}/models`), {
+      headers: ollama ? { ...headers(connection), "Content-Type": "application/json" } : headers(connection),
+      ...(ollama ? { method: "POST", body: JSON.stringify({ model: id }) } : {}),
+      redirect: "error",
+      signal: AbortSignal.timeout(checkTimeout(connection)),
+    });
+    if (!response.ok) return false;
+    if (ollama) return true;
+    const models = record(await response.json()).data;
+    return Array.isArray(models) && models.some((model) => record(model).id === id);
+  } catch {
+    return false;
+  }
+}
+
 export async function discoverModels(
   runtime: RuntimeId,
   connection: RuntimeConnection,

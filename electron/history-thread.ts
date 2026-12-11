@@ -10,6 +10,7 @@ import { AttachmentFolder } from "../src/history/attachment-folder";
 import { HistoryKeyMismatch, HistoryStore, type Progress } from "../src/history/store";
 import { Vault } from "../src/history/vault";
 import type { HistorySettings, RequestStatus, SessionInput } from "../src/lib/history-api";
+import type { ApprovalCheckpoint, ApprovalIdentity } from "../src/lib/approval-checkpoint";
 import type { StoredProject } from "../src/lib/workspace-api";
 
 export type HistoryProgress = { type: "progress"; stage: "encrypting" | "rotating"; done: number; total: number };
@@ -66,6 +67,11 @@ const methods = {
   readAttachmentText: (id: string, version: string) => opened().folder.readText(id, version),
   writeAttachmentText: (id: string, version: string, text: string) => opened().folder.writeText(id, version, text),
 
+  pendingApproval: (chatId: string) => opened().store.pendingApproval(chatId),
+  saveApproval: (checkpoint: ApprovalCheckpoint) => opened().store.saveApproval(checkpoint),
+  replaceApproval: (expected: ApprovalIdentity, checkpoint?: ApprovalCheckpoint) => opened().store.replaceApproval(expected, checkpoint),
+  discardApproval: (chatId: string) => opened().store.discardApproval(chatId),
+  session: (id: string) => opened().store.session(id),
   listSessions: () => opened().store.listSessions(),
   messages: (session: string) => opened().store.messages(session),
   saveSession: (session: SessionInput) => opened().store.saveSession(session),

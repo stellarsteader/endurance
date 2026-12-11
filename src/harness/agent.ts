@@ -37,7 +37,7 @@ import { needsApproval, PLANNING_SHELL_READ_ONLY, refusedHomePaths, runShell, sa
 import { planningRefusal, toolEffect } from "./plan-policy";
 import os from "node:os";
 import { MAX_KEY, commandKeys } from "../lib/command-key";
-import { applyStored, carryCounts, compactHistory, compactSteps, stateNote, summaryMessage, type State } from "./compaction";
+import { applyStored, carryCounts, compactHistory, compactSteps, stepsSummaryText, stateNote, summaryMessage, type State } from "./compaction";
 import { addTodoNote, continuingPlanNote, earlierState, noteChars, planText, todoDismissalNote } from "./earlier";
 import { APP_NOTE_GUIDE, appNote, quoteTags } from "./app-note";
 import { charsFor, LEAST_RESULT, clearResults, inputLimit, isCleared, isEstimatedPrompt, resultRoom, RESULT_PREFIX } from "./budget";
@@ -56,26 +56,32 @@ import { endpoint } from "./runtime";
 import { brokenArguments, markupStart, recoverCalls, singleCallTemplate, unsupportedTools } from "./tool-support";
 import { CompactionRequired, describeFailure, requireContextFit } from "./failure";
 import { argsOf, definitions, isTool, kindOf, MAX_QUESTIONS, MAX_SUBAGENTS, missing, planOf, questionOf, runTool, toolGuide, wording, type Args, type Outcome, type Source, type ToolName } from "./tools";
-import { formatTodos, LEAST_TODOS, todoState, updateTodos, type TodoList } from "../lib/todos";
-import { editPlanRevision, isPlanCard, planApprovalId, planContent, planKey, planOfCard, proposeRevision, todosMatchPlan, type PlanEdit, type PlanProposal, type PlanReference, type PlanRevision } from "../lib/plans";
+import { formatTodos, LEAST_TODOS, updateTodos, type TodoList } from "../lib/todos";
+import { editPlanRevision, planApprovalId, planContent, planKey, proposeRevision, todosMatchPlan, type PlanEdit, type PlanProposal, type PlanReference, type PlanRevision } from "../lib/plans";
 import { recordTodoActivity, todoRelevanceNote } from "./todo-activity";
 import { estimateText, IMAGE_TOKENS } from "../lib/token-estimate";
 import { fitInstructions } from "./instructions";
 import { FILE_CONTENT_NOTE, fromWeb, retrievedOnAnotherSite, untrustedIn, untrustedParts } from "./untrusted";
 import { type SystemParts } from "./breakdown";
-import { accessFor, rootOf, sanitizePolicy, type WorkspacePolicy } from "../lib/workspace-policy";
+import { firstAccessibleRoot, rootOf, sanitizePolicy, type WorkspacePolicy } from "../lib/workspace-policy";
 import type { AppUIMessage, CotData, CotKind, CotPhase, CotStep, SubagentData, Usage } from "../lib/types";
+
+import { keysAt, type CommandGrant } from "../lib/permissions";
+import { APPROVAL_EXPIRED, CANNOT_RESUME, approvalResponse, isApprovalPart, sameApproval, type ApprovalCheckpoint, type ApprovalKind, type ApprovalStore, type ApprovedShellTarget } from "../lib/approval-checkpoint";
+import { runtimeHasModel } from "./runtime";
 
 export interface AgentRequest extends ChatRequest {
   browserAvailable?: boolean;
   workspace?: WorkspacePolicy;
   skills?: { name: string; description: string; content: string }[];
   projectName?: string;
+  projectId?: string;
+  approvalUnavailable?: boolean;
   /**
    * What the person chose Always allow for in this chat and has not removed, read from the chat's cards by the
    * renderer (lib/permissions): command keys, and going online. Kept with the chat, so it holds after a restart.
    */
-  allowed?: { commands?: string[]; web?: boolean };
+  allowed?: { commands?: CommandGrant[]; web?: boolean };
 }
 
 /** Model calls one request may make before it answers from what it found. */
@@ -339,9 +345,11 @@ interface Run {
   written: string[];
   sources: Source[];
   subagents: SubagentData[];
-  skills: { name: string; content: string }[];
+  skills: string[];
   /** Text in the conversation too long to send whole, in pieces the tools read. */
   documents: Document[];
+  documentBase: number;
+  documentBudget: Parameters<typeof documentize>[1];
   ratio: number;
   /** Web access for this run: undefined until asked when approval is required. */
   web?: boolean;
@@ -390,36 +398,67 @@ interface Run {
   summary?: Message;
 }
 
-/** What a run can pause to ask: going online, opening pages on a site, a plan, a shell command, a question for the user. */
-type ApprovalKind = "web_access" | "fetch_access" | "browser_access" | "browser_sensitive" | "plan_approval" | "run_shell" | "user_question";
-const APPROVALS: readonly ApprovalKind[] = ["web_access", "fetch_access", "browser_access", "browser_sensitive", "plan_approval", "run_shell", "user_question"];
-
 interface Decision {
   approved: boolean;
   always: boolean;
-  /** For a plan: "cancel", or what to change. For a question: the answer. */
   reason?: string;
-  /** The card that asked, which the call's outcome is shown on. */
   toolCallId: string;
   plan?: PlanProposal;
+  shell?: ApprovedShellTarget;
+  checkpoint?: ApprovalCheckpoint;
 }
 
-interface Pending {
-  run: Run;
-  /** Calls of the paused turn not run yet, the one that asked first. */
-  calls: StreamedToolCall[];
-  kind: ApprovalKind;
-  expires: number;
-  plan?: PlanProposal;
+type ResumeState = Pick<Run, "cleared" | "compactions" | "conversationCompacted" | "failures" | "native" | "planApprovedHere" |
+  "planNoted" | "proposedPlan" | "questions" | "roundsSinceTodos" | "progressReminderDue" | "thinkingOff" | "turn" | "web"> & {
+  history: Message[];
+  stepSummary?: string;
+  documentBudget: Run["documentBudget"];
+  browserWork: [string, BrowserWork][];
+  browserSeen: string[];
+  labels: [string, string][];
+  seen: [string, string][];
+  reads: [string, string][];
+  shown: [string, string[]][];
+  skills: Run["skills"];
+  documents: Document[];
+};
+
+const volatile = new Map<string, ApprovalCheckpoint>();
+const inMemoryApprovals: ApprovalStore = {
+  read: async (id) => volatile.get(id),
+  save: async (checkpoint) => { volatile.set(checkpoint.chatId, checkpoint); },
+  replace: async (expected, checkpoint) => {
+    if (!sameApproval(volatile.get(expected.chatId), expected)) return false;
+    volatile.set(expected.chatId, checkpoint);
+    return true;
+  },
+  consume: async (expected) => {
+    if (!sameApproval(volatile.get(expected.chatId), expected)) return false;
+    return volatile.delete(expected.chatId);
+  },
+  discard: async (id) => { volatile.delete(id); },
+};
+
+export async function editPendingPlan(edit: PlanEdit, approvals: ApprovalStore = inMemoryApprovals) {
+  const waiting = await approvals.read(edit.chatId);
+  if (!waiting?.plan || waiting.kind !== "plan_approval" || waiting.toolCallId !== edit.toolCallId ||
+      planKey(waiting.plan) !== planKey(edit)) return;
+  const plan = editPlanRevision(waiting.plan, edit.draft);
+  if (plan && await approvals.replace(waiting, { ...waiting, input: plan, plan, approvalId: planApprovalId(plan) })) return plan;
 }
-const paused = new Map<string, Pending>();
-export function editPendingPlan(edit: PlanEdit) {
-  const waiting = paused.get(edit.toolCallId);
-  if (!waiting?.plan || waiting.kind !== "plan_approval" || waiting.run.chatId !== edit.chatId ||
-      waiting.expires < Date.now() || planKey(waiting.plan) !== planKey(edit)) return;
-  const proposal = editPlanRevision(waiting.plan, edit.draft);
-  if (proposal) waiting.plan = proposal;
-  return proposal;
+
+export const discardVolatileApproval = (chatId: string) => inMemoryApprovals.discard(chatId);
+
+function pauseState(run: Run): ResumeState {
+  const { cleared, compactions, conversationCompacted, failures, native, planApprovedHere, planNoted, proposedPlan, questions,
+    roundsSinceTodos, progressReminderDue, thinkingOff, turn, web, browserWork, browserSeen, labels, seen, reads, shown, skills, documents, documentBase, documentBudget } = run;
+  return {
+    cleared, compactions, conversationCompacted, failures, native, planApprovedHere, planNoted, proposedPlan, questions,
+    roundsSinceTodos, progressReminderDue, thinkingOff, turn, web,
+    history: run.history.slice(run.from), stepSummary: stepsSummaryText(run.history[run.from - 1]), documentBudget,
+    browserWork: [...(browserWork ?? [])], browserSeen: [...(browserSeen ?? [])],
+    labels: [...labels], seen: [...seen], reads: [...reads], shown: [...shown], skills, documents: documents.slice(documentBase),
+  };
 }
 
 const liveTodoDismissals = new Map<string, Set<string>>();
@@ -441,14 +480,16 @@ const alwaysOnline = new Set<string>();
  * subcommand, or the script it runs (lib/command-key), so allowing `npm test` does not let every later command
  * through, as Codex and Claude Code remember a command, not a chat.
  */
-const alwaysShell = new Map<string, Set<string>>();
-const allowedIn = (chatId: string): ReadonlySet<string> => alwaysShell.get(chatId) ?? new Set();
-/** The request's standing rules, as far as they are well formed. */
-function allowedOf(value: AgentRequest["allowed"]) {
-  const keys = Array.isArray(value?.commands) ? value.commands.filter((key): key is string => typeof key === "string" && key.length > 0 && key.length <= MAX_KEY) : [];
-  return { commands: new Set(keys.slice(0, 1000)), web: value?.web === true };
+const alwaysShell = new Map<string, CommandGrant[]>();
+const allowedIn = (chatId: string, target: { cwd: string; folder: string }) => keysAt(alwaysShell.get(chatId) ?? [], target);
+function allowedOf(value: AgentRequest["allowed"], project: boolean, defaultFolder?: string) {
+  const valid = (key: unknown): key is string => typeof key === "string" && key.length > 0 && key.length <= MAX_KEY;
+  const commands = Array.isArray(value?.commands) ? value.commands.slice(0, 1000).flatMap((grant): CommandGrant[] => {
+    if (typeof grant === "string" && valid(grant)) return project ? defaultFolder ? [{ key: grant, folder: defaultFolder }] : [] : [grant];
+    return grant && typeof grant === "object" && valid(grant.key) && typeof grant.folder === "string" ? [grant] : [];
+  }) : [];
+  return { commands, web: value?.web === true };
 }
-const PAUSE_MS = 30 * 60_000;
 
 /** Sites the person allowed on a fetch card in this chat, read from its messages so they hold after a restart. */
 const allowedSites = new Map<string, Set<string>>();
@@ -499,19 +540,6 @@ const fetchNeedsApproval = (approval: AgentRequest["approval"], url: string | un
   return Boolean(host && approval !== "full" && !seenOf(chatId).has(urlKey(url) ?? "") && !sitesOf(chatId).has(host));
 };
 
-type Part = AppUIMessage["parts"][number];
-function approvalResponse(messages: AppUIMessage[]) {
-  const last = messages.at(-1);
-  if (last?.role !== "assistant") return undefined;
-  const part = last.parts.find(
-    (item: Part) => item.type === "dynamic-tool" && APPROVALS.includes(item.toolName as ApprovalKind) && item.state === "approval-responded"
-  ) as Extract<Part, { type: "dynamic-tool" }> | undefined;
-  if (!part || part.state !== "approval-responded") return undefined;
-  const reason = part.approval.reason;
-  const plan = isPlanCard(part) ? planOfCard(part) : undefined;
-  return { messageId: last.id, toolCallId: part.toolCallId, kind: part.toolName as ApprovalKind, approvalId: part.approval.id, approved: part.approval.approved, always: reason === "always", reason, plan };
-}
-
 /** How a loop shows what it does: the coordinator in the trace and the reply, a subagent in its card. */
 interface View {
   text?: (delta: string) => void;
@@ -549,7 +577,7 @@ interface Env {
    * For a call that needs approval first (going online, a plan, a shell command): shows the card, pauses the run
    * and returns true. The answer resumes the run from that call.
    */
-  ask?: (calls: StreamedToolCall[], request?: { kind: Exclude<ApprovalKind, "web_access">; input: unknown }) => boolean;
+  ask?: (calls: StreamedToolCall[], request?: { kind: Exclude<ApprovalKind, "web_access">; input: unknown; shell?: ApprovedShellTarget }) => boolean;
 }
 
 type LoopEnd = { kind: "answered"; text: string } | { kind: "paused" } | { kind: "stopped"; text: string };
@@ -605,13 +633,13 @@ const SHOWN_OUTPUT = 100_000;
 const SHELL_UPDATE_MS = 200;
 
 /** Where a command runs, as the approval card and the sandbox need it; throws AccessDenied for a folder without access. */
-function shellTarget(run: Run, env: Env, args: Args) {
+async function shellTarget(env: Env, args: Args) {
   const { workspace } = env;
-  const cwd = args.cwd ? workspace.resolve(args.cwd) : workspace.policy.folders.find((folder) => folder.access !== "none")?.path;
-  if (!cwd || accessFor(workspace.policy, cwd) === "none") throw new AccessDenied(`${args.cwd ?? "This project"} has no access.`, args.cwd ?? "");
-  // Commands are offline unless one asks to go online; that is approved per command (needsApproval), apart from the
-  // Internet Access that web search and fetch follow.
-  return { command: args.command ?? "", cwd, label: workspace.label(cwd), network: Boolean(args.network) };
+  const target = args.cwd ?? firstAccessibleRoot(workspace.policy)?.path;
+  if (!target) throw new AccessDenied("This project has no accessible folder.", "");
+  const directory = await workspace.shellDirectory(target);
+  // Shell network access is independent of the chat's Internet Access switch.
+  return { ...directory, command: args.command ?? "", network: Boolean(args.network) };
 }
 
 /**
@@ -622,9 +650,9 @@ const fromContent = (run: Run, env: Env, command: string, cwd: string) =>
   untrustedParts(command, untrustedIn(run.history), cwd, (absolute) => Boolean(rootOf(env.workspace.policy, absolute)));
 
 /** The command's target for its approval card, or undefined when it cannot run anyway (runCall says why). */
-function askableTarget(run: Run, env: Env, args: Args) {
+async function askableTarget(env: Env, args: Args) {
   try {
-    return shellTarget(run, env, args);
+    return await shellTarget(env, args);
   } catch {
     return undefined;
   }
@@ -637,21 +665,27 @@ function askableTarget(run: Run, env: Env, args: Args) {
 async function shellCall(run: Run, env: Env, call: StreamedToolCall, args: Args, room: number): Promise<Outcome> {
   const decision = run.decisions.get(call.id);
   if (decision && !decision.approved) return { text: "Not run: the user denied this command. Do not run it again; continue without it or ask what they would like instead.", blocked: "Command denied" };
-  const asks = () => {
-    const target = askableTarget(run, env, args);
-    return Boolean(target && fromContent(run, env, target.command, target.cwd).length);
-  };
-  if (!decision && (needsApproval(env.body.approval, args.command ?? "", allowedIn(run.chatId), Boolean(args.network)) || asks()))
-    return { text: "Not run: this command needs the user's approval, which only the main agent can ask for. Report that it needs running instead.", failed: "Needs approval" };
   if (room < LEAST_RESULT) return { text: "Not run: the context has no room left for its output. Answer with what you have.", failed: "No room left" };
-  let target: ReturnType<typeof shellTarget>;
+  let target: Awaited<ReturnType<typeof shellTarget>>;
   try {
-    target = shellTarget(run, env, args);
+    target = await shellTarget(env, decision?.shell ? { ...args, cwd: args.cwd ?? decision.shell.cwd } : args);
   } catch (error) {
     if (error instanceof AccessDenied) return { text: `Denied: ${error.message}`, blocked: error.message, level: error.level };
     throw error;
   }
+  if (decision?.shell && (decision.checkpoint?.projectId !== env.body.projectId || target.cwd !== decision.shell.cwd ||
+      target.folder !== decision.shell.folder || (decision.shell.access === "write" && target.access !== "write") ||
+      (run.planning && !decision.checkpoint?.planning))) {
+    return { text: "Not run: the command’s folder or access changed after it was requested. Review the current workspace before asking again.", blocked: "Access changed" };
+  }
   const { command, cwd, label, network } = target;
+  if (!decision && (needsApproval(env.body.approval, command, allowedIn(run.chatId, target), network) || fromContent(run, env, command, cwd).length))
+    return { text: "Not run: this command needs the user's approval, which only the main agent can ask for. Report that it needs running instead.", failed: "Needs approval" };
+  const remember = decision?.approved && decision.always && !network && sandboxed() && !fromContent(run, env, command, cwd).length;
+  if (remember) {
+    const keys = commandKeys(command).map((key) => env.body.projectId ? { key, folder: target.folder } : key);
+    alwaysShell.set(run.chatId, [...(alwaysShell.get(run.chatId) ?? []), ...keys]);
+  }
   // An approved command shows on the card that asked; one that needed no approval gets its own row.
   const toolCallId = decision?.toolCallId ?? `run_shell-${crypto.randomUUID()}`;
   if (!decision) {
@@ -662,7 +696,7 @@ async function shellCall(run: Run, env: Env, call: StreamedToolCall, args: Args,
     env.writer.write({
       type: "tool-output-available",
       toolCallId,
-      output: { command, stdout: output.slice(-SHOWN_OUTPUT), ...(done ? done : { running: true }) },
+      output: { command, stdout: output.slice(-SHOWN_OUTPUT), ...(done ? { ...done, ...(remember ? { grantFolder: target.folder, grantProjectId: env.body.projectId } : {}) } : { running: true }) },
       dynamic: true,
       ...(done ? {} : { preliminary: true }),
     });
@@ -777,6 +811,8 @@ const withoutNote = (history: Message[], note?: string) => note ? history.map((m
 /** Runs one tool call and returns its result for the model. */
 async function runCall(run: Run, env: Env, call: StreamedToolCall, room: number): Promise<string> {
   const allowed = toolsFor(env.abilities, env.coordinator);
+  if (call.name === "run_shell" && run.decisions.get(call.id)?.shell && !env.abilities.shell)
+    return "Not run: the command's folder is no longer accessible or the shell is unavailable.";
   if (!isTool(call.name) || !allowed.includes(call.name)) {
     run.failures++;
     return `Not run: there is no tool named "${call.name}". Tools: ${allowed.join(", ")}.`;
@@ -1072,9 +1108,12 @@ async function runBrowserCall(run: Run, env: Env, call: StreamedToolCall, name: 
     for (;;) {
       const next = state.result ? "browser_snapshot" : name;
       const params = state.result ? {} : input;
+      const once = decision?.approved && decision.reason === "once" && decision.checkpoint?.kind === "browser_access"
+        ? decision.checkpoint.input as { host?: string; local?: boolean } : undefined;
       const grants: BrowserGrants = {
         mode: env.body.approval, known: [...seenOf(run.chatId), ...(run.browserSeen ?? [])],
-        allowed: [...sitesOf(run.chatId)], local: [...sitesIn(env.body.messages, true)],
+        allowed: [...sitesOf(run.chatId), ...(once?.host && !once.local ? [once.host] : [])],
+        local: [...sitesIn(env.body.messages, true), ...(once?.host && once.local ? [once.host] : [])],
       };
       const access = browserAccess(grants);
       sent = false;
@@ -1090,7 +1129,7 @@ async function runBrowserCall(run: Run, env: Env, call: StreamedToolCall, name: 
       }
       if (run.web === undefined && !state.askedSite && next !== "browser_tabs" && env.ask?.(calls)) return undefined;
       const sensitive = check.sensitive || (next === "browser_type" && retrievedOnAnotherSite(input.text ?? "", host, run.history) ? "Send text from another site" : undefined);
-      if (sensitive && !(state.sensitiveStamp === stamp && decision?.approved)) {
+      if (sensitive && !(state.sensitiveStamp === stamp && decision?.approved && decision.checkpoint?.kind === "browser_sensitive")) {
         state.sensitiveStamp = stamp;
         if (env.ask?.(calls, { kind: "browser_sensitive", input: { host, action: sensitive } })) return undefined;
         return fail("This browser action needs the user's approval.");
@@ -1161,6 +1200,8 @@ async function runCalls(run: Run, env: Env, calls: StreamedToolCall[]) {
     if (refusal) {
       if (name) env.view.blocked?.(wording(name, argsOf(call.input)).failed, "Plan first");
       run.history.push(resultMessage(run, call, refusal));
+      const decision = run.decisions.get(call.id);
+      if (decision?.approved) env.writer.write({ type: "tool-output-error", toolCallId: decision.toolCallId, errorText: refusal, dynamic: true });
       run.failures++;
       continue;
     }
@@ -1195,12 +1236,12 @@ async function runCalls(run: Run, env: Env, calls: StreamedToolCall[]) {
     // A command the approval mode does not let through asks first; one with nowhere to run is refused by runCall.
     if (name === "run_shell" && !run.decisions.has(call.id) && env.ask) {
       const args = argsOf(call.input);
-      const target = missing(name, args) ? undefined : askableTarget(run, env, args);
+      const target = missing(name, args) ? undefined : await askableTarget(env, args);
       const untrusted = target ? fromContent(run, env, target.command, target.cwd) : [];
       if (
         target &&
-        (untrusted.length > 0 || needsApproval(env.body.approval, target.command, allowedIn(run.chatId), target.network)) &&
-        env.ask(calls.slice(index), { kind: "run_shell", input: { command: target.command, cwd: target.label, network: target.network, ...(untrusted.length ? { untrusted } : {}) } })
+        (untrusted.length > 0 || needsApproval(env.body.approval, target.command, allowedIn(run.chatId, target), target.network)) &&
+        env.ask(calls.slice(index), { kind: "run_shell", shell: target, input: { command: target.command, cwd: target.label, folder: target.folder, folderName: target.folderName, network: target.network, ...(untrusted.length ? { untrusted } : {}) } })
       )
         return false;
     }
@@ -1221,7 +1262,11 @@ async function runCalls(run: Run, env: Env, calls: StreamedToolCall[]) {
     // A file, page or command can hold the app's tag; quoted, it cannot pass for the app's note (app-note).
     const texts = (await Promise.all(group.map((item) => runCall(run, env, item, room))));
     group.forEach((item, position) => {
-      run.history.push(resultMessage(run, item, texts[position]));
+      const result = texts[position];
+      run.history.push(resultMessage(run, item, result));
+      const decision = run.decisions.get(item.id);
+      if (decision?.approved && decision.shell && /^(Not run|Denied):/.test(result))
+        env.writer.write({ type: "tool-output-error", toolCallId: decision.toolCallId, errorText: result, dynamic: true });
       if (item.name === "run_shell" && !/^(Not run|Denied|Failed)/.test(texts[position])) ranCommand = true;
     });
     index += group.length - 1;
@@ -1610,13 +1655,13 @@ async function answerAfterJson(run: Run, env: Env, system: string): Promise<Loop
 async function loadSkill(run: Run, body: AgentRequest, name: string | undefined, room: number): Promise<Outcome> {
   const entry = findSkill(body.skillCatalog, name);
   if (!entry) return { text: `No installed skill is named "${name ?? ""}".`, failed: "Not installed" };
-  if (run.skills.some((skill) => skill.name === entry.name)) return { text: `The ${entry.name} skill is already loaded above.` };
+  if (run.skills.includes(entry.name)) return { text: `The ${entry.name} skill is already loaded above.` };
   if (run.skills.length >= MAX_SKILLS) return { text: "No more skills can be loaded for this request.", failed: "Skill limit reached" };
   try {
     const content = (await readSkill(entry.path)).content;
     const size = charsFor(room, run.ratio);
     const kept = content.length > size ? `${content.slice(0, size)}\n… the rest of this skill did not fit in the context.` : content;
-    run.skills.push({ name: entry.name, content: kept });
+    run.skills.push(entry.name);
     return { text: `Instructions of the ${entry.name} skill. Follow them for the rest of this request:\n${kept}` };
   } catch {
     return { text: `The ${entry.name} skill could not be read.`, failed: "Unavailable" };
@@ -1680,7 +1725,7 @@ async function runSubagent(parent: Run, env: Env, agent: SubagentData, assignmen
     // A subagent cannot ask: in Ask mode it gets the shell only when some commands are allowed, and any other command
     // is refused with a note that it needs the main agent to ask (shellCall). On Windows only Full access gives it one.
     // An explore subagent has none.
-    shell: !explore && !parent.planning && env.abilities.shell && (sandboxed() ? env.body.approval !== "ask" || allowedIn(parent.chatId).size > 0 : env.body.approval === "full"),
+    shell: !explore && !parent.planning && env.abilities.shell && (sandboxed() ? env.body.approval !== "ask" || Boolean(alwaysShell.get(parent.chatId)?.length) : env.body.approval === "full"),
   };
   const system = [
     SUBAGENT_ROLE,
@@ -1793,10 +1838,10 @@ function assignmentText(agent: SubagentData, assignment: Assignment, workspace: 
   return [`You are ${agent.name}. ${scope}`.trim(), `Assignment:\n${agent.task}`, `Keep your report within about ${words} words.`].join("\n\n");
 }
 
-export async function agentResponse(request: Request, dismissedTodos?: string[]) {
+export async function agentResponse(request: Request, dismissedTodos?: string[], approvals: ApprovalStore = inMemoryApprovals) {
   const raw = (await request.json()) as AgentRequest;
-  validate(raw);
-  toMessages(raw.messages, { vision: raw.visionSupported });
+  const response = approvalResponse(raw.messages ?? []);
+  if (!response) validate(raw);
   const workspace = new Workspace(sanitizePolicy(raw.workspace));
   const abilities: Abilities = {
     files: !workspace.empty,
@@ -1810,33 +1855,41 @@ export async function agentResponse(request: Request, dismissedTodos?: string[])
   };
   const asked = requestText(raw.messages);
   const chatId = typeof raw.id === "string" ? raw.id : "";
-  for (const [key, value] of paused) if (value.expires < Date.now()) paused.delete(key);
-  const response = approvalResponse(raw.messages);
-  const waiting = response ? paused.get(response.toolCallId) : undefined;
-  const resumed = waiting?.run.chatId === chatId && waiting.kind === response?.kind ? waiting : undefined;
-  if (response && resumed?.plan) {
-    const plan = resumed.plan;
-    if (!response.plan || response.approvalId !== planApprovalId(plan) || planKey(response.plan) !== planKey(plan) ||
-        JSON.stringify(planContent(response.plan)) !== JSON.stringify(planContent(plan))) {
-      return new Response("This plan revision is no longer available. Review the latest plan.", { status: 409 });
+  const messageId = response?.messageId ?? crypto.randomUUID();
+  const waiting = response ? await approvals.read(chatId) : undefined;
+  if (!response && approvals === inMemoryApprovals) await approvals.discard(chatId);
+  if (response && waiting && (!sameApproval(waiting, { ...response, chatId }) || waiting.kind !== response.kind ||
+      (waiting.plan && (!response.plan || JSON.stringify(planContent(response.plan)) !== JSON.stringify(planContent(waiting.plan)) ||
+        planKey(response.plan) !== planKey(waiting.plan))))) {
+    return new Response("This approval is no longer pending. Review the latest request.", { status: 409 });
+  }
+  // Codex App Server (Apache-2.0) binds each answer to one outstanding request ID.
+  const resumed = response && waiting && await approvals.consume(waiting) ? waiting : undefined;
+  if (resumed && response) {
+    const reply = raw.messages.at(-1)!;
+    raw.messages = [...raw.messages.slice(0, -1), { ...reply, parts: reply.parts.map((part) =>
+      isApprovalPart(part) && part.toolCallId === response.toolCallId ? { ...part, input: resumed.input } : part) }];
+  }
+  const checkpoint = resumed?.state as ResumeState | undefined;
+  let unusable = response && (!resumed || resumed.version !== 1 || !Array.isArray(checkpoint?.history)) ? APPROVAL_EXPIRED : undefined;
+  if (resumed && !unusable) {
+    if (raw.approvalUnavailable || resumed.model !== raw.model || resumed.connectionId !== raw.connectionId ||
+        resumed.runtime !== raw.runtime || resumed.runtimeModelId !== raw.runtimeModelId || !raw.connection) {
+      unusable = CANNOT_RESUME;
+    } else if (!(await runtimeHasModel(raw.runtime, raw.connection, raw.runtimeModelId))) {
+      unusable = CANNOT_RESUME;
     }
   }
-  if (response && resumed) paused.delete(response.toolCallId);
-  if (!response && chatId) {
-    for (const [id, pending] of paused) if (pending.kind === "plan_approval" && pending.run.chatId === chatId) paused.delete(id);
-  }
+  if (!unusable) toMessages(raw.messages, { vision: raw.visionSupported });
   // What runs without asking is what this request says, so a removed rule asks again; an Always allow answered in
   // this request holds for the rest of it too.
-  const allowed = allowedOf(raw.allowed);
-  if (response?.kind === "web_access" && response.always && response.approved) allowed.web = true;
-  // Every part of the command the card named, as its Always allow button lists them, so the same command runs next time.
-  if (response?.kind === "run_shell" && response.always && response.approved && resumed)
-    for (const key of commandKeys(argsOf(resumed.calls[0].input).command ?? "")) allowed.commands.add(key);
-  allowedSites.set(chatId, sitesIn(raw.messages));
+  const allowed = allowedOf(raw.allowed, Boolean(raw.projectId), firstAccessibleRoot(workspace.policy)?.path);
+  if (abilities.web && !unusable && response?.kind === "web_access" && response.always && response.approved) allowed.web = true;
+  allowedSites.set(chatId, sitesIn(unusable || !abilities.web ? raw.messages.slice(0, response ? -1 : undefined) : raw.messages));
   seenUrls.set(chatId, new Set([...seenOf(chatId), ...seenIn(raw.messages)]));
   if (allowed.web) alwaysOnline.add(chatId);
   else alwaysOnline.delete(chatId);
-  if (allowed.commands.size) alwaysShell.set(chatId, allowed.commands);
+  if (allowed.commands.length) alwaysShell.set(chatId, allowed.commands);
   else alwaysShell.delete(chatId);
   let finishReason: FinishReason = "stop";
   const liveDismissals = new Set(dismissedTodos);
@@ -1847,13 +1900,12 @@ export async function agentResponse(request: Request, dismissedTodos?: string[])
     execute: ({ writer }) =>
       runAs({ chat: chatId, kind: "chat", ...chatWaits((part) => writer.write(part)) }, async () => {
       liveTodoDismissals.set(chatId, liveDismissals);
-      const started = resumed?.run.started ?? Date.now();
+      const savedReply = resumed ? raw.messages.at(-1) : undefined;
+      const started = savedReply?.metadata?.createdAt ?? Date.now();
       // A resumed run continues the assistant message that asked for approval.
-      writer.write({ type: "start", messageMetadata: { model: raw.model, createdAt: started }, ...(response ? { messageId: response.messageId } : {}) });
-      // An answer to a run this process no longer holds (the app restarted, or it waited past PAUSE_MS): starting
-      // over would drop the decision, so the card says it expired and nothing it asked about runs.
-      if (response && !resumed) {
-        writer.write({ type: "tool-output-error", toolCallId: response.toolCallId, errorText: "Expired: the paused work was no longer kept, so nothing was run.", dynamic: true });
+      writer.write({ type: "start", messageMetadata: { model: raw.model, createdAt: started }, messageId });
+      if (response && unusable) {
+        writer.write({ type: "tool-output-error", toolCallId: response.toolCallId, errorText: unusable, dynamic: true });
         writer.write({ type: "finish", finishReason: "other", messageMetadata: { model: raw.model, durationMs: Date.now() - started } });
         return;
       }
@@ -1874,29 +1926,9 @@ export async function agentResponse(request: Request, dismissedTodos?: string[])
       const dismissal = todoDismissalNote(earlier.dismissals);
       const initialTodos = () => earlier.todos && !liveDismissals.has(earlier.todos.listId) ? earlier.todos : undefined;
       abilities.todos = Boolean(initialTodos());
-      if (resumed) {
-        run = resumed.run;
-        run.planning = Boolean(body.planFirst) && !run.approvedPlan;
-        if (run.todos && todoState(body.messages).closed.has(run.todos.listId)) run.todos = undefined;
-        pending = resumed.calls;
-        const answer = response!;
-        if (resumed.kind === "web_access") run.web = answer.approved;
-        else if (resumed.kind === "fetch_access") {
-          const host = siteOf(argsOf(pending[0].input).url);
-          if (answer.approved && host) allowedSites.set(chatId, new Set([...sitesOf(chatId), host]));
-          run.decisions.set(pending[0].id, { approved: answer.approved, always: false, toolCallId: answer.toolCallId });
-        }
-        // A plan or command remembers the answer for the call that asked; that call runs next.
-        else run.decisions.set(pending[0].id, { approved: answer.approved, always: answer.always, reason: answer.reason, toolCallId: answer.toolCallId, plan: resumed.plan });
-        // A question's card shows the answer, or that it was skipped.
-        if (resumed.kind === "user_question")
-          writer.write({ type: "tool-output-available", toolCallId: answer.toolCallId, output: answer.approved ? { answer: answer.reason ?? "" } : { skipped: true }, dynamic: true });
-        // An allowed command's card shows its output instead, once it runs.
-        else if (!answer.approved) writer.write({ type: "tool-output-denied", toolCallId: answer.toolCallId });
-        else if (resumed.kind !== "run_shell" && resumed.kind !== "plan_approval") writer.write({ type: "tool-output-available", toolCallId: answer.toolCallId, output: { allowed: true }, dynamic: true });
-      } else {
-        const cot: CotData = { agent: true, startedAt: started, steps: [] };
-        for (const skill of named)
+      {
+        const cot: CotData = savedReply?.parts.findLast((part) => part.type === "data-cot")?.data ?? { agent: true, startedAt: started, steps: [] };
+        if (!resumed) for (const skill of named)
           cot.steps.push({ id: `skill-${skill.name}`, kind: "skill", label: `Using ${skill.name}`, doneLabel: `Used ${skill.name}`, status: "complete" });
         const outline = abilities.files ? await chatOutline(chatId, workspace, body.messages, body.contextWindow) : undefined;
         const context = outline?.text ?? "";
@@ -1913,7 +1945,7 @@ export async function agentResponse(request: Request, dismissedTodos?: string[])
         const invoked = named.map((skill) => `The user invoked the ${skill.name} skill. Follow it:\n${quoteTags(skill.content)}`);
         const imageGuide = imageNote(body);
         // Whether this run calls tools natively decides what the system prompt says about calling them.
-        const native = await nativeTools(body);
+        const native = checkpoint?.native ?? await nativeTools(body);
         const system = [
           opening,
           APP_NOTE_GUIDE,
@@ -1936,7 +1968,7 @@ export async function agentResponse(request: Request, dismissedTodos?: string[])
           .join("\n\n");
         // The same text, by part, for the context meter (./breakdown).
         const parts: SystemParts = { system: [opening, APP_NOTE_GUIDE, imageGuide, files, web, ANSWER_NOTES, native ? BATCHING : "", todayNote()].filter(Boolean).join("\n\n"), instructions: instructions.text, skills: [catalog, ...invoked].join("\n\n"), project: folders };
-        const usage: Usage = { input: 0, output: 0, reasoning: 0, cached: 0, ...(body.contextWindow ? { window: body.contextWindow } : {}) };
+        const usage: Usage = savedReply?.metadata?.usage ?? { input: 0, output: 0, reasoning: 0, cached: 0, ...(body.contextWindow ? { window: body.contextWindow } : {}) };
         const thinks = !thinkingOff(body) && Boolean(body.reasoningSupported);
         // Attached documents become their text, taken out once and kept (./attachments).
         body.messages = await readAttachments(body.messages, {
@@ -1947,17 +1979,25 @@ export async function agentResponse(request: Request, dismissedTodos?: string[])
         const plan = await measure(body, system, [], thinks, { track: false });
         // Text too long to send whole is read as a document before anything is summarized, so a summary never
         // has to take in a whole long paste.
-        const { messages: readable, documents } = documentize(body.messages, plan.budget);
+        const documentBudget = checkpoint?.documentBudget ?? plan.budget;
+        const { messages: readable, documents } = documentize(resumed ? body.messages.slice(0, -1) : body.messages, documentBudget);
         abilities.documents = documents.length > 0;
-        for (const document of documents) {
+        if (!resumed) for (const document of documents) {
           const label = `Opened ${document.name.replace(/^The /, "the ")} as a document`;
           cot.steps.push({ id: `document-${document.id}`, kind: "read", label, doneLabel: label, status: "complete", note: `${document.pieces.length} pieces` });
         }
-        const stored = applyStored(readable);
+        const stored = applyStored(savedReply ? [...readable, savedReply] : readable);
         const ratio = plan.ratio;
         const restored = stored.summary ? await stateNote({ changed: earlier.changed, plan: earlier.plan, read: readerOf(workspace), contextWindow: body.contextWindow, ratio }) : "";
         const summary = stored.summary ? summaryMessage([stored.summary, restored].filter(Boolean).join("\n\n"), toolsFor(abilities, true).length > 0) : undefined;
-        const conversation = [...(summary ? [summary] : []), ...toMessages(stored.rest, { vision: body.visionSupported, window: body.contextWindow })];
+        const conversation = [...(summary ? [summary] : []), ...toMessages(savedReply ? stored.rest.filter((message) => message.id !== savedReply.id) : stored.rest, { vision: body.visionSupported, window: body.contextWindow })];
+        if (checkpoint?.stepSummary) {
+          const at = conversation.findLastIndex((message) => message.role === "user");
+          if (at >= 0) {
+            const last = conversation[at];
+            conversation[at] = Message.make({ ...last, content: [...last.content, Message.text(checkpoint.stepSummary)] });
+          }
+        }
         const todoNote = addTodoSnapshot(conversation, initialTodos());
         addTodoNote(conversation, dismissal);
         const savedPlan = earlier.activePlan;
@@ -1981,8 +2021,10 @@ export async function agentResponse(request: Request, dismissedTodos?: string[])
           written: [],
           sources: [],
           subagents: [],
-          skills: named,
+          skills: named.map(({ name }) => name),
           documents,
+          documentBase: documents.length,
+          documentBudget,
           // What earlier requests taught about the runtime's token counts, so the first call already fits.
           ratio,
           // Approve for me and Full access treat turning Internet Access on as consent.
@@ -2004,6 +2046,46 @@ export async function agentResponse(request: Request, dismissedTodos?: string[])
           approvedPlan: openPlan,
           planNote,
         };
+      }
+      if (resumed && checkpoint && response) {
+        run.history.push(...checkpoint.history.map(Message.make));
+        run.browserWork = new Map(checkpoint.browserWork);
+        run.browserSeen = new Set(checkpoint.browserSeen);
+        run.labels = new Map(checkpoint.labels);
+        run.seen = new Map(checkpoint.seen);
+        run.reads = new Map(checkpoint.reads);
+        run.shown = new Map(checkpoint.shown);
+        run.skills = checkpoint.skills;
+        run.documents.push(...checkpoint.documents);
+        run.subagents = savedReply?.parts.flatMap((part) => part.type === "data-subagent" ? [part.data] : []) ?? [];
+        run.written = savedReply ? earlierState([savedReply]).changed : [];
+        run.sources = savedReply?.parts.flatMap((part) => part.type === "source-url" ? [{ n: Number(part.sourceId.replace(/^source-/, "")), url: part.url, title: part.title ?? part.url }] : []) ?? [];
+        const { cleared, compactions, conversationCompacted, failures, planApprovedHere, planNoted, proposedPlan, questions,
+          roundsSinceTodos, progressReminderDue, thinkingOff, turn } = checkpoint;
+        Object.assign(run, { cleared, compactions, conversationCompacted, failures, planApprovedHere, planNoted, proposedPlan, questions,
+          roundsSinceTodos, progressReminderDue, thinkingOff, turn });
+        if (abilities.web && (checkpoint.web === false || savedReply?.parts.some((part) =>
+          isApprovalPart(part) && part.toolName === "web_access" && part.state === "output-available" && part.approval?.approved)))
+          run.web = checkpoint.web;
+        pending = resumed.calls;
+        const answer = response;
+        const onlineApproval = ["web_access", "fetch_access", "browser_access", "browser_sensitive"].includes(resumed.kind);
+        if (onlineApproval && !abilities.web) {
+          const text = "Not run: Internet Access is off for this chat.";
+          run.history.push(resultMessage(run, pending[0], text));
+          pending = pending.slice(1);
+          writer.write({ type: "tool-output-error", toolCallId: answer.toolCallId, errorText: text, dynamic: true });
+        } else {
+          if (resumed.kind === "web_access") run.web = answer.approved;
+          else
+            run.decisions.set(pending[0].id, { approved: answer.approved, always: answer.always, reason: answer.reason,
+              toolCallId: answer.toolCallId, plan: resumed.plan, shell: resumed.shell, checkpoint: resumed });
+          if (resumed.kind === "user_question")
+            writer.write({ type: "tool-output-available", toolCallId: answer.toolCallId, output: answer.approved ? { answer: answer.reason ?? "" } : { skipped: true }, dynamic: true });
+          else if (!answer.approved) writer.write({ type: "tool-output-denied", toolCallId: answer.toolCallId });
+          else if (resumed.kind !== "run_shell" && resumed.kind !== "plan_approval")
+            writer.write({ type: "tool-output-available", toolCallId: answer.toolCallId, output: { allowed: true }, dynamic: true });
+        }
       }
       // A file is replaced only after this request read it, through every Workspace the run uses, resumed or not.
       workspace.useReads(run.reads);
@@ -2144,6 +2226,7 @@ export async function agentResponse(request: Request, dismissedTodos?: string[])
           publish();
         },
       };
+      let nextApproval: ApprovalCheckpoint | undefined;
       const env: Env = {
         body,
         workspace,
@@ -2304,8 +2387,14 @@ export async function agentResponse(request: Request, dismissedTodos?: string[])
           // After the card, which marks the trace as acting: the pause has to be the last phase sent, or the
           // paused trace reads as stopped, folds, and unfolds with its finished thoughts closed.
           enter("waiting");
-          writer.write({ type: "tool-approval-request", approvalId: plan ? planApprovalId(plan) : `approval-${crypto.randomUUID()}`, toolCallId });
-          paused.set(toolCallId, { run, calls, kind, expires: Date.now() + PAUSE_MS, plan });
+          const approvalId = plan ? planApprovalId(plan) : `approval-${crypto.randomUUID()}`;
+          const root = firstAccessibleRoot(workspace.policy);
+          nextApproval = {
+            version: 1, chatId, messageId, toolCallId, approvalId, kind, plan, calls, planning: run.planning,
+            input: plan ?? request?.input ?? { purpose, query: args.query, url: args.url }, shell: request?.shell,
+            folderName: root ? workspace.label(root.path) : undefined, projectId: body.projectId, model: body.model, runtime: body.runtime, runtimeModelId: body.runtimeModelId,
+            connectionId: body.connectionId, state: pauseState(run),
+          };
           return true;
         },
       };
@@ -2332,7 +2421,21 @@ export async function agentResponse(request: Request, dismissedTodos?: string[])
       // What the latest main call's prompt held, part by part, with the tools it was offered.
       if (dismissal && run.turn > beforeTurn && !request.signal.aborted)
         writer.write({ type: "data-todos-noticed", data: { listIds: earlier.dismissals } });
-      if (end.kind === "paused") {
+      if (end.kind === "paused" && nextApproval) {
+        if (request.signal.aborted) return;
+        try {
+          await approvals.save(nextApproval);
+        } catch (error) {
+          if (request.signal.aborted) return;
+          throw error;
+        }
+        if (request.signal.aborted) {
+          await approvals.consume(nextApproval);
+          return;
+        }
+        const { approvalId, toolCallId } = nextApproval;
+        writer.write({ type: "data-approval-pending", id: toolCallId, data: { approvalId, toolCallId } });
+        writer.write({ type: "tool-approval-request", approvalId, toolCallId });
         // A reply waiting on a plan or a question is the meter's latest reply until it goes on, so it carries its parts
         // too: without them the context card lost its rows for the whole run after an approval.
         writer.write({ type: "finish", finishReason: "tool-calls", messageMetadata: { model: body.model, durationMs: Date.now() - started, usage } });
@@ -2361,7 +2464,7 @@ export async function agentResponse(request: Request, dismissedTodos?: string[])
 /** Large messages also use the agent, after chatResponse measures the live budget. */
 export const usesAgent = (body: Partial<AgentRequest>) =>
   Boolean(
-    body.runtime &&
+    approvalResponse(body.messages ?? []) || body.runtime &&
       (body.planFirst || body.webSearch ||
       (body.workspace?.folders?.length ?? 0) > 0 ||
       (body.skills?.length ?? 0) > 0 ||

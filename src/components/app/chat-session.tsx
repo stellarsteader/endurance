@@ -7,6 +7,7 @@ import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/componen
 import { Tabs } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { hasPendingApproval, messageText } from "@/lib/derive";
+import { pendingApprovalOf } from "@/lib/approval-checkpoint";
 import { approvalExpired, declineApprovals, settleResumed, skippedNote, unansweredApprovals } from "@/lib/interrupted";
 import { resolveEffort, thinkingControl } from "@/lib/thinking-switch";
 import { currentGeneral, currentSettings, currentWorkspace, hasMessages, useStore, type Project, type Thread, type WorkspaceTab } from "@/lib/store";
@@ -14,7 +15,7 @@ import { showChat } from "@/lib/visible-chats";
 import type { AppUIMessage, Approval, ChatChoice, Effort } from "@/lib/types";
 import { todoState } from "@/lib/todos";
 import { chatModelId, nextChoice } from "@/lib/chat-choice";
-import { allowedBy, answeredNow, chatRules, withRules } from "@/lib/permissions";
+import { allowedBy, answeredNow, chatRules, grantedCommands, withRules } from "@/lib/permissions";
 import { cn } from "@/lib/utils";
 import { chatFetch, ipcMessage } from "@/lib/desktop";
 import { readFailure } from "@/lib/failure";
@@ -132,9 +133,9 @@ function currentRuntime(run: ChatRun, project?: { id: string; name: string }) {
 function allowedFor(messages: AppUIMessage[], id: string, project: Project | undefined, save: (id: string, patch: (project: Project) => Partial<Project>) => Promise<void>) {
   if (!project) return allowedBy(chatRules(messages, id));
   const rules = project.alwaysAllowed ?? [];
-  const added = answeredNow(messages, id);
+  const added = answeredNow(messages, id, Date.now(), true).filter((rule) => rule.kind === "web");
   const next = withRules(rules, added);
-  if (next.length > rules.length)
+  if (next.some((rule) => !rules.includes(rule)))
     save(project.id, (current) => ({ alwaysAllowed: withRules(current.alwaysAllowed ?? [], added) })).catch((error: unknown) =>
       toast.error("Couldn't save the Always allow rule", { description: `It holds for this reply only. ${error instanceof Error ? ipcMessage(error) : ""}`.trim() })
     );
@@ -211,7 +212,7 @@ function useSessionCore({
         const run = chatRuns.get(id) ?? { model: currentSettings.value?.model ?? "", effort: "high", approval: currentSettings.value?.defaultApproval ?? "ask", planFirst: false };
         const project = ephemeral ? undefined : projectOf(id);
         const allowed = allowedFor(messages, id, project, updateProject);
-        return { body: { ...currentSettings.value, ...extraBody, ...body, id, messages, resetContextAnchor: trigger === "regenerate-message" || Boolean(messageId && messages.at(-1)?.role === "user"), allowed, ...run, ...currentRuntime(run, project) } };
+        return { body: { ...currentSettings.value, ...extraBody, ...body, id, messages, approvalEphemeral: ephemeral || thread.temporary, resetContextAnchor: trigger === "regenerate-message" || Boolean(messageId && messages.at(-1)?.role === "user"), allowed, ...run, ...currentRuntime(run, project) } };
       },
     });
     if (ephemeral) return http;
@@ -276,6 +277,11 @@ function useSessionCore({
       if (message.role === "assistant" && !isAbort && !failed && message.metadata?.interrupted)
         chat.setMessages((current) => current.map((item) => (item.id === message.id ? settleResumed(item) : item)));
       if (ephemeral || isAbort) return;
+      if (hasPendingApproval(messages)) now.updateThread(thread.id, { messages });
+      const reviewProject = projectOf(thread.id);
+      const grants = reviewProject && grantedCommands(messages, thread.id, reviewProject.id);
+      if (reviewProject && grants?.length)
+        void updateProject(reviewProject.id, (current) => ({ alwaysAllowed: withRules(current.alwaysAllowed ?? [], grants) })).catch(() => toast.error("Could not save the Always allow rule."));
       // A reply that paused on a plan, a command or a question waits for the person rather than finishing.
       const waiting = !failed && hasPendingApproval(messages);
       if (!now.active && !failed && !waiting) toast.success(`“${now.title}” finished`);
@@ -286,6 +292,7 @@ function useSessionCore({
           title: failed ? "Response failed" : waiting ? "Action required" : "Response complete",
           body: now.title,
           sound: now.general.notifySound,
+          approvalId: waiting ? pendingApprovalOf(messages)?.part.approval.id : undefined,
         });
       // The first finished reply can give the chat its name.
       if (!failed && !waiting && now.general.chatTitles === "model" && !now.temporary && messages.filter((m) => m.role === "assistant").length === 1)
@@ -301,6 +308,25 @@ function useSessionCore({
   // An approval the worker no longer holds (the app restarted, or it waited too long) can't be answered: the chat isn't waiting.
   const lastMessage = chat.messages.at(-1);
   const pendingApproval = hasPendingApproval(chat.messages) && !(lastMessage && approvalExpired(lastMessage));
+  useEffect(() => {
+    const desktop = window.endurance;
+    if (!desktop || busy || !pendingApproval) return;
+    let checking = false;
+    const answer = async () => {
+      if (checking) return;
+      checking = true;
+      try {
+        const action = await desktop.takeApprovalAction(thread.id);
+        const current = pendingApprovalOf(chat.messages);
+        if (action && current?.part.approval.id === action.approvalId)
+          await chat.addToolApprovalResponse({ id: action.approvalId, approved: action.approved, reason: action.approved ? "once" : "User denied" });
+      } finally {
+        checking = false;
+      }
+    };
+    void answer().catch(() => {});
+    return desktop.onOpenChat((id) => { if (id === thread.id) void answer().catch(() => {}); });
+  }, [busy, chat, pendingApproval, thread.id]);
   // Shown while the reply waits on the model loading or a document being read; it ends with the reply.
   const [waitStatus, setWaitStatus] = useState<string>();
   if (waitStatus && !busy) setWaitStatus(undefined);

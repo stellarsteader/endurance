@@ -34,7 +34,7 @@ import {
 import { ipcMessage } from "@/lib/desktop";
 import { attachableImage, attachmentUrl, claimedImageFormat, documentFormat, MAC_IMAGE_FORMATS } from "@/lib/attachments";
 import { ImageError, prepareImage } from "@/lib/prepare-image";
-import { waitingQuestion } from "@/lib/interrupted";
+import { declineApprovals, waitingQuestion } from "@/lib/interrupted";
 import { NOT_BROWSING, recall, sentPrompts, type Recall } from "@/lib/prompt-recall";
 import { useStore } from "@/lib/store";
 import type { Approval } from "@/lib/types";
@@ -482,6 +482,15 @@ export function Composer() {
   const menuOpen = Boolean(menu && (menu.items.length > 0 || notice) && dismissedFor !== value);
   const menuActive = menuOpen && Boolean(menu?.items.length);
   const hasMessage = value.trim().length > 0 || attachments.files.length > 0;
+  const stop = async () => {
+    if (!pendingApproval || busy) return chat.stop();
+    try {
+      await window.endurance?.stopApproval(thread.id, isSide || thread.temporary);
+      chat.setMessages((messages) => messages.map((message, index) => index === messages.length - 1 ? declineApprovals(message, "Stopped") : message));
+    } catch {
+      toast.error("Could not stop the approval.");
+    }
+  };
   const waiting = busy || pendingApproval;
   const asked = !busy && Boolean(waitingQuestion(chat.messages));
   const sendsNow = busy && general.enterWhileBusy === "send";
@@ -675,7 +684,7 @@ export function Composer() {
     }
   };
 
-  const submitStatus = busy && !hasMessage ? chat.status : undefined;
+  const submitStatus = !hasMessage ? busy ? chat.status : pendingApproval ? "submitted" : undefined : undefined;
 
   return (
     <div className="@container/composer relative mx-auto w-full max-w-(--chat-width) px-3 pb-1.5">
@@ -775,6 +784,7 @@ export function Composer() {
                 >
                   <MicIcon className="size-4" />
                 </PromptInputButton>
+                {pendingApproval && !busy && hasMessage && <PromptInputSubmit className="size-7 rounded-full" onStop={stop} size="icon-sm" status="submitted" />}
                 {waiting && hasMessage ? (
                   <PromptInputButton
                     aria-label={submitLabel}
@@ -787,7 +797,7 @@ export function Composer() {
                     {sendsNow || answersQuestion ? <ArrowUpIcon className="size-4" /> : <ListPlusIcon className="size-4" />}
                   </PromptInputButton>
                 ) : (
-                  <PromptInputSubmit className="size-7 rounded-full" onStop={chat.stop} size="icon-sm" status={submitStatus}>
+                  <PromptInputSubmit className="size-7 rounded-full" onStop={stop} size="icon-sm" status={submitStatus}>
                     {submitStatus ? undefined : <ArrowUpIcon className="size-4" />}
                   </PromptInputSubmit>
                 )}

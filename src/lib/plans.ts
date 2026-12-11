@@ -95,9 +95,14 @@ export function replacePlanCard(messages: AppUIMessage[], edit: PlanEdit, propos
   const target = last.parts.find((part) => isPlanCard(part) && part.toolCallId === edit.toolCallId &&
     part.state === "approval-requested" && planKey(planOfCard(part)) === planKey(edit));
   if (!target) return messages;
-  const parts = last.parts.map((part) => part === target && isPlanCard(part) && part.state === "approval-requested" ? {
-    ...part, input: proposal, approval: { id: planApprovalId(proposal) },
-  } : part);
+  const approvalId = planApprovalId(proposal);
+  const parts = last.parts.map((part) => {
+    if (part === target && isPlanCard(part) && part.state === "approval-requested")
+      return { ...part, input: proposal, approval: { id: approvalId } };
+    if (part.type === "data-approval-pending" && part.data.toolCallId === edit.toolCallId)
+      return { ...part, data: { ...part.data, approvalId } };
+    return part;
+  });
   return [...messages.slice(0, -1), { ...last, parts }];
 }
 
