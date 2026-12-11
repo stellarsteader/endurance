@@ -121,6 +121,12 @@ export interface ConnectionTest {
   headers: Record<string, string> | null;
   moveSecrets?: boolean;
 }
+
+export interface AgentBrowserNavigation {
+  id: string;
+  kind: "new" | "navigate";
+}
+
 export interface DesktopAPI {
   platform: string;
   /** The saved connections. The first call after an update moves settings from `legacy` once. */
@@ -187,6 +193,9 @@ export interface DesktopAPI {
   notify(notice: ChatNotice): void;
   /** A notification was clicked: the chat it was about should open. */
   onOpenChat(listener: (chatId: string) => void): () => void;
+  onCloseActive(listener: () => void): () => void;
+  setTerminalFocused(focused: boolean): void;
+  onAgentBrowserNavigation(listener: (event: AgentBrowserNavigation) => void): () => void;
 }
 declare global {
   interface Window { endurance?: DesktopAPI }

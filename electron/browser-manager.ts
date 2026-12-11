@@ -9,6 +9,7 @@ import { fitBrowserText } from "../src/browser/snapshot";
 import { urlKey } from "../src/harness/web";
 import { base64Size, IMAGE_BYTES, IMAGE_SIDE } from "../src/lib/attachments";
 import { MAX_TERMINALS } from "../src/lib/terminal-api";
+import type { AgentBrowserNavigation } from "../src/lib/desktop";
 import { resolveBrowserHost, browserURL, clearBrowserProfile, embeddedBackend, embeddedTab, startBrowserNavigation, type EmbeddedContext } from "./browser-backend";
 import type { BrowserCheck, BrowserInput, BrowserResult, BrowserTabInfo, BrowserTool } from "../src/browser/types";
 
@@ -32,6 +33,19 @@ const CLEANUP = new Set<Promise<void>>();
 // Match the terminal's four live sessions per project.
 const MAX_TABS = MAX_TERMINALS;
 let nextRef = 0;
+
+export function sendCloseActive(owner: WebContents) {
+  if (!owner.isDestroyed()) owner.send("window:close-active");
+}
+
+export function watchCloseActive(contents: WebContents, owner: WebContents, passThrough?: () => boolean) {
+  contents.on("before-input-event", (event, input) => {
+    const mod = process.platform === "darwin" ? input.meta && !input.control : input.control && !input.meta;
+    if (input.type !== "keyDown" || !mod || input.alt || input.shift || input.key.toLowerCase() !== "w" || passThrough?.()) return;
+    event.preventDefault();
+    if (!input.isAutoRepeat) sendCloseActive(owner);
+  });
+}
 
 export function setBrowserLocalGrants(id: string, grants: ReadonlySet<string>) {
   if (!deleting.has(id)) localGrants.set(id, grants);
@@ -60,9 +74,9 @@ export class BrowserChat {
 
   private active() { return this.selected && this.tabs.get(this.selected) || undefined; }
 
-  private publish(used = false) {
+  private publish() {
     if (this.owner.isDestroyed()) return;
-    this.owner.send("browser:state", { id: this.id, ...this.state(), used });
+    this.owner.send("browser:state", { id: this.id, ...this.state() });
   }
 
   state(): { tabs: BrowserTabInfo[]; active?: string } {
@@ -91,6 +105,7 @@ export class BrowserChat {
     const content = window?.getContentBounds();
     for (const tab of this.tabs.values()) {
       const visible = Boolean(content && box && tab.id === this.selected);
+      if (!visible && window?.isFocused() && !tab.view.webContents.isDestroyed() && tab.view.webContents.isFocused()) this.owner.focus();
       tab.view.setVisible(visible);
       if (!visible || !box || !content) continue;
       const x = Math.max(0, Math.round(box.x * zoom));
@@ -123,6 +138,7 @@ export class BrowserChat {
     void ready.catch(() => { if (this.tabs.has(id)) this.close(id); });
     this.tabs.set(id, tab);
     const contents = view.webContents;
+    watchCloseActive(contents, this.owner);
     contents.on("page-title-updated", () => this.publish());
     contents.on("did-start-loading", () => this.publish());
     contents.on("did-stop-loading", () => this.publish());
@@ -192,7 +208,11 @@ export class BrowserChat {
     this.tabs.delete(id);
     tab.gone?.();
     if (tab.context.private) for (const item of tab.downloads) item.cancel();
-    if (!this.owner.isDestroyed()) BrowserWindow.fromWebContents(this.owner)?.contentView.removeChildView(tab.view);
+    if (!this.owner.isDestroyed()) {
+      const window = BrowserWindow.fromWebContents(this.owner);
+      if (window?.isFocused() && !tab.view.webContents.isDestroyed() && tab.view.webContents.isFocused()) this.owner.focus();
+      window?.contentView.removeChildView(tab.view);
+    }
     tab.page.detach();
     embeddedBackend.closeTab(tab.view);
     if (tab.context.private && ![...this.tabs.values()].some((other) => other.context === tab.context)) {
@@ -251,7 +271,6 @@ export class BrowserChat {
     if (check.error) return { text: check.error, failed: true, tabUrl: check.tabUrl };
     if (check.stamp !== stamp) return { text: "The browser changed while this action was waiting. Check the page again.", failed: true, tabUrl: check.tabUrl };
     signal.throwIfAborted();
-    this.publish(true);
     if (tool === "browser_tabs" && input.action === "list") return { text: [...this.tabs.values()].map((tab) =>
       `${tab.id}${tab.id === this.selected ? " selected" : ""}${tab.context.private ? " private" : ""}`).join("\n") || "No browser tabs are open." };
     let tab = this.target(tool, input);
@@ -297,6 +316,9 @@ export class BrowserChat {
         signal.throwIfAborted();
         stop = startBrowserNavigation(tab.view.webContents, navigation);
         const url = browserURL(input.url!);
+        if (!this.owner.isDestroyed()) {
+          this.owner.send("browser:agent-navigation", { id: this.id, kind: opened ? "new" : "navigate" } satisfies AgentBrowserNavigation);
+        }
         sent = true;
         await tab.page.navigate(url, signal);
       } else if (tool === "browser_tabs") {

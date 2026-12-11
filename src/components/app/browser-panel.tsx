@@ -1,7 +1,7 @@
 "use client";
 
 import { ArrowLeftIcon, ArrowRightIcon, GlobeIcon, PlusIcon, RotateCwIcon, ShieldIcon, SquareIcon, XIcon } from "lucide-react";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import type { BrowserBounds, BrowserControl, BrowserState } from "@/lib/browser-api";
 import { cn } from "@/lib/utils";
@@ -72,7 +72,7 @@ export function BrowserPanel({ id }: { id: string }) {
 
   useEffect(() => { setPrompt(""); }, [tab?.id, tab?.dialog]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!api || !active || !tab || tab.dialog !== undefined) return;
     let frame = 0;
     let previous: string | undefined;
@@ -135,7 +135,19 @@ export function BrowserPanel({ id }: { id: string }) {
       </form>
       {problem && <p role="alert" className="shrink-0 px-3 py-1 text-[13px] text-destructive">{problem}</p>}
       {tab?.dialog !== undefined ? (
-        <form className="flex flex-col gap-2 p-3 text-[13px] leading-[1.4]" onSubmit={(event) => { event.preventDefault(); control("accept", prompt); }}>
+        <form
+          aria-label="Browser dialog"
+          className="flex flex-col gap-2 p-3 text-[13px] leading-[1.4]"
+          data-open=""
+          onKeyDown={(event) => {
+            if (event.key !== "Escape") return;
+            event.preventDefault();
+            event.stopPropagation();
+            control("dismiss");
+          }}
+          onSubmit={(event) => { event.preventDefault(); control("accept", prompt); }}
+          role="dialog"
+        >
           <p>{tab.dialog || "The page is asking for confirmation."}</p>
           {tab.dialogType === "prompt" && <input aria-label="Dialog response" className="h-7 rounded-md border bg-background px-1.5" onChange={(event) => setPrompt(event.target.value)} value={prompt} />}
           <div className="flex gap-2">

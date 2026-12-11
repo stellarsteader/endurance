@@ -6,7 +6,7 @@ import { installHistoryBridge } from "./history-preload";
 import { installVoiceBridge } from "./voice-preload";
 import { installTerminalBridge } from "./terminal-preload";
 import { installUpdatesBridge } from "./updates-preload";
-import type { CatalogResult, ChatEvent, DesktopAPI } from "../src/lib/desktop";
+import type { AgentBrowserNavigation, CatalogResult, ChatEvent, DesktopAPI } from "../src/lib/desktop";
 import type { ConnectionView } from "../src/lib/connections";
 
 function subscribe<T>(channel: string, listener: (value: T) => void) {
@@ -52,6 +52,9 @@ const api: DesktopAPI = {
   titleChat: (body) => ipcRenderer.invoke("chat:title", body),
   notify: (notice) => ipcRenderer.send("chat:notify", notice),
   onOpenChat: (listener) => subscribe<string>("chat:open", listener),
+  onCloseActive: (listener) => subscribe<void>("window:close-active", listener),
+  setTerminalFocused: (focused) => ipcRenderer.send("window:terminal-focus", focused),
+  onAgentBrowserNavigation: (listener) => subscribe<AgentBrowserNavigation>("browser:agent-navigation", listener),
 };
 contextBridge.exposeInMainWorld("endurance", api);
 installModelSettingsBridge();

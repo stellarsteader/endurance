@@ -1,5 +1,5 @@
 import { bindBrowserRun, browserMessage, closeBrowserRuns, endBrowserRun, registerBrowserIPC } from "./browser-ipc";
-import { browsersRunning, closeBrowsers } from "./browser-manager";
+import { browsersRunning, closeBrowsers, sendCloseActive, watchCloseActive } from "./browser-manager";
 import { app, BrowserWindow, ipcMain, Menu, nativeImage, net, Notification, protocol, shell, utilityProcess } from "electron";
 import type { IpcMainEvent, IpcMainInvokeEvent, UtilityProcess, WebContents } from "electron";
 import { join, resolve, sep } from "node:path";
@@ -24,6 +24,7 @@ import type { AttachmentAsk } from "../src/harness/attachments";
 const identity = configureIdentity(app);
 protocol.registerSchemesAsPrivileged([{ scheme: "endurance", privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true } }]);
 const clients = new Map<string, WebContents>();
+const focusedTerminals = new WeakSet<WebContents>();
 /** /compact requests waiting for the worker, with the window that asked. */
 const compactions = new Map<string, { owner: WebContents; resolve: (result: CompactResult) => void; reject: (error: Error) => void }>();
 /** Chat names the worker is writing (harness/title), by request. Each settles with a name or none. */
@@ -151,13 +152,17 @@ async function openWindow() {
     webPreferences: { preload: join(import.meta.dirname, "../preload/index.cjs"), contextIsolation: true, nodeIntegration: false, sandbox: true, webviewTag: false },
   });
   mainWindow = window;
+  watchCloseActive(window.webContents, window.webContents, () => process.platform !== "darwin" && focusedTerminals.has(window.webContents));
   window.on("page-title-updated", (event) => { event.preventDefault(); window.setTitle(identity.name); });
   window.once("ready-to-show", () => window.show());
   window.on("close", () => {
     if (!window.isMaximized() && !window.isFullScreen()) writeFileSync(join(app.getPath("userData"), "window.json"), JSON.stringify(window.getBounds()));
     cancelOwned(window.webContents);
   });
-  window.webContents.on("render-process-gone", () => cancelOwned(window.webContents));
+  window.webContents.on("render-process-gone", () => {
+    focusedTerminals.delete(window.webContents);
+    cancelOwned(window.webContents);
+  });
   window.webContents.on("will-navigate", (event) => event.preventDefault());
   window.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https?:\/\//.test(url)) void shell.openExternal(url);
@@ -184,10 +189,37 @@ else {
       headers.set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob: https:; connect-src 'self' blob: data:; media-src 'self' blob: data:; frame-src https: http: about: blob:");
       return new Response(response.body, { status: response.status, headers });
     });
-    Menu.setApplicationMenu(Menu.buildFromTemplate([{ role: "appMenu" }, { role: "editMenu" }, { role: "viewMenu" }, { role: "windowMenu" }]));
+    Menu.setApplicationMenu(Menu.buildFromTemplate([
+      { role: "appMenu" },
+      { role: "editMenu" },
+      { role: "viewMenu" },
+      {
+        role: "windowMenu",
+        submenu: [
+          { role: "minimize" },
+          ...(process.platform === "darwin" ? [{ role: "zoom" } as const] : []),
+          {
+            label: "Close Active",
+            accelerator: "CommandOrControl+W",
+            // Windows and Linux use before-input-event so a focused shell can receive Ctrl+W.
+            registerAccelerator: false,
+            click: () => {
+              const focused = BrowserWindow.getFocusedWindow();
+              if (focused) sendCloseActive(focused.webContents);
+            },
+          },
+          ...(process.platform === "darwin" ? [{ type: "separator" } as const, { role: "front" } as const] : []),
+        ],
+      },
+    ]));
     // Development runs inside the stock Electron.app, whose bundle carries Electron's icon. Packaged builds get
     // resources/icons/icon.icns from electron-builder instead.
     if (!app.isPackaged) app.dock?.setIcon(resolve(import.meta.dirname, "../../resources/icons/icon.png"));
+    ipcMain.on("window:terminal-focus", (event, focused: unknown) => {
+      trusted(event);
+      if (focused === true) focusedTerminals.add(event.sender);
+      if (focused === false) focusedTerminals.delete(event.sender);
+    });
     registerConnectionsIPC(trusted);
     ipcMain.handle("chat:start", async (event, id: string, body: string) => {
       trusted(event);

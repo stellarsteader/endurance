@@ -9,7 +9,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { hasPendingApproval, messageText } from "@/lib/derive";
 import { approvalExpired, declineApprovals, settleResumed, skippedNote, unansweredApprovals } from "@/lib/interrupted";
 import { resolveEffort, thinkingControl } from "@/lib/thinking-switch";
-import { currentSettings, currentWorkspace, useStore, type Project, type Thread, type WorkspaceTab } from "@/lib/store";
+import { currentSettings, currentWorkspace, hasMessages, useStore, type Project, type Thread, type WorkspaceTab } from "@/lib/store";
 import { showChat } from "@/lib/visible-chats";
 import type { AppUIMessage, Approval, ChatChoice, Effort } from "@/lib/types";
 import { chatModelId, nextChoice } from "@/lib/chat-choice";
@@ -22,22 +22,30 @@ import { readingModelFor } from "@/features/model-settings/feature-models";
 import { useChat } from "@ai-sdk/react";
 import { useAISDKRuntime } from "@assistant-ui/react-ai-sdk";
 import { AssistantRuntimeProvider } from "@assistant-ui/react";
-import { DefaultChatTransport, lastAssistantMessageIsCompleteWithApprovalResponses } from "ai";
+import { DefaultChatTransport, lastAssistantMessageIsCompleteWithApprovalResponses, type ChatTransport } from "ai";
 import {
   Maximize2Icon,
   MessageCirclePlusIcon,
   Minimize2Icon,
+  PanelRightIcon,
   PlusIcon,
   XIcon,
 } from "lucide-react";
 import { nanoid } from "nanoid";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { toast } from "sonner";
 import { Composer } from "./composer";
 import { SessionContext, type QueuedMessage, type SessionValue } from "./session-context";
 import { ChatTitleBar, WindowControls, WorkspaceToggle } from "./title-bar";
 import { ThreadView } from "./thread";
 import { WorkspacePanel, WorkspaceTabList } from "./workspace-panel";
+
+const CLOSE_CHAT_VIEW = "endurance:close-active-chat-view";
+
+export function closeActiveChatView() {
+  window.dispatchEvent(new Event(CLOSE_CHAT_VIEW));
+}
 
 /** The project a chat belongs to now, from the store as of the last render. */
 function projectOf(threadId: string) {
@@ -170,20 +178,30 @@ function useSessionCore({
   // A side chat is not in the store, so it keeps its choice here; it starts from its parent's.
   const [sideChoice, setSideChoice] = useState<ChatChoice | undefined>(thread.choice);
   const choice = ephemeral ? sideChoice : thread.choice;
-  const [transport] = useState(
-    () =>
-      new DefaultChatTransport<AppUIMessage>({
-        api: "/api/chat",
-        fetch: chatFetch,
-        // Read at send time: the chat may have been moved into or out of a project since this was created.
-        prepareSendMessagesRequest: ({ messages, id, body }) => {
-          const run = chatRuns.get(id) ?? { model: currentSettings.value?.model ?? "", effort: "high", approval: currentSettings.value?.defaultApproval ?? "ask", planFirst: false };
-          const project = ephemeral ? undefined : projectOf(id);
-          const allowed = allowedFor(messages, id, project, updateProject);
-          return { body: { ...currentSettings.value, ...extraBody, ...body, id, messages, allowed, ...run, ...currentRuntime(run, project) } };
-        },
-      })
-  );
+  const [transport] = useState<ChatTransport<AppUIMessage>>(() => {
+    const http = new DefaultChatTransport<AppUIMessage>({
+      api: "/api/chat",
+      fetch: chatFetch,
+      // Read at send time: the chat may have been moved into or out of a project since this was created.
+      prepareSendMessagesRequest: ({ messages, id, body }) => {
+        const run = chatRuns.get(id) ?? { model: currentSettings.value?.model ?? "", effort: "high", approval: currentSettings.value?.defaultApproval ?? "ask", planFirst: false };
+        const project = ephemeral ? undefined : projectOf(id);
+        const allowed = allowedFor(messages, id, project, updateProject);
+        return { body: { ...currentSettings.value, ...extraBody, ...body, id, messages, allowed, ...run, ...currentRuntime(run, project) } };
+      },
+    });
+    if (ephemeral) return http;
+    return {
+      resumeStreamIsReplay: http.resumeStreamIsReplay,
+      reconnectToStream: (request) => http.reconnectToStream(request),
+      sendMessages: (request) => {
+        const { chatId, messages } = request;
+        // Publish the first send before the composer clears its draft and navigation can prune the chat.
+        if (messages.length) updateThread(chatId, (thread) => hasMessages(thread) ? undefined : { messages });
+        return http.sendMessages(request);
+      },
+    };
+  });
 
   const chat = useChat<AppUIMessage>({
     id: thread.id,
@@ -251,8 +269,7 @@ function useSessionCore({
     },
   });
 
-  // The open chat and an open side chat are on screen; their requests go first when a runtime is busy.
-  useEffect(() => (active || ephemeral ? showChat(thread.id) : undefined), [active, ephemeral, thread.id]);
+  useEffect(() => (active ? showChat(thread.id) : undefined), [active, thread.id]);
 
   const runtime = useAISDKRuntime(chat, { joinStrategy: "none" });
 
@@ -491,11 +508,13 @@ function SideChat({
   info,
   parent,
   active,
+  host,
   ...shared
 }: {
   info: SideChatInfo;
   parent: Thread;
   active: boolean;
+  host: HTMLDivElement | null;
 } & Pick<CoreOptions, "workspaceTab" | "openWorkspace" | "focus" | "agentId" | "openAgent" | "openSideChat">) {
   const { settings } = useStore();
   const [thread] = useState<Thread>(() => ({
@@ -523,10 +542,13 @@ function SideChat({
 
   return (
     <SessionProviders {...core}>
-      <div className={cn("flex h-full min-h-0 flex-col", !active && "hidden")} data-drop-zone="side">
-        <ThreadView compact empty={<SideChatEmpty />} />
-        <Composer compact={core.compact} />
-      </div>
+      {active && host && createPortal(
+        <div className="flex h-full min-h-0 flex-col" data-drop-zone="side">
+          <ThreadView compact empty={<SideChatEmpty />} />
+          <Composer compact={core.compact} />
+        </div>,
+        host
+      )}
     </SessionProviders>
   );
 }
@@ -613,8 +635,8 @@ function PanelTab({
         <button
           aria-label={`Close ${label}`}
           className={cn(
-            "flex size-5 items-center justify-center rounded-md text-muted-foreground hover:bg-foreground/10 hover:text-foreground",
-            !active && "opacity-0 group-hover/tab:opacity-100"
+            "flex size-5 items-center justify-center rounded-md text-muted-foreground transition-opacity hover:bg-foreground/10 hover:text-foreground",
+            !active && "pointer-events-none opacity-0 group-focus-within/tab:pointer-events-auto group-focus-within/tab:opacity-100 group-hover/tab:pointer-events-auto group-hover/tab:opacity-100"
           )}
           onClick={onClose}
           type="button"
@@ -672,6 +694,7 @@ export function ChatSession({ thread, active }: { thread: Thread; active: boolea
   const [rightView, setRightView] = useState<string>("workspace");
   const [expanded, setExpanded] = useState(false);
   const [browserChatId, setBrowserChatId] = useState(thread.id);
+  const [sideChatHost, setSideChatHost] = useState<HTMLDivElement | null>(null);
   const sideBrowserIds = useRef(new Set<string>());
 
   useEffect(() => {
@@ -694,12 +717,13 @@ export function ChatSession({ thread, active }: { thread: Thread; active: boolea
 
   useEffect(() => {
     if (!active) return;
-    return window.enduranceBrowser?.onState((state) => {
-      if (!state.used || (state.id !== thread.id && !sideChats.some((chat) => chat.id === state.id))) return;
-      setBrowserChatId(state.id);
+    return window.endurance?.onAgentBrowserNavigation(({ id, kind }) => {
+      if (kind !== "new" && kind !== "navigate") return;
+      if (id !== thread.id && !sideBrowserIds.current.has(id)) return;
+      setBrowserChatId(id);
       openWorkspace("browser");
     });
-  }, [active, openWorkspace, sideChats, thread.id]);
+  }, [active, openWorkspace, thread.id]);
 
   const openAgent = useCallback((id: string | null) => {
     setAgentId(id ?? undefined);
@@ -718,7 +742,7 @@ export function ChatSession({ thread, active }: { thread: Thread; active: boolea
     setWorkspaceOpen(true);
   }, [setWorkspaceOpen]);
 
-  const closeSideChat = (id: string) => {
+  const closeSideChat = useCallback((id: string) => {
     window.enduranceBrowser?.closeChat(id);
     sideBrowserIds.current.delete(id);
     if (browserChatId === id) setBrowserChatId(thread.id);
@@ -726,7 +750,17 @@ export function ChatSession({ thread, active }: { thread: Thread; active: boolea
     setSideChats(remaining);
     if (rightView === id) setRightView(remaining.at(-1)?.id ?? "workspace");
     if (remaining.length === 0) setExpanded(false);
-  };
+  }, [browserChatId, rightView, sideChats, thread.id]);
+
+  useEffect(() => {
+    if (!active || !workspaceOpen) return;
+    const close = () => {
+      if (rightView === "workspace") setWorkspaceOpen(false);
+      else closeSideChat(rightView);
+    };
+    window.addEventListener(CLOSE_CHAT_VIEW, close);
+    return () => window.removeEventListener(CLOSE_CHAT_VIEW, close);
+  }, [active, closeSideChat, rightView, setWorkspaceOpen, workspaceOpen]);
 
   const core = useSessionCore({ thread, active, workspaceTab, openWorkspace, focus, agentId, openAgent, openSideChat });
   const shared = { workspaceTab, openWorkspace, focus, agentId, openAgent, openSideChat };
@@ -768,6 +802,12 @@ export function ChatSession({ thread, active }: { thread: Thread; active: boolea
                     {!showChat && !sidebarOpen && <WindowControls />}
                     <FadingTabRow>
                       <div className="flex w-max items-center gap-1">
+                        <PanelTab
+                          active={rightView === "workspace"}
+                          icon={<PanelRightIcon className="size-3.5" />}
+                          label="Workspace"
+                          onSelect={() => setRightView("workspace")}
+                        />
                         {sideChats.map((c) => (
                           <PanelTab
                             active={rightView === c.id}
@@ -799,9 +839,7 @@ export function ChatSession({ thread, active }: { thread: Thread; active: boolea
                       <div className={cn("min-h-0 flex-1", rightView !== "workspace" && "hidden")}>
                         <WorkspacePanel browserChatId={browserChatId} />
                       </div>
-                      {sideChats.map((c) => (
-                        <SideChat active={rightView === c.id} info={c} key={c.id} parent={thread} {...shared} />
-                      ))}
+                      <div className={cn("min-h-0 flex-1", rightView === "workspace" && "hidden")} ref={setSideChatHost} />
                     </div>
                   </div>
                 </Tabs>
@@ -810,6 +848,10 @@ export function ChatSession({ thread, active }: { thread: Thread; active: boolea
           )}
         </ResizablePanelGroup>
       </div>
+      {/* Keep the conversation and its draft mounted when the workspace is hidden. */}
+      {sideChats.map((c) => (
+        <SideChat active={active && showRight && rightView === c.id} host={sideChatHost} info={c} key={c.id} parent={thread} {...shared} />
+      ))}
     </SessionProviders>
   );
 }

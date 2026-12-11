@@ -4,13 +4,13 @@ import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/componen
 import { Toaster } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { StoreProvider, useStore } from "@/lib/store";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { AppearanceSettings } from "./appearance-settings";
 import { ConnectionsSettings } from "./connections-settings";
 import { ModelsSettings } from "@/features/model-settings/models-settings";
 import { ModelSettingsSync } from "@/features/model-settings/use-chat-models";
 import { DownloadsSync } from "@/features/model-settings/downloads";
-import { ChatSession } from "./chat-session";
+import { ChatSession, closeActiveChatView } from "./chat-session";
 import { LibraryPage } from "./library";
 import { HistorySettings, RecoveryNudge } from "./history-settings";
 import { VoiceSettings } from "./voice-settings";
@@ -20,7 +20,7 @@ import { VaultGate } from "./vault-gate";
 import { CommandPalette } from "./command-palette";
 import { openFindInChat } from "./find-bar";
 import { NewProjectHost, ProjectSettingsHost, Sidebar } from "./sidebar";
-import { WindowControls, WorkspaceToggle } from "./title-bar";
+import { WindowControls } from "./title-bar";
 
 function SidebarTopBar() {
   return (
@@ -34,14 +34,12 @@ function SettingsTitleBar({ withWindowControls }: { withWindowControls: boolean 
   return (
     <header className="desktop-drag flex h-10 shrink-0 select-none items-center gap-0.5 px-3">
       {withWindowControls && <WindowControls />}
-      <div className="min-w-0 flex-1" />
-      <WorkspaceToggle />
     </header>
   );
 }
 
 function Shortcuts() {
-  const { setSidebarOpen, setWorkspaceOpen, setPaletteOpen, setModelPickerOpen, newThread, paletteOpen } = useStore();
+  const { setSidebarOpen, setWorkspaceOpen, setPaletteOpen, setModelPickerOpen, newThread, paletteOpen, settingsSection, librarySection } = useStore();
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const mod = e.metaKey || e.ctrlKey;
@@ -53,7 +51,7 @@ function Shortcuts() {
       } else if (key === "b") {
         e.preventDefault();
         setSidebarOpen((v) => !v);
-      } else if (key === "j") {
+      } else if (key === "j" && settingsSection === null && librarySection === null) {
         e.preventDefault();
         setWorkspaceOpen((v) => !v);
       } else if (key === "/") {
@@ -69,8 +67,70 @@ function Shortcuts() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [setSidebarOpen, setWorkspaceOpen, setPaletteOpen, setModelPickerOpen, newThread, paletteOpen]);
+  }, [setSidebarOpen, setWorkspaceOpen, setPaletteOpen, setModelPickerOpen, newThread, paletteOpen, settingsSection, librarySection]);
+
+  useEffect(() => {
+    const desktop = window.endurance;
+    if (!desktop || desktop.platform === "darwin") return;
+    let focused: boolean | undefined;
+    const observer = new MutationObserver(() => update(document.activeElement));
+    const update = (target: EventTarget | null) => {
+      const next = target instanceof HTMLElement && Boolean(target.closest(".xterm")) && target.checkVisibility();
+      if (next === focused) return;
+      focused = next;
+      desktop.setTerminalFocused(focused);
+      // A focused terminal can be removed without firing focusout.
+      if (focused) observer.observe(document.body, { childList: true, subtree: true });
+      else observer.disconnect();
+    };
+    const focusIn = (event: FocusEvent) => update(event.target);
+    const focusOut = (event: FocusEvent) => update(event.relatedTarget);
+    document.addEventListener("focusin", focusIn);
+    document.addEventListener("focusout", focusOut);
+    update(document.activeElement);
+    return () => {
+      document.removeEventListener("focusin", focusIn);
+      document.removeEventListener("focusout", focusOut);
+      observer.disconnect();
+      if (focused) desktop.setTerminalFocused(false);
+    };
+  }, []);
+
   return null;
+}
+
+function dismissOverlay() {
+  const popups = document.querySelectorAll<HTMLElement>(
+    "[data-open]:is([role=dialog], [role=alertdialog], [role=menu], [data-slot=select-content])"
+  );
+  const popup = [...popups].findLast((item) => item.checkVisibility({ visibilityProperty: true }) && !item.closest("[inert]"));
+  if (!popup) return false;
+  // Use the popup's Escape handler without sending Escape to the composer.
+  popup.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+  return true;
+}
+
+function useCloseActive() {
+  const { paletteOpen, setPaletteOpen, settingsSection, setSettingsSection, librarySection, setLibrarySection } = useStore();
+  const closeActive = useCallback(() => {
+    if (dismissOverlay()) return;
+    if (paletteOpen) {
+      setPaletteOpen(false);
+      return;
+    }
+    const findButtons = [...document.querySelectorAll<HTMLButtonElement>("[role=search] button:is([aria-label=Close], [aria-label='Close find'])")]
+      .filter((button) => button.checkVisibility() && !button.closest("[inert]"));
+    const findClose = findButtons.find((button) => button.closest("[role=search]")?.contains(document.activeElement)) ?? findButtons.at(-1);
+    if (findClose) {
+      findClose.click();
+      return;
+    }
+    if (settingsSection !== null) setSettingsSection(null);
+    else if (librarySection !== null) setLibrarySection(null);
+    else closeActiveChatView();
+  }, [librarySection, paletteOpen, setLibrarySection, setPaletteOpen, setSettingsSection, settingsSection]);
+  useEffect(() => window.endurance?.onCloseActive(closeActive), [closeActive]);
+  return closeActive;
 }
 
 /** A clicked notification opens the chat it was about (Settings → General). */
@@ -112,6 +172,7 @@ function Sessions({ shown }: { shown: boolean }) {
 
 function Layout() {
   const { sidebarOpen, settingsSection, librarySection } = useStore();
+  const closeActive = useCloseActive();
   const page = settingsSection ?? librarySection;
   return (
     <div className="flex h-dvh flex-col overflow-hidden bg-background text-foreground">
@@ -163,7 +224,7 @@ function Layout() {
           </div>
         </ResizablePanel>
       </ResizablePanelGroup>
-      <CommandPalette />
+      <CommandPalette onCloseActive={closeActive} />
       <ProjectSettingsHost />
       <NewProjectHost />
       <Shortcuts />

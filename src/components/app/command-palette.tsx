@@ -25,12 +25,13 @@ import {
   PanelRightIcon,
   SquarePenIcon,
   TextSearchIcon,
+  XIcon,
 } from "lucide-react";
 import { useTheme } from "next-themes";
 import { openFindInChat } from "./find-bar";
 import { canExportChat, exportChat } from "./export-chat";
 
-export function CommandPalette() {
+export function CommandPalette({ onCloseActive }: { onCloseActive: () => void }) {
   const models = useChatModels();
   const {
     paletteOpen,
@@ -52,6 +53,7 @@ export function CommandPalette() {
   // Find works on the chat on screen, so it is offered only while one is.
   const { settingsSection, librarySection } = useStore();
   const chatOnScreen = settingsSection === null && librarySection === null;
+  const closeShortcut = typeof window !== "undefined" && window.endurance && window.endurance.platform !== "darwin" ? "Ctrl+W" : "⌘W";
 
   const run = (fn: () => void) => {
     fn();
@@ -74,13 +76,18 @@ export function CommandPalette() {
             <CommandItem onSelect={() => run(() => setSidebarOpen((v) => !v))}>
               <PanelLeftIcon /> Toggle sidebar <CommandShortcut>⌘B</CommandShortcut>
             </CommandItem>
-            <CommandItem onSelect={() => run(() => setWorkspaceOpen((v) => !v))}>
-              <PanelRightIcon /> Toggle workspace <CommandShortcut>⌘J</CommandShortcut>
+            <CommandItem onSelect={onCloseActive}>
+              <XIcon /> Close active <CommandShortcut>{closeShortcut}</CommandShortcut>
             </CommandItem>
             {chatOnScreen && (
-              <CommandItem onSelect={() => run(openFindInChat)}>
-                <TextSearchIcon /> Find in chat <CommandShortcut>⌘F</CommandShortcut>
-              </CommandItem>
+              <>
+                <CommandItem onSelect={() => run(() => setWorkspaceOpen((v) => !v))}>
+                  <PanelRightIcon /> Toggle workspace <CommandShortcut>⌘J</CommandShortcut>
+                </CommandItem>
+                <CommandItem onSelect={() => run(openFindInChat)}>
+                  <TextSearchIcon /> Find in chat <CommandShortcut>⌘F</CommandShortcut>
+                </CommandItem>
+              </>
             )}
             {active && hasMessages(active) && canExportChat() && (
               <>
