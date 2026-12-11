@@ -108,6 +108,7 @@ function cleanProject(input: StoredProject): StoredProject {
 const digest = (text: string) => createHash("sha256").update(text).digest("base64");
 const ATTACHMENT = /attachment:([a-f0-9]{64})/g;
 const CLEANUP_PENDING = "chatAttachmentCleanupPending";
+const BROWSER_CLEANUP = "browserCleanup/";
 const RESERVED_NAME = /^(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³]|CONIN\$|CONOUT\$)(?:\s*\.|$)/i;
 const INLINE_ATTACHMENT = /^data:[^,]*;base64,/i;
 
@@ -169,6 +170,18 @@ export class HistoryStore {
   private written = new Map<string, Map<string, { hash: string; position: number }>>();
   /** Attachment names changed by the last key rotation; a save from before it still names the old ones. */
   private renamed?: Map<string, string>;
+
+  static pendingBrowserCleanup(file: string) {
+    if (!existsSync(file)) return [];
+    const db = new DatabaseSync(file, { readOnly: true });
+    try {
+      if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'setting'").get()) return [];
+      return (db.prepare("SELECT substr(key, ?) AS id FROM setting WHERE key GLOB ?")
+        .all(BROWSER_CLEANUP.length + 1, `${BROWSER_CLEANUP}*`) as { id: string }[]).map(({ id }) => id).filter(validId);
+    } finally {
+      db.close();
+    }
+  }
 
   /** Whether the file holds an encrypted history (so a missing key means it cannot be read, not a first run). */
   static isEncrypted(file: string) {
@@ -525,22 +538,46 @@ export class HistoryStore {
   }
 
   /** Deleting a chat also deletes its request records, as in the original project lifecycle. */
-  deleteSession(id: string) {
+  deleteSession(id: string, browserIds: string[] = []) {
     if (!validId(id)) throw new Error("Invalid chat ID");
     this.transaction(() => {
       this.db.prepare("DELETE FROM session WHERE id = ?").run(id);
       this.db.prepare("DELETE FROM request WHERE session_id = ?").run(id);
+      this.markBrowserCleanup(browserIds);
     });
     this.written.delete(id);
   }
 
-  deleteAllChats(folder: Pick<AttachmentFolder, "removeUnreferenced">): DeleteChatsResult {
+  deleteAllChats(folder: Pick<AttachmentFolder, "removeUnreferenced">, browserIds: string[] = []): DeleteChatsResult & { browserIds: string[] } {
+    let deleted: string[] = [];
     this.transaction(() => {
+      const stored = this.db.prepare("SELECT id FROM session UNION SELECT session_id AS id FROM request").all() as { id: string }[];
+      deleted = [...new Set([...stored.map(({ id }) => id).filter(validId), ...browserIds])];
+      this.markBrowserCleanup(deleted);
       this.db.exec("DELETE FROM session; DELETE FROM request;");
       this.db.prepare("INSERT OR IGNORE INTO setting (key, value) VALUES (?, 'true')").run(CLEANUP_PENDING);
     });
     this.written.clear();
-    return this.finishChatDeletion(folder);
+    return { ...this.finishChatDeletion(folder), browserIds: deleted };
+  }
+
+  queueBrowserCleanup(ids: string[]) {
+    this.transaction(() => this.markBrowserCleanup(ids));
+  }
+
+  private markBrowserCleanup(ids: string[]) {
+    const mark = this.db.prepare("INSERT OR IGNORE INTO setting (key, value) VALUES (?, 'true')");
+    for (const id of ids) {
+      if (!validId(id)) throw new Error("Invalid browser chat.");
+      mark.run(BROWSER_CLEANUP + id);
+    }
+  }
+
+  completeBrowserCleanup(ids: string[]) {
+    this.transaction(() => {
+      const remove = this.db.prepare("DELETE FROM setting WHERE key = ?");
+      for (const id of ids) remove.run(BROWSER_CLEANUP + id);
+    });
   }
 
   finishChatDeletion(folder: Pick<AttachmentFolder, "removeUnreferenced">): DeleteChatsResult {

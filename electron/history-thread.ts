@@ -69,11 +69,13 @@ const methods = {
   listSessions: () => opened().store.listSessions(),
   messages: (session: string) => opened().store.messages(session),
   saveSession: (session: SessionInput) => opened().store.saveSession(session),
-  deleteSession: (id: string) => opened().store.deleteSession(id),
-  deleteAllChats() {
+  deleteSession: (id: string, browserIds: string[]) => opened().store.deleteSession(id, browserIds),
+  deleteAllChats(browserIds: string[]) {
     const { store, folder } = opened();
-    return store.deleteAllChats(folder);
+    return store.deleteAllChats(folder, browserIds);
   },
+  queueBrowserCleanup: (ids: string[]) => opened().store.queueBrowserCleanup(ids),
+  completeBrowserCleanup: (ids: string[]) => opened().store.completeBrowserCleanup(ids),
   writeChatsZip(file: string) {
     const { store, folder } = opened();
     return store.writeChatsZip(file, folder);

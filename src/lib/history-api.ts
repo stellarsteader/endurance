@@ -59,9 +59,10 @@ export interface HistoryAPI {
   /** One chat's messages, read when the chat is opened. */
   messages(sessionId: string): Promise<AppUIMessage[]>;
   saveSession(session: SessionInput): Promise<void>;
-  deleteSession(id: string): Promise<void>;
-  exportAllChats(): Promise<"saved" | "canceled">;
-  deleteAllChats(): Promise<DeleteChatsResult>;
+  deleteSession(id: string, browserIds: string[]): Promise<void>;
+  prepareChatExport(): Promise<string | undefined>;
+  exportAllChats(ticket: string): Promise<"saved" | "canceled">;
+  deleteAllChats(browserIds: string[]): Promise<DeleteChatsResult>;
   requests(): Promise<HistoryRequest[]>;
   deleteRequest(id: string): Promise<void>;
   clearRequests(): Promise<void>;

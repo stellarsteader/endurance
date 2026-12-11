@@ -31,8 +31,8 @@ export function endBrowserRun(run: string) {
   active?.controller.abort();
 }
 
-export function forgetBrowserChat(chat: string, owner: WebContents) {
-  for (const active of runs.values()) if (active.chat === chat && active.owner === owner) active.controller.abort();
+export function forgetBrowserChat(chat: string, owner?: WebContents) {
+  for (const active of runs.values()) if (active.chat === chat && (!owner || active.owner === owner)) active.controller.abort();
   return deleteBrowserChat(chat, owner);
 }
 
@@ -89,7 +89,7 @@ function bounds(value: unknown): BrowserBounds | undefined {
   return { x, y, width, height };
 }
 
-export function registerBrowserIPC(trusted: Trust) {
+export function registerBrowserIPC(trusted: Trust, deleteProfile: (id: string, owner: WebContents) => Promise<void>) {
   const get = (event: IpcMainInvokeEvent | IpcMainEvent, id: unknown) => {
     trusted(event);
     if (!validBrowserChat(id)) throw new Error("Invalid browser chat.");
@@ -115,6 +115,6 @@ export function registerBrowserIPC(trusted: Trust) {
   });
   ipcMain.on("browser:close-chat", (event, id: unknown) => {
     trusted(event);
-    if (validBrowserChat(id)) void forgetBrowserChat(id, event.sender).catch(() => {});
+    if (validBrowserChat(id)) void deleteProfile(id, event.sender).catch(() => {});
   });
 }

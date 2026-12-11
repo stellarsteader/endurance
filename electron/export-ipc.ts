@@ -3,6 +3,7 @@
  * writes a full archive. The window never learns or names a path.
  */
 import { app, BrowserWindow, dialog, ipcMain, type IpcMainEvent, type IpcMainInvokeEvent } from "electron";
+import type { WebContents } from "electron";
 import { randomUUID } from "node:crypto";
 import { rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -22,6 +23,7 @@ async function chooseExportFile(event: IpcMainInvokeEvent, name: string, filter:
 }
 
 export function registerExportIPC(trusted: (event: IpcMainInvokeEvent | IpcMainEvent) => void) {
+  const destinations = new WeakMap<WebContents, { ticket: string; file: string }>();
   ipcMain.handle("chat:export", async (event, filename: unknown, format: unknown, text: unknown) => {
     trusted(event);
     if (typeof format !== "string" || !EXPORT_FORMATS.includes(format as ChatExportFormat)) throw new Error("Invalid export");
@@ -35,13 +37,24 @@ export function registerExportIPC(trusted: (event: IpcMainInvokeEvent | IpcMainE
     await writeFile(file, text, "utf8");
     return "saved";
   });
-  ipcMain.handle("history:export-all", async (event) => {
+  ipcMain.handle("history:prepare-export", async (event) => {
     trusted(event);
+    destinations.delete(event.sender);
     await history("settings");
     const now = new Date();
     const date = [now.getFullYear(), now.getMonth() + 1, now.getDate()].map((part) => String(part).padStart(2, "0")).join("-");
     const file = await chooseExportFile(event, `Endurance chats ${date}.zip`, { name: "ZIP archive", extensions: ["zip"] });
-    if (!file) return "canceled";
+    if (!file) return;
+    const ticket = randomUUID();
+    destinations.set(event.sender, { ticket, file });
+    return ticket;
+  });
+  ipcMain.handle("history:export-all", async (event, ticket: unknown) => {
+    trusted(event);
+    const destination = destinations.get(event.sender);
+    if (!destination || destination.ticket !== ticket) return "canceled";
+    destinations.delete(event.sender);
+    const { file } = destination;
     const temporary = join(dirname(file), `.endurance-chats-${randomUUID()}.tmp`);
     try {
       await history("writeChatsZip", temporary);

@@ -7,7 +7,7 @@ import { pathToFileURL } from "node:url";
 import { readFileSync, writeFileSync } from "node:fs";
 import { registerModelSettingsIPC } from "./model-settings-ipc";
 import { attachWorkspace, registerWorkspaceIPC } from "./workspace-ipc";
-import { recordCancel, recordEvent, recordStart, registerHistoryIPC } from "./history-ipc";
+import { deleteEphemeralBrowser, recordCancel, recordEvent, recordStart, registerHistoryIPC } from "./history-ipc";
 import { registerConnectionsIPC, resolveConnection } from "./connections-ipc";
 import { InsecureAddressError } from "../src/lib/connections";
 import { answerAttachment, registerAttachmentsIPC } from "./attachments-ipc";
@@ -310,7 +310,7 @@ else {
     registerVoiceIPC(trusted, engine);
     registerExportIPC(trusted);
     registerTerminalIPC(trusted);
-    registerBrowserIPC(trusted);
+    registerBrowserIPC(trusted, deleteEphemeralBrowser);
     registerUpdatesIPC(trusted);
     registerStorageIPC(trusted);
     await openWindow();

@@ -26,10 +26,12 @@ interface Tab {
 
 const chats = new Map<string, BrowserChat>();
 const localGrants = new Map<string, ReadonlySet<string>>();
-const deleting = new Map<string, Promise<void>>();
+const deleting = new Map<string, Promise<boolean>>();
+const retired = new Set<string>();
+const clearedInProcess = new Map<string, boolean>();
 const watched = new WeakSet<WebContents>();
 const visibleChats = new WeakMap<WebContents, BrowserChat>();
-const CLEANUP = new Set<Promise<void>>();
+const CLEANUP = new Set<Promise<unknown>>();
 // Match the terminal's four live sessions per project.
 const MAX_TABS = MAX_TERMINALS;
 let nextRef = 0;
@@ -48,7 +50,7 @@ export function watchCloseActive(contents: WebContents, owner: WebContents, pass
 }
 
 export function setBrowserLocalGrants(id: string, grants: ReadonlySet<string>) {
-  if (!deleting.has(id)) localGrants.set(id, grants);
+  if (!retired.has(id)) localGrants.set(id, grants);
 }
 
 export function validBrowserChat(value: unknown): value is string {
@@ -228,7 +230,11 @@ export class BrowserChat {
   destroy() {
     this.disposed = true;
     this.place();
+    const closed = [...this.tabs.values()].map(({ view: { webContents } }) => webContents.isDestroyed()
+      ? Promise.resolve()
+      : new Promise<void>((resolve) => webContents.once("destroyed", resolve)));
     for (const id of [...this.tabs.keys()]) this.close(id);
+    return Promise.all(closed);
   }
 
   private target(tool: BrowserTool, input: BrowserInput) {
@@ -424,7 +430,7 @@ export function existingBrowserChat(id: string, owner: WebContents) {
 }
 
 export function browserChat(id: string, owner: WebContents) {
-  if (deleting.has(id)) throw new PageError("This browser is being deleted.");
+  if (retired.has(id)) throw new PageError("This chat was deleted.");
   const existing = chats.get(id);
   if (existing) {
     if (existing.owner !== owner) throw new Error("This browser belongs to another window.");
@@ -441,21 +447,26 @@ export function browserChat(id: string, owner: WebContents) {
   return chat;
 }
 
-export function closeBrowserChat(id: string, owner: WebContents) {
+export function closeBrowserChat(id: string, owner?: WebContents) {
   const chat = chats.get(id);
-  if (chat?.owner !== owner) return;
+  if (!chat || (owner && chat.owner !== owner)) return;
   chats.delete(id);
-  chat.destroy();
+  return chat.destroy();
 }
 
-export function deleteBrowserChat(id: string, owner: WebContents) {
+export async function deleteBrowserChat(id: string, owner?: WebContents) {
   const chat = chats.get(id);
-  if (chat && chat.owner !== owner) return Promise.resolve();
+  if (chat && owner && chat.owner !== owner) return false;
   const pending = deleting.get(id);
   if (pending) return pending;
-  closeBrowserChat(id, owner);
+  const cleared = clearedInProcess.get(id);
+  if (cleared !== undefined) return cleared;
+  retired.add(id);
   localGrants.delete(id);
-  const done = clearBrowserProfile(id);
+  const done = Promise.resolve(closeBrowserChat(id, owner)).then(() => clearBrowserProfile(id)).then((removed) => {
+    clearedInProcess.set(id, removed);
+    return removed;
+  });
   deleting.set(id, done);
   CLEANUP.add(done);
   const finish = () => { deleting.delete(id); CLEANUP.delete(done); };
@@ -465,8 +476,8 @@ export function deleteBrowserChat(id: string, owner: WebContents) {
 
 export const browsersRunning = () => chats.size > 0 || CLEANUP.size > 0;
 export async function closeBrowsers() {
-  for (const [id, chat] of chats) closeBrowserChat(id, chat.owner);
-  await Promise.allSettled(CLEANUP);
+  const closing = [...chats.keys()].map((id) => closeBrowserChat(id));
+  await Promise.allSettled([...closing, ...CLEANUP]);
 }
 
 export const browserDeadline = (signal: AbortSignal, waiting = false) => AbortSignal.any([signal, AbortSignal.timeout(PAGE_TIMEOUT + (waiting ? PAGE_TIMEOUT : 0))]);

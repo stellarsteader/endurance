@@ -33,7 +33,7 @@ import {
   XIcon,
 } from "lucide-react";
 import { nanoid } from "nanoid";
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { toast } from "sonner";
 import { Composer } from "./composer";
@@ -168,6 +168,7 @@ interface CoreOptions {
   thread: Thread;
   active: boolean;
   ephemeral?: boolean;
+  parentId?: string;
   extraBody?: Record<string, unknown>;
   workspaceTab: WorkspaceTab;
   openWorkspace: SessionValue["openWorkspace"];
@@ -181,6 +182,7 @@ function useSessionCore({
   thread,
   active,
   ephemeral = false,
+  parentId,
   extraBody,
   workspaceTab,
   openWorkspace,
@@ -189,7 +191,7 @@ function useSessionCore({
   openAgent,
   openSideChat,
 }: CoreOptions) {
-  const { updateThread, setStatus, projects, settings, setSettings, chooseForChat, refreshModels, general, updateProject } = useStore();
+  const { updateThread, registerChatSession, setStatus, projects, settings, setSettings, chooseForChat, refreshModels, general, updateProject } = useStore();
   // Read when a reply ends; the chat's callbacks are made once, so they look here for the current values.
   const latestRef = useRef({ title: thread.title, temporary: thread.temporary, active, general, updateThread });
   useEffect(() => {
@@ -446,29 +448,31 @@ function useSessionCore({
     updateThread(thread.id, { updatedAt: Date.now() });
   }, [ephemeral, busy, thread.id, updateThread]);
 
-  const latest = useRef(chat.messages);
+  const latestSave = useRef<(() => void) | undefined>(undefined);
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  useEffect(() => {
+  const flushSave = useCallback(() => {
+    if (saveTimer.current) clearTimeout(saveTimer.current);
+    saveTimer.current = null;
+    latestSave.current?.();
+  }, []);
+  useLayoutEffect(() => registerChatSession(thread.id, { flush: flushSave, parentId }), [thread.id, flushSave, parentId, registerChatSession]);
+  const messages = chat.messages;
+  useLayoutEffect(() => {
     if (ephemeral) return;
-    latest.current = chat.messages;
-    if (saveTimer.current) return;
-    saveTimer.current = setTimeout(() => {
-      saveTimer.current = null;
-      const messages = latest.current;
-      const patch: Partial<Thread> = { messages };
-      const named = firstMessageTitle(messages);
-      if (named && (thread.title === "New chat" || thread.title === "Temporary chat") && !thread.temporary) patch.title = named;
-      updateThread(thread.id, patch);
-    }, busy ? 900 : 50);
-  }, [ephemeral, chat.messages, busy, thread.id, thread.title, thread.temporary, updateThread]);
+    latestSave.current = () => updateThread(thread.id, (current) => {
+      const title = !current.temporary && (current.title === "New chat" || current.title === "Temporary chat") ? firstMessageTitle(messages) : undefined;
+      if (messages === current.messages && !title) return;
+      return { messages, ...(title ? { title } : {}) };
+    });
+    saveTimer.current ??= setTimeout(flushSave, busy ? 900 : 50);
+  }, [ephemeral, messages, busy, thread.id, updateThread, flushSave]);
 
-  useEffect(() => {
-    if (ephemeral) return;
+  useLayoutEffect(() => {
     setStatus(
       thread.id,
       busy ? "streaming" : pendingApproval ? "awaiting" : chat.status === "error" ? "error" : "idle"
     );
-  }, [ephemeral, busy, pendingApproval, chat.status, thread.id, setStatus]);
+  }, [busy, pendingApproval, chat.status, thread.id, setStatus]);
 
   const value = useMemo<SessionValue>(
     () => ({
@@ -566,6 +570,7 @@ function SideChat({
     thread,
     active,
     ephemeral: true,
+    parentId: parent.id,
     extraBody: { side: true, parentTitle: parent.title },
   });
 

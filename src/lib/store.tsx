@@ -6,11 +6,13 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
   type ReactNode,
 } from "react";
+import { flushSync } from "react-dom";
 import { toast } from "sonner";
 import {
   MODELS,
@@ -124,6 +126,12 @@ const EMPTY_MODEL_ORDER: ModelOrder = { groups: [], models: [] };
 const idList = (value: unknown) => (Array.isArray(value) ? value.filter((id): id is string => typeof id === "string") : []);
 
 export type ThreadStatus = "idle" | "streaming" | "awaiting" | "unread" | "error";
+const isRunning = (status: ThreadStatus | undefined) => status === "streaming" || status === "awaiting";
+
+interface MountedChat {
+  flush: () => void;
+  parentId?: string;
+}
 
 export type WorkspaceTab = "agents" | "tasks" | "changes" | "terminal" | "browser";
 
@@ -218,6 +226,8 @@ interface StoreActions {
   updateThread: (id: string, patch: Partial<Thread> | ((thread: Thread) => Partial<Thread> | undefined)) => void;
   deleteThread: (id: string) => void;
   deleteAllChats: () => Promise<DeleteChatsResult>;
+  flushHistory: () => Promise<void>;
+  registerChatSession: (id: string, session: MountedChat) => () => void;
   setSettings: (patch: Partial<ChatSettings>) => void;
   /**
    * The person picks a model or effort for a chat. A picked model is also where new chats start. A chat the store
@@ -244,7 +254,7 @@ interface StoreActions {
   removeConnection: (id: string) => Promise<void>;
 }
 
-type Store = StoreState & StoreActions;
+type Store = StoreState & StoreActions & { runningChats: boolean };
 
 const StoreContext = createContext<Store | null>(null);
 
@@ -490,11 +500,27 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   // Desktop chats live in the history database; localStorage keeps only view settings there.
   const [historyReady, setHistoryReady] = useState(() => typeof window === "undefined" || !window.enduranceHistory);
   const persisted = useRef(new Map<string, Thread>());
+  const writingHistory = useRef(new Map<string, Promise<void>>());
+  const mountedChats = useRef(new Map<string, MountedChat>());
   const deletingChats = useRef(false);
   const threadsRef = useRef(state.threads);
-  useEffect(() => {
+  useLayoutEffect(() => {
     threadsRef.current = state.threads;
   }, [state.threads]);
+  const registerChatSession = useCallback<StoreActions["registerChatSession"]>((id, session) => {
+    mountedChats.current.set(id, session);
+    return () => {
+      if (mountedChats.current.get(id) !== session) return;
+      session.flush();
+      mountedChats.current.delete(id);
+      setState((s) => {
+        if (!(id in s.statuses) || (!session.parentId && !isRunning(s.statuses[id]))) return s;
+        const statuses = { ...s.statuses };
+        delete statuses[id];
+        return { ...s, statuses };
+      });
+    };
+  }, []);
   useEffect(() => {
     const history = window.enduranceHistory;
     if (!history) return;
@@ -544,27 +570,47 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       .catch((error: unknown) => console.warn("Could not read the chat", error))
       .finally(() => loading.current.delete(id));
   }, [unread]);
-  useEffect(() => {
+  const trackHistoryWrite = useCallback((id: string, write: Promise<void>) => {
+    const pending = write.finally(() => {
+      if (writingHistory.current.get(id) === pending) writingHistory.current.delete(id);
+    });
+    writingHistory.current.set(id, pending);
+    return pending;
+  }, []);
+
+  const removeSavedChat = useCallback((id: string, browserIds: string[]) => {
     const history = window.enduranceHistory;
-    if (!history || !historyReady) return;
-    const flush = () => {
-      // A pending save could put back a chat the history worker just deleted.
-      if (deletingChats.current) return;
-      const current = new Map(threadsRef.current.filter((thread) => !thread.temporary && hasMessages(thread)).map((thread) => [thread.id, thread]));
-      for (const [id, thread] of current)
-        if (persisted.current.get(id) !== thread) {
-          persisted.current.set(id, thread);
-          history.saveSession(toSession(thread)).catch((error: unknown) => {
-            persisted.current.delete(id);
-            console.warn("Could not save chat history", error);
-          });
-        }
-      for (const id of [...persisted.current.keys()])
-        if (!current.has(id)) {
-          persisted.current.delete(id);
-          history.deleteSession(id).catch(() => {});
-        }
-    };
+    if (!history) return Promise.resolve();
+    const previous = persisted.current.get(id);
+    persisted.current.delete(id);
+    return trackHistoryWrite(id, history.deleteSession(id, browserIds).catch((error: unknown) => {
+      if (previous && !persisted.current.has(id)) persisted.current.set(id, previous);
+      throw error;
+    }));
+  }, [trackHistoryWrite]);
+
+  const writePendingHistory = useCallback(async () => {
+    const history = window.enduranceHistory;
+    // A pending save could put back a chat the history worker just deleted.
+    if (!history || !historyReady || deletingChats.current) return;
+    const threads = threadsRef.current;
+    const current = new Map(threads.filter((thread) => !thread.temporary && hasMessages(thread)).map((thread) => [thread.id, thread]));
+    for (const [id, thread] of current) {
+      if (persisted.current.get(id) === thread) continue;
+      persisted.current.set(id, thread);
+      trackHistoryWrite(id, history.saveSession(toSession(thread)).catch((error: unknown) => {
+        if (persisted.current.get(id) === thread) persisted.current.delete(id);
+        throw error;
+      }));
+    }
+    for (const id of persisted.current.keys()) {
+      if (!current.has(id)) void removeSavedChat(id, threads.some((thread) => thread.id === id) ? [] : [id]);
+    }
+    await Promise.all(writingHistory.current.values());
+  }, [historyReady, removeSavedChat, trackHistoryWrite]);
+
+  useEffect(() => {
+    const flush = () => void writePendingHistory().catch((error: unknown) => console.warn("Could not save chat history", error));
     const timer = setTimeout(flush, 400);
     // Closing the window must not drop the last reply.
     window.addEventListener("pagehide", flush);
@@ -572,7 +618,16 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       clearTimeout(timer);
       window.removeEventListener("pagehide", flush);
     };
-  }, [state.threads, historyReady]);
+  }, [state.threads, writePendingHistory]);
+
+  const flushHistory = useCallback(async () => {
+    if (!historyReady || deletingChats.current) throw new Error("Chat history is unavailable.");
+    // Commit the session saves to the store before taking the history snapshot.
+    flushSync(() => {
+      for (const session of mountedChats.current.values()) session.flush();
+    });
+    await writePendingHistory();
+  }, [historyReady, writePendingHistory]);
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -712,7 +767,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const deleteThread = useCallback((id: string) => {
-    window.enduranceBrowser?.closeChat(id);
+    if (deletingChats.current) return;
+    const sideIds = [...mountedChats.current].filter(([, session]) => session.parentId === id).map(([sideId]) => sideId);
+    void removeSavedChat(id, [id, ...sideIds]).catch((error: unknown) => console.warn("Could not delete the chat", error));
     dropDraft(id);
     setState((s) => {
       const threads = s.threads.filter((t) => t.id !== id);
@@ -722,16 +779,18 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       }
       return { ...s, threads, activeId: s.activeId === id ? threads[0].id : s.activeId };
     });
-  }, []);
+  }, [removeSavedChat]);
 
+  const runningChats = Object.values(state.statuses).some(isRunning);
   const deleteAllChats = useCallback<StoreActions["deleteAllChats"]>(async () => {
     const history = window.enduranceHistory;
     if (!history || !historyReady) throw new Error("Chat history is unavailable.");
-    if (state.threads.some(({ id }) => state.statuses[id] === "streaming" || state.statuses[id] === "awaiting")) throw new Error("Stop running chats first.");
+    if (runningChats) throw new Error("Stop running chats first.");
     if (deletingChats.current) throw new Error("Chats are already being deleted.");
     deletingChats.current = true;
     try {
-      const result = await history.deleteAllChats();
+      const browserIds = [...new Set([...threadsRef.current.map(({ id }) => id), ...mountedChats.current.keys()])];
+      const result = await history.deleteAllChats(browserIds);
       for (const thread of threadsRef.current) dropDraft(thread.id);
       const thread = blankThread();
       threadsRef.current = [thread];
@@ -745,7 +804,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     } finally {
       deletingChats.current = false;
     }
-  }, [historyReady, state.statuses, state.threads]);
+  }, [historyReady, runningChats]);
 
   const setSettings = useCallback((patch: Partial<ChatSettings>) => {
     setState((s) => ({ ...s, settings: { ...s.settings, ...patch } }));
@@ -853,6 +912,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       updateThread,
       deleteThread,
       deleteAllChats,
+      flushHistory,
+      registerChatSession,
+      runningChats,
       setSettings,
       chooseForChat,
       setStatus,
@@ -886,6 +948,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       updateThread,
       deleteThread,
       deleteAllChats,
+      flushHistory,
+      registerChatSession,
+      runningChats,
       setSettings,
       chooseForChat,
       setStatus,

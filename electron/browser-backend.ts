@@ -19,6 +19,7 @@ const configured = new WeakMap<Session, { localAllowed: () => ReadonlySet<string
 const navigating = new WeakMap<WebContents, { action: BrowserNavigation; from?: string }>();
 const topRequests = new WeakMap<WebContents, { url: string; host: BrowserHost }>();
 const running = new WeakMap<Session, Set<BrowserNavigation>>();
+const persistentSessions = new Map<string, Session>();
 
 export function resolveBrowserHost(host: string, network: Session | typeof net = net, signal = AbortSignal.timeout(PAGE_TIMEOUT)) {
   return verifiedBrowserHost(host, (address) => new Promise<string[]>((resolve, reject) => {
@@ -45,8 +46,16 @@ async function clearSession(isolated: Session) {
   if (failure) throw failure.reason;
 }
 
-export function clearBrowserProfile(chat: string) {
-  return clearSession(session.fromPartition(browserPartition(chat)));
+export async function clearBrowserProfile(chat: string) {
+  const active = persistentSessions.get(chat);
+  if (active) {
+    await clearSession(active);
+    // Electron keeps opened storage contexts alive until quit, even after their tabs close.
+    return false;
+  }
+  const name = browserPartition(chat).slice("persist:".length);
+  await rm(join(app.getPath("sessionData"), "Partitions", name), { recursive: true, force: true });
+  return true;
 }
 
 export function browserURL(value: string) {
@@ -102,6 +111,7 @@ export function embeddedTab(context: EmbeddedContext, opener?: WebContents) {
 export const embeddedBackend: BrowserBackend<EmbeddedContext, WebContentsView> = {
   async createContext(chat, privateMode, localAllowed) {
     const isolated = session.fromPartition(privateMode ? `browser-${randomUUID()}` : browserPartition(chat));
+    if (!privateMode) persistentSessions.set(chat, isolated);
     const settings = configured.get(isolated);
     if (settings) settings.localAllowed = localAllowed;
     else {

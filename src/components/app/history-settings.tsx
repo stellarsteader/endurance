@@ -267,7 +267,7 @@ export function RecoveryNudge() {
 }
 
 function ChatHistorySettings({ available }: { available: boolean }) {
-  const { threads, statuses, deleteAllChats } = useStore();
+  const { threads, runningChats: running, deleteAllChats, flushHistory } = useStore();
   const [exporting, setExporting] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [open, setOpen] = useState(false);
@@ -276,13 +276,12 @@ function ChatHistorySettings({ available }: { available: boolean }) {
   const input = useId();
   const count = threads.filter((thread) => thread.loaded === false || thread.temporary || thread.pinned || hasMessages(thread) || hasDraft(thread.id)).length;
   const chats = `${count} ${count === 1 ? "chat" : "chats"}`;
-  const running = threads.some(({ id }) => statuses[id] === "streaming" || statuses[id] === "awaiting");
   const confirmed = available && !running && !deleting && confirmation.trim() === String(count);
 
   const exportChats = async () => {
     setExporting(true);
     try {
-      await exportAllChats();
+      await exportAllChats(flushHistory);
     } finally {
       setExporting(false);
     }
@@ -326,7 +325,7 @@ function ChatHistorySettings({ available }: { available: boolean }) {
               <DialogHeader>
                 <DialogTitle className="text-[15px] leading-[1.6]">Delete all chats?</DialogTitle>
                 <DialogDescription className="text-[12px] leading-[1.45]">
-                  <span className="block">{chats}, their attachments, saved file copies for undo, and request records.</span>
+                  <span className="block">{chats}, their attachments, built-in browser data, saved file copies for undo, and request records.</span>
                   <span className="mt-1 block">Projects, connections and settings stay.</span>
                 </DialogDescription>
               </DialogHeader>

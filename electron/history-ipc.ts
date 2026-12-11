@@ -6,7 +6,7 @@ import { setBrowserLocalGrants, validBrowserChat } from "./browser-manager";
  * opens the key with the system keychain (./vault-key), hands it to the thread, and forwards calls to it.
  */
 import { app, BrowserWindow, dialog, ipcMain } from "electron";
-import type { IpcMainEvent, IpcMainInvokeEvent } from "electron";
+import type { IpcMainEvent, IpcMainInvokeEvent, WebContents } from "electron";
 import { chmod, writeFile } from "node:fs/promises";
 import { EOL } from "node:os";
 import { join } from "node:path";
@@ -80,6 +80,8 @@ function open() {
 }
 async function start() {
   const file = historyFile();
+  // Retry without opening Chromium storage contexts or needing the vault key to read the pending IDs.
+  const removed = await Promise.resolve().then(() => removeBrowserProfiles(HistoryStore.pendingBrowserCleanup(file))).catch(() => []);
   let keys = openVault();
   // A key rotation the app was stopped in: the history names the key it ended with.
   const settled = Boolean(keys.next);
@@ -91,6 +93,7 @@ async function start() {
     lockMissing();
     throw new VaultLocked();
   }
+  await acknowledgeBrowserCleanup(removed);
   opened = true;
 }
 
@@ -98,6 +101,28 @@ async function start() {
 export async function history<K extends keyof HistoryMethods>(method: K, ...args: Parameters<HistoryMethods[K]>) {
   await open();
   return send(method, ...args);
+}
+
+async function removeBrowserProfiles(ids: string[], owner?: WebContents) {
+  const results = await Promise.allSettled(ids.map((id) => forgetBrowserChat(id, owner)));
+  return ids.filter((_, index) => {
+    const result = results[index];
+    return result.status === "fulfilled" && result.value;
+  });
+}
+
+async function acknowledgeBrowserCleanup(removed: string[]) {
+  if (removed.length) await send("completeBrowserCleanup", removed).catch(() => {});
+}
+
+export async function deleteEphemeralBrowser(id: string, owner: WebContents) {
+  await history("queueBrowserCleanup", [id]);
+  await acknowledgeBrowserCleanup(await removeBrowserProfiles([id], owner));
+}
+
+function browserCleanupIds(ids: unknown): string[] {
+  if (!Array.isArray(ids) || !ids.every(validBrowserChat)) throw new Error("Invalid browser chat.");
+  return [...new Set(ids)];
 }
 
 let rotating = false;
@@ -231,20 +256,24 @@ export function registerHistoryIPC(trusted: (event: IpcMainInvokeEvent | IpcMain
     trusted(event);
     return history("saveSession", session);
   });
-  ipcMain.handle("history:delete-session", async (event, id: string) => {
+  ipcMain.handle("history:delete-session", async (event, id: string, browserIds: unknown) => {
     trusted(event);
-    const [result] = await Promise.all([history("deleteSession", id), validBrowserChat(id) && forgetBrowserChat(id, event.sender)]);
-    return result;
+    const ids = browserCleanupIds(browserIds);
+    await history("deleteSession", id, ids);
+    await acknowledgeBrowserCleanup(await removeBrowserProfiles(ids, event.sender));
   });
-  ipcMain.handle("history:delete-all", async (event) => {
+  ipcMain.handle("history:delete-all", async (event, ids: unknown) => {
     trusted(event);
+    const browserIds = browserCleanupIds(ids);
     await open();
     try {
       idle();
     } catch {
       throw new Error("Stop running chats first.");
     }
-    return send("deleteAllChats");
+    const { browserIds: deleted, ...result } = await send("deleteAllChats", browserIds);
+    await acknowledgeBrowserCleanup(await removeBrowserProfiles(deleted, event.sender));
+    return result;
   });
   ipcMain.handle("history:requests", (event) => {
     trusted(event);

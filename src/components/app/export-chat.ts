@@ -26,9 +26,14 @@ export async function exportChat(thread: Thread, format: ChatExportFormat) {
   }
 }
 
-export async function exportAllChats() {
+export async function exportAllChats(flush: () => Promise<void>) {
+  const history = window.enduranceHistory;
+  if (!history) return;
   try {
-    if ((await window.enduranceHistory?.exportAllChats()) === "saved") toast("Chats exported");
+    const ticket = await history.prepareChatExport();
+    if (!ticket) return;
+    await flush();
+    if ((await history.exportAllChats(ticket)) === "saved") toast("Chats exported");
   } catch (error) {
     toast.error("Couldn't export chats", { description: error instanceof Error ? ipcMessage(error) : String(error) });
   }
