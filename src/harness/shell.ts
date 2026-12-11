@@ -157,6 +157,7 @@ export interface SandboxPaths {
   tmp: string;
   home: string;
   network: boolean;
+  planning?: boolean;
   /**
    * Close the home folder to reads apart from the project and HOME_READABLE: for the agent's commands, which a misled
    * model may run. The person's terminal leaves it open, since they chose to run what they type.
@@ -182,12 +183,16 @@ export function sandboxProfile(paths: SandboxPaths) {
   const secrets = regexes(SECRET_PATTERNS.filter((item) => !item.startsWith("!")));
   const exceptions = regexes(SECRET_PATTERNS.filter((item) => item.startsWith("!")).map((item) => item.slice(1)));
   const privateDirs = privateFolders(paths.home, "darwin");
+  // Codex read-only Seatbelt policy (Apache-2.0): grant writes only to explicit exceptions.
+  const writes = paths.planning
+    ? `(allow file-write* ${subpaths([paths.tmp])})\n(allow file-write-data (require-all (literal "/dev/null") (vnode-type CHARACTER-DEVICE)))`
+    : `(allow file-write* ${subpaths([...paths.writable, paths.tmp])} (literal "/dev/null") (literal "/dev/zero") (regex #"^/dev/(tty|ttys[0-9]+|fd/|ptmx|dtracehelper)"))`;
   return [
     "(version 1)",
     "(allow default)",
     "(deny file-write*)",
-    `(allow file-write* ${subpaths([...paths.writable, paths.tmp])} (literal "/dev/null") (literal "/dev/zero") (regex #"^/dev/(tty|ttys[0-9]+|fd/|ptmx|dtracehelper)"))`,
-    paths.readOnly.length ? `(deny file-write* ${subpaths(paths.readOnly)})` : "",
+    writes,
+    !paths.planning && paths.readOnly.length ? `(deny file-write* ${subpaths(paths.readOnly)})` : "",
     // Contents only: names and sizes stay visible, since tools walk parent folders (git finding its repository).
     paths.closeHome ? `(deny file-read-data ${subpaths([paths.home])})` : "",
     paths.closeHome
@@ -229,6 +234,7 @@ export interface RunOptions {
   cwd: string;
   policy: WorkspacePolicy;
   network: boolean;
+  planning?: boolean;
   signal: AbortSignal;
   /** The output so far, as it arrives. */
   onOutput?: (output: string) => void;
@@ -308,7 +314,7 @@ async function commandLaunch(options: RunOptions, tmp: string): Promise<CommandL
     return { file: powershell(), args: powershellArgs(options.command), env: { ...env, TEMP: tmp, TMP: tmp, TERM: "dumb", NO_COLOR: "1" } };
   }
   const home = os.homedir();
-  const paths: SandboxPaths = { ...(await realAccess(options.policy)), tmp, home, network: options.network, closeHome: true };
+  const paths: SandboxPaths = { ...(await realAccess(options.policy)), tmp, home, network: options.network, closeHome: true, planning: options.planning };
   const env: NodeJS.ProcessEnv = {
     HOME: home,
     USER: os.userInfo().username,
@@ -336,6 +342,7 @@ async function commandLaunch(options: RunOptions, tmp: string): Promise<CommandL
 }
 
 export async function runShell(options: RunOptions): Promise<ShellResult> {
+  if (options.planning && !sandboxed()) throw new Error(PLANNING_SHELL_UNAVAILABLE);
   const tmp = await realpath(await mkdtemp(path.join(os.tmpdir(), "endurance-shell-")));
   const windows = process.platform === "win32";
   let output = "";
@@ -388,6 +395,9 @@ export async function runShell(options: RunOptions): Promise<ShellResult> {
     await rm(tmp, { recursive: true, force: true });
   }
 }
+
+export const PLANNING_SHELL_UNAVAILABLE = "Not run: Windows has no read-only shell sandbox. Put commands that need to run in the plan.";
+export const PLANNING_SHELL_READ_ONLY = "The planning sandbox is read-only outside its temporary directory. Put steps that write files in the plan.";
 
 /** On Linux a covered path fails with "Permission denied" (./bwrap). */
 const REFUSED = process.platform === "linux" ? /not permitted|permission denied/i : /not permitted/i;

@@ -19,6 +19,7 @@ import { sandboxed, shellName } from "./shell";
 import { documentFormat, MAX_DOCUMENT } from "../lib/attachments";
 import { LEAST_TODOS, MOST_TODOS, TODO_STATES } from "../lib/todos";
 import type { AppUIMessage, CotKind } from "../lib/types";
+import { MAX_PLAN_STEPS, PLAN_DETAIL_LENGTH, PLAN_TITLE_LENGTH } from "../lib/plans";
 
 export type ToolName = BrowserTool | "list_files" | "search_files" | "read_files" | "edit" | "write" | "delete" | "run_shell" | "web_search" | "web_fetch" | "read_document" | "search_document" | "update_todos" | "propose_plan" | "ask_user" | "use_skill" | "delegate_task";
 export const TOOL_NAMES: readonly ToolName[] = ["list_files", "search_files", "read_files", "edit", "write", "delete", "run_shell", "web_search", "web_fetch", "read_document", "search_document", "update_todos", "propose_plan", "ask_user", "use_skill", "delegate_task", ...BROWSER_TOOLS];
@@ -28,7 +29,6 @@ export const MAX_SUBAGENTS = 3;
 /** Questions one request may ask the user; past that the agent goes on with its best judgment. */
 export const MAX_QUESTIONS = 2;
 const MOST_OPTIONS = 4;
-const MAX_PLAN_STEPS = 12;
 const text = (description: string) => ({ type: "string", description });
 const object = (properties: Record<string, object>, required: string[]) => ({ type: "object", properties, required });
 const PATH = "Path as listed, starting with the folder name.";
@@ -482,9 +482,9 @@ function fitBlocks(blocks: string[], size: number, rest: (left: number) => strin
 
 /** A plan as the approval card shows it, from the call's arguments. */
 export const planOf = (args: Args) => ({
-  title: args.title || "Plan",
-  summary: args.summary ?? "",
-  steps: (args.steps ?? []).filter((step) => step.title).slice(0, MAX_PLAN_STEPS).map((step) => ({ title: step.title!.slice(0, 160), detail: (step.detail ?? "").slice(0, 600) })),
+  title: args.title?.slice(0, PLAN_TITLE_LENGTH) || "Plan",
+  summary: (args.summary ?? "").slice(0, PLAN_DETAIL_LENGTH),
+  steps: (args.steps ?? []).filter((step) => step.title).slice(0, MAX_PLAN_STEPS).map((step) => ({ title: step.title!.slice(0, PLAN_TITLE_LENGTH), detail: (step.detail ?? "").slice(0, PLAN_DETAIL_LENGTH) })),
 });
 
 /** A question as its card shows it: one question and up to MOST_OPTIONS distinct answers, a lone option dropped. */

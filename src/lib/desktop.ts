@@ -3,6 +3,7 @@ export type SecretChange<T> = { keep: true } | { replace: T } | { remove: true }
 import type { ModelInfo } from "./models";
 import type { CompactionData } from "./types";
 import type { FileUndo, UndoResult } from "./file-undo";
+import type { PlanEdit, PlanProposal } from "./plans";
 import type { ChatExportFormat } from "./chat-export";
 import type { ServerInfo } from "../harness/server-info";
 import type { ConnectionState, ConnectionView, LegacySettings, ServerHosting } from "./connections";
@@ -174,6 +175,7 @@ export interface DesktopAPI {
   undoEdits(chatId: string, projectId: string | undefined, files: FileUndo[]): Promise<UndoResult[]>;
   cancelChat(id: string): void;
   dismissTodos(chatId: string, listId: string): void;
+  editPlan(edit: PlanEdit): Promise<PlanProposal | undefined>;
   /** The chats on screen now (the open chat and an open side chat), so their requests go first. */
   showChats(ids: string[]): void;
   /** Keeps an attached document in the app's data folder; the message then refers to it as `attachment:<id>`. */

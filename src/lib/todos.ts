@@ -1,3 +1,4 @@
+import { approvedPlan, planKey, type PlanReference } from "./plans";
 import type { AppUIMessage, TodoActivity, TodoClosure, TodoCloseReason, TodoItem, TodosData } from "./types";
 
 // Endurance's existing list bounds and title cap.
@@ -14,15 +15,13 @@ export function todoListId(part: TodoSnapshot, messageId: string) {
   return part.data.listId ?? `legacy:${messageId}`;
 }
 
-export const approvedPlan = (part: AppUIMessage["parts"][number]) =>
-  part.type === "dynamic-tool" && part.toolName === "plan_approval" && "approval" in part && part.approval?.approved ? part : undefined;
-
 export const closeTodos = (list: TodoList | undefined, reason: TodoCloseReason): TodoClosure | undefined =>
   list && { listId: list.listId, reason };
 
 export function todoState(messages: readonly AppUIMessage[]) {
   const closed = new Map<string, TodoCloseReason>();
   const lastUpdate = new Map<string, string>();
+  const planLists = new Set<string>();
   const noticed = new Set<string>();
   let latest: TodoList | undefined;
 
@@ -33,18 +32,20 @@ export function todoState(messages: readonly AppUIMessage[]) {
         closed.set(part.data.listId, part.data.reason);
       if (part.type === "data-todos-noticed") for (const id of part.data.listIds) noticed.add(id);
       if (part.type !== "data-todos" || message.role !== "assistant") continue;
-      const { items, nextId, planId, revision = 0, messagesSinceRelevance = 0 } = part.data;
+      const { items, nextId, planId, planRevision, revision = 0, messagesSinceRelevance = 0 } = part.data;
       const listId = todoListId(part, message.id);
       if (latest && latest.listId !== listId && !closed.has(latest.listId)) closed.set(latest.listId, "abandoned");
       latest = {
         listId,
         items: nextId === undefined ? items.map((item, index) => ({ ...item, id: String(index + 1) })) : items,
         nextId: nextId ?? items.length + 1,
-        planId: planId ?? (part.data.listId === undefined ? plan?.toolCallId : undefined),
+        planId: planId ?? (part.data.listId === undefined ? plan?.planId : undefined),
+        planRevision: planRevision ?? (part.data.listId === undefined ? plan?.revision : undefined),
         revision,
         messagesSinceChange: 0,
         messagesSinceRelevance,
       };
+      if (latest.planId) planLists.add(planKey({ planId: latest.planId, revision: latest.planRevision ?? 1 }));
       lastUpdate.set(listId, message.id);
       if (items.every((item) => item.status === "completed") && !closed.has(listId)) closed.set(listId, "finished");
     }
@@ -58,7 +59,7 @@ export function todoState(messages: readonly AppUIMessage[]) {
 
   const active = latest && !closed.has(latest.listId) ? latest : undefined;
   const dismissals = [...closed].flatMap(([id, reason]) => reason === "dismissed" && !noticed.has(id) ? [id] : []);
-  return { active, closed, lastUpdate, dismissals };
+  return { active, closed, lastUpdate, dismissals, planLists };
 }
 
 export function dismissTodos(messages: AppUIMessage[], listId: string): AppUIMessage[] {
@@ -85,7 +86,7 @@ type TodoUpdate = { list?: TodoList; closes: TodoClosure[]; text: string; failed
 const record = (value: unknown): value is Record<string, unknown> => Boolean(value && typeof value === "object" && !Array.isArray(value));
 
 // ID merge and default replacement follow Hermes Agent (MIT), https://github.com/NousResearch/hermes-agent/blob/main/tools/todo_tool.py
-export function updateTodos(current: TodoList | undefined, input: unknown, newId: () => string, planId?: string): TodoUpdate {
+export function updateTodos(current: TodoList | undefined, input: unknown, newId: () => string, plan?: PlanReference): TodoUpdate {
   const fail = (reason: string): TodoUpdate => ({ closes: [], failed: true, text: `Not updated: ${reason}\n${formatTodos(current)}` });
   if (typeof input === "string") {
     try { input = JSON.parse(input); } catch { return fail("Send an object with items and optional merge."); }
@@ -146,7 +147,8 @@ export function updateTodos(current: TodoList | undefined, input: unknown, newId
     listId: continuing ? current.listId : newId(),
     items: continuing ? items : items.map((item, index) => ({ ...item, id: String(index + 1) })),
     nextId: continuing ? nextId : items.length + 1,
-    planId: continuing ? current.planId : planId,
+    planId: continuing ? current.planId : plan?.planId,
+    planRevision: continuing ? current.planRevision : plan?.revision,
     revision: continuing ? current.revision + 1 : 0,
     messagesSinceChange: 0,
     messagesSinceRelevance: continuing ? current.messagesSinceRelevance : 0,

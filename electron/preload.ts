@@ -41,6 +41,7 @@ const api: DesktopAPI = {
   startChat: (id, body) => ipcRenderer.invoke("chat:start", id, body),
   cancelChat: (id) => ipcRenderer.send("chat:cancel", id),
   dismissTodos: (chatId, listId) => ipcRenderer.send("chat:dismiss-todos", chatId, listId),
+  editPlan: (edit) => ipcRenderer.invoke("chat:edit-plan", edit),
   showChats: (ids) => ipcRenderer.send("chat:visible", ids),
   compactChat: (body) => ipcRenderer.invoke("chat:compact", body),
   undoEdits: (chatId, projectId, files) => ipcRenderer.invoke("chat:undo-edits", chatId, projectId, files),

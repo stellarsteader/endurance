@@ -4,7 +4,7 @@ import { browserWorker } from "../src/harness/browser";
 import type { BrowserAnswer } from "../src/browser/bridge";
 import { chatResponse, compactChat } from "../src/harness/chat";
 import { titleChat } from "../src/harness/title";
-import { agentResponse, dismissLiveTodos, usesAgent } from "../src/harness/agent";
+import { agentResponse, dismissLiveTodos, editPendingPlan, usesAgent } from "../src/harness/agent";
 import { resumeResponse } from "../src/harness/resume";
 import { setVisibleChats } from "../src/harness/limit";
 import { stopAllShells } from "../src/harness/shell";
@@ -44,6 +44,10 @@ process.parentPort.on("message", async ({ data, ports }: { ports: Electron.Messa
   if (data.type === "browser:answer") { browser.answer(data as BrowserAnswer); return; }
   if (data.type === "attachment") { const answer = data as AttachmentAnswer; asked.get(answer.request)?.(answer); asked.delete(answer.request); return; }
   if (fileUndo.handle(data)) return;
+  if (data.type === "edit-plan" && "body" in data) {
+    ports[0]?.postMessage(editPendingPlan(JSON.parse(data.body ?? "{}")));
+    return;
+  }
   if (data.type === "token-estimate" && "body" in data) {
     const { target, reset } = JSON.parse(data.body ?? "{}") as { target: ContextTarget; reset: boolean };
     const key = contextModelKey(target);

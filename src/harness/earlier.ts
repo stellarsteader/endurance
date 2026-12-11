@@ -5,14 +5,11 @@
  * the agent; pure, so a note comes out the same on every request and the prompt before it stays cached.
  */
 import { charsFor } from "./budget";
-import { planOf, type Args } from "./tools";
-import { appNote } from "./app-note";
+import { appNote, quoteTags } from "./app-note";
 import { Message } from "./vendor/llm/schema";
-import { approvedPlan, todoState } from "../lib/todos";
+import { LEAST_TODOS, todoState } from "../lib/todos";
+import { approvedPlan, planKey, todosMatchPlan, type PlanContent, type PlanRevision } from "../lib/plans";
 import type { AppUIMessage } from "../lib/types";
-
-type Part = AppUIMessage["parts"][number];
-type ToolPart = Extract<Part, { type: "dynamic-tool" }>;
 
 /**
  * A note's share of the window. Every reply leaves one and they stay until the conversation is summarized, so the
@@ -52,11 +49,12 @@ const record = (value: unknown): Record<string, unknown> => (value && typeof val
 const clip = (text: string, length: number) => (text.length > length ? `${text.slice(0, length)}…` : text);
 
 /** A plan as text, for what a summary or a note puts back. */
-export const planText = (plan: ReturnType<typeof planOf>) =>
-  [plan.title, plan.summary, ...plan.steps.map((step, index) => `${index + 1}. ${step.title}${step.detail ? `: ${step.detail}` : ""}`)].filter(Boolean).join("\n");
+export const planText = (plan: PlanContent) =>
+  quoteTags([plan.title, plan.summary, ...plan.steps.map((step, index) => `${index + 1}. ${step.title}${step.detail ? `: ${step.detail}` : ""}`)].filter(Boolean).join("\n"));
 
-const approvedPlanText = (part: ToolPart) =>
-  approvedPlan(part) ? planText(planOf(record(part.input) as Args)) : undefined;
+export const continuingPlanNote = (plan: PlanRevision) =>
+  `The user approved this plan (revision ${plan.revision}). Continue its remaining steps when the user asks.
+${planText(plan)}`;
 
 export function addTodoNote(messages: Message[], note: string) {
   const at = messages.findLastIndex((message) => message.role === "user");
@@ -71,16 +69,28 @@ export function addTodoNote(messages: Message[], note: string) {
 export const todoDismissalNote = (ids: string[]) => ids.length ? "The user closed the to-do list." : "";
 
 export function earlierState(messages: AppUIMessage[]) {
-  const state: { changed: string[]; plan?: string } = { changed: [] };
+  const changed: string[] = [];
+  const completed = new Set<string>();
+  let latest: { plan: PlanRevision; legacy: boolean; interrupted: boolean } | undefined;
   for (const message of messages)
     for (const part of message.parts) {
+      if (message.role !== "assistant") continue;
+      if (part.type === "data-plan-completed") completed.add(planKey(part.data));
       if (part.type !== "dynamic-tool") continue;
       const path = record(part.input).path;
-      if (part.toolName === "edit_file" && typeof path === "string") state.changed.push(path);
-      state.plan = approvedPlanText(part) ?? state.plan;
+      if (part.toolName === "edit_file" && typeof path === "string") changed.push(path);
+      const plan = approvedPlan(part);
+      if (plan) latest = { plan, legacy: typeof record(part.input).planId !== "string", interrupted: Boolean(message.metadata?.interrupted) };
     }
   const todos = todoState(messages);
-  return { ...state, todos: todos.active, dismissals: todos.dismissals };
+  const plan = latest?.plan;
+  const tracked = plan && todos.planLists.has(planKey(plan));
+  let activePlan: PlanRevision | undefined;
+  if (plan && latest && plan.steps.length && !completed.has(planKey(plan))) {
+    if (tracked ? todosMatchPlan(plan, todos.active) : !latest.legacy || latest.interrupted) activePlan = plan;
+  }
+  const needsPlanTodos = activePlan && !tracked && activePlan.steps.length >= LEAST_TODOS;
+  return { changed, plan: plan && planText(plan), activePlan, needsPlanTodos, todos: todos.active, dismissals: todos.dismissals };
 }
 
 /**
@@ -108,7 +118,8 @@ export function replyNote(reply: AppUIMessage, chars = noteChars(undefined)): st
       const answer = typeof output.answer === "string" && output.answer.trim() ? `they answered: ${clip(output.answer.trim(), 600)}` : "they skipped it";
       questions.push(`${clip(input.question, 300)} — ${answer}`);
     }
-    plan = approvedPlanText(part) ?? plan;
+    const proposal = approvedPlan(part);
+    if (proposal) plan = planText(proposal);
   }
   const files = [...changed].map(([path, deleted]) => (deleted ? `${path} (deleted)` : path));
   const lines: string[] = [];

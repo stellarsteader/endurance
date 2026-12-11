@@ -54,7 +54,7 @@ export function bwrapArgs(input: BwrapInput): string[] {
   args.push("--proc", "/proc", "--tmpfs", "/tmp");
   if (input.closeHome) args.push("--tmpfs", input.home);
   const readOnly = [...input.readOnly, ...input.projects.filter((item) => !input.writable.includes(item))];
-  const writable = (item: string) => item === input.tmp || (input.writable.includes(item) && !readOnly.some((other) => within(other, item)));
+  const writable = (item: string) => !input.planning && input.writable.includes(item) && !readOnly.some((other) => within(other, item));
   const homeReadable = input.closeHome ? (input.homeReadable ?? []).filter((item) => !input.projects.some((root) => within(root, item))) : [];
   const mounts = [...new Set([...homeReadable, ...input.projects, ...input.writable, ...input.readOnly, input.tmp])].sort((a, b) => depth(a) - depth(b));
   for (const item of mounts) {
@@ -67,6 +67,7 @@ export function bwrapArgs(input: BwrapInput): string[] {
   const replaced = (item: string) => mounts.some((mount) => within(mount, item)) || input.covers.some((cover) => within(cover.path, item));
   if (!replaced("/tmp")) args.push("--remount-ro", "/tmp");
   if (input.closeHome && !replaced(input.home)) args.push("--remount-ro", input.home);
+  if (input.planning) args.push("--remount-ro", "/proc", "--remount-ro", "/dev", "--remount-ro", "/dev/pts");
   args.push("--chdir", input.cwd);
   return args;
 }

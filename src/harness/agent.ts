@@ -33,11 +33,12 @@ import { thinkingRequest } from "./thinking";
 import { learnOutput, measure, modelProfile, nextCompactionPlan, recheckWindow, windowFromError, withLiveWindow } from "./profile/models";
 import { findSkill, readSkill, skillBudget, skillCatalog } from "./skills";
 import { AccessDenied, Workspace } from "./workspace-tools";
-import { checkOnly, needsApproval, refusedHomePaths, runShell, sandboxed, shellAvailable, TIMEOUT_MS, triedNetwork } from "./shell";
+import { needsApproval, PLANNING_SHELL_READ_ONLY, refusedHomePaths, runShell, sandboxed, shellAvailable, TIMEOUT_MS, triedNetwork } from "./shell";
+import { planningRefusal, toolEffect } from "./plan-policy";
 import os from "node:os";
 import { MAX_KEY, commandKeys } from "../lib/command-key";
 import { applyStored, carryCounts, compactHistory, compactSteps, stateNote, summaryMessage, type State } from "./compaction";
-import { addTodoNote, earlierState, noteChars, planText, todoDismissalNote } from "./earlier";
+import { addTodoNote, continuingPlanNote, earlierState, noteChars, planText, todoDismissalNote } from "./earlier";
 import { APP_NOTE_GUIDE, appNote, quoteTags } from "./app-note";
 import { charsFor, LEAST_RESULT, clearResults, inputLimit, isCleared, isEstimatedPrompt, resultRoom, RESULT_PREFIX } from "./budget";
 import { type CallInfo, type StreamedToolCall } from "./guarded";
@@ -55,7 +56,8 @@ import { endpoint } from "./runtime";
 import { brokenArguments, markupStart, recoverCalls, singleCallTemplate, unsupportedTools } from "./tool-support";
 import { CompactionRequired, describeFailure, requireContextFit } from "./failure";
 import { argsOf, definitions, isTool, kindOf, MAX_QUESTIONS, MAX_SUBAGENTS, missing, planOf, questionOf, runTool, toolGuide, wording, type Args, type Outcome, type Source, type ToolName } from "./tools";
-import { approvedPlan, formatTodos, LEAST_TODOS, todoState, updateTodos, type TodoList } from "../lib/todos";
+import { formatTodos, LEAST_TODOS, todoState, updateTodos, type TodoList } from "../lib/todos";
+import { editPlanRevision, isPlanCard, planApprovalId, planContent, planKey, planOfCard, proposeRevision, todosMatchPlan, type PlanEdit, type PlanProposal, type PlanReference, type PlanRevision } from "../lib/plans";
 import { recordTodoActivity, todoRelevanceNote } from "./todo-activity";
 import { estimateText, IMAGE_TOKENS } from "../lib/token-estimate";
 import { fitInstructions } from "./instructions";
@@ -252,6 +254,7 @@ interface Abilities {
   /** The run can change something (a Read & write folder), so work with several changes may keep a to-do list. */
   changes?: boolean;
   todos?: boolean;
+  plan?: boolean;
   /** Shell commands, sandboxed to the project's folders (./shell). */
   shell?: boolean;
   /** Reading and searching only, as an explore subagent: no file changes and no shell. */
@@ -265,8 +268,8 @@ const toolsFor = (abilities: Abilities, coordinator: boolean): ToolName[] => [
   // Offered with the shell and the files too, whose long output or long PDF becomes a document mid-run: the tool list
   // stays the same through the run, so the runtime's cached prompt holds when the first one appears.
   ...(abilities.documents || abilities.shell || abilities.files ? (["read_document", "search_document"] as ToolName[]) : []),
-  ...(coordinator && (abilities.changes || abilities.todos) ? (["update_todos"] as ToolName[]) : []),
-  ...(coordinator && abilities.changes ? (["propose_plan"] as ToolName[]) : []),
+  ...(coordinator && (abilities.changes || abilities.todos || abilities.plan) ? (["update_todos"] as ToolName[]) : []),
+  ...(coordinator && (abilities.changes || abilities.plan) ? (["propose_plan"] as ToolName[]) : []),
   ...(coordinator && abilities.skills ? (["use_skill"] as ToolName[]) : []),
   ...(coordinator ? (["ask_user", "delegate_task"] as ToolName[]) : []),
 ];
@@ -349,8 +352,10 @@ interface Run {
   conversationCompacted: boolean;
   /** The runtime refused the last request as too long for its window, so the next one is made smaller first. */
   overflowed?: boolean;
-  plan?: string;
-  planId?: string;
+  approvedPlan?: PlanRevision;
+  planApprovedHere?: boolean;
+  proposedPlan?: PlanProposal;
+  planNote?: string;
   todos?: TodoList;
   todoNote?: string;
   /** The turn whose text answer was followed by where the approved plan stands (planLeftOpen). */
@@ -376,8 +381,8 @@ interface Run {
   roundsSinceTodos?: number;
   progressReminderDue?: boolean;
   sentTodoReminder?: ReturnType<typeof pendingTodoReminder>;
-  /** Plan first is on and no plan is approved yet: changes wait for one (planGate). */
-  planFirst?: boolean;
+  /** Changes wait for an approved plan. */
+  planning?: boolean;
   /** Questions this request asked the user, so the same one is not asked again (MAX_QUESTIONS). */
   questions?: string[];
   /** The system prompt by part and the summary message, for the context meter (./breakdown). A subagent has none. */
@@ -396,6 +401,7 @@ interface Decision {
   reason?: string;
   /** The card that asked, which the call's outcome is shown on. */
   toolCallId: string;
+  plan?: PlanProposal;
 }
 
 interface Pending {
@@ -404,8 +410,18 @@ interface Pending {
   calls: StreamedToolCall[];
   kind: ApprovalKind;
   expires: number;
+  plan?: PlanProposal;
 }
 const paused = new Map<string, Pending>();
+export function editPendingPlan(edit: PlanEdit) {
+  const waiting = paused.get(edit.toolCallId);
+  if (!waiting?.plan || waiting.kind !== "plan_approval" || waiting.run.chatId !== edit.chatId ||
+      waiting.expires < Date.now() || planKey(waiting.plan) !== planKey(edit)) return;
+  const proposal = editPlanRevision(waiting.plan, edit.draft);
+  if (proposal) waiting.plan = proposal;
+  return proposal;
+}
+
 const liveTodoDismissals = new Map<string, Set<string>>();
 
 export function dismissLiveTodos(chatId: string, listId: string) {
@@ -492,7 +508,8 @@ function approvalResponse(messages: AppUIMessage[]) {
   ) as Extract<Part, { type: "dynamic-tool" }> | undefined;
   if (!part || part.state !== "approval-responded") return undefined;
   const reason = part.approval.reason;
-  return { messageId: last.id, toolCallId: part.toolCallId, kind: part.toolName as ApprovalKind, approved: part.approval.approved, always: reason === "always", reason };
+  const plan = isPlanCard(part) ? planOfCard(part) : undefined;
+  return { messageId: last.id, toolCallId: part.toolCallId, kind: part.toolName as ApprovalKind, approvalId: part.approval.id, approved: part.approval.approved, always: reason === "always", reason, plan };
 }
 
 /** How a loop shows what it does: the coordinator in the trace and the reply, a subagent in its card. */
@@ -560,8 +577,9 @@ const readerOf = (workspace: Workspace): State["read"] => async (file, chars) =>
  */
 function planOutcome(decision: Decision | undefined, todos?: string): Outcome {
   if (!decision) return { text: "Not run: a plan needs the user's approval, which only the main agent can ask for.", failed: "No approval" };
-  if (decision.approved) {
-    return { text: `The user approved the plan. Carry it out now.${todos ? ` Update each step by ID as you finish it.\n${todos}` : ""}` };
+  if (decision.approved && decision.plan) {
+    const edited = decision.plan.author === "user" ? " The user edited the plan before approving it." : "";
+    return { text: `The user approved the plan. Carry it out now.${edited}\n${JSON.stringify(planContent(decision.plan))}${todos ? `\nUpdate each step by ID as you finish it.\n${todos}` : ""}` };
   }
   if (decision.reason && decision.reason !== "cancel")
     return { text: `The user asked for changes to the plan: ${decision.reason.slice(0, 2000)}\nPropose a revised plan with propose_plan.` };
@@ -656,6 +674,7 @@ async function shellCall(run: Run, env: Env, call: StreamedToolCall, args: Args,
       cwd,
       policy: env.workspace.policy,
       network,
+      planning: run.planning,
       signal: env.signal,
       onOutput: (output) => {
         if (Date.now() - shown < SHELL_UPDATE_MS) return;
@@ -674,8 +693,9 @@ async function shellCall(run: Run, env: Env, call: StreamedToolCall, args: Args,
   const status = result.timedOut ? `stopped after ${TIMEOUT_MS / 60_000} minutes` : result.exitCode === null ? "stopped" : `exit code ${result.exitCode}`;
   const header = `$ ${command}\n(${status}${cwd === env.workspace.policy.folders[0]?.path ? "" : `, in ${label}`})\n`;
   // What the sandbox refused, said plainly, so the model does not take it for a missing file or a broken network.
-  const refused = refusedHomePaths(result.output, os.homedir());
+  const refused = refusedHomePaths(result.output, os.homedir()).filter((file) => !run.planning || !rootOf(env.workspace.policy, file));
   const notes = [
+    run.planning && result.exitCode !== 0 ? PLANNING_SHELL_READ_ONLY : "",
     refused.length ? `The sandbox does not let commands read these, outside the project in the home folder: ${refused.join(", ")}. Ask the user if the work needs them.` : "",
     sandboxed() && !network && result.exitCode !== 0 && triedNetwork(result.output) ? "This command ran without network. To reach the internet, call run_shell again with network set to true; the user approves it on a card. Internet Access does not affect commands." : "",
   ].filter(Boolean);
@@ -729,17 +749,6 @@ export function headAndTail(output: string, keep: number) {
 }
 
 /**
- * With Plan first on, what refuses a change until a plan is approved: an edit, a write, a delete or a command that is
- * more than a read, test or build (shell checkOnly). The harness refuses it rather than trusting the model, as Codex's
- * plan mode allows no changes; reading and asking stay open so the plan can be made.
- */
-function planGate(run: Run, name: ToolName, args: Args) {
-  if (!run.planFirst || run.plan !== undefined) return undefined;
-  const changes = name === "edit" || name === "write" || name === "delete" || (name === "run_shell" && !checkOnly(args.command ?? ""));
-  return changes ? "Not run: Plan first is on for this chat. Propose a plan with propose_plan and wait for the user to approve it before changing files or running commands that change things." : undefined;
-}
-
-/**
  * A work subagent given paths changes only those, so two working at once cannot write the same file: Codex tells its
  * coordinator to give each worker separate files, and Claude Code gives each a worktree. Its shell is left as it is,
  * sandboxed to the project like the main agent's.
@@ -755,9 +764,15 @@ function scopeGate(run: Run, env: Env, name: ToolName, args: Args) {
 }
 
 /** What the model is told on the message it answers while Plan first holds changes back. */
-const PLAN_FIRST = appNote(
-  "Plan first is on for this chat. Before changing any file or running a command that changes things, read what you need, ask the user with ask_user if what they want is unclear, then propose a plan with propose_plan and wait for the user to approve it."
-);
+const PLAN_FIRST = `Plan first is on for this chat. Use the available tools to read files and inspect pages. Delegation is limited to explore assignments. ${sandboxed() ? "Shell commands can write only to their private temporary directory." : "The shell is unavailable during planning on Windows."} Use propose_plan and wait for approval before making changes.`;
+
+const addPlanSnapshot = (messages: Message[], planning?: boolean, plan?: PlanRevision) =>
+  addTodoNote(messages, planning ? PLAN_FIRST : plan ? continuingPlanNote(plan) : "");
+
+const withoutNote = (history: Message[], note?: string) => note ? history.map((message) => {
+  const content = message.content.filter((part) => part.type !== "text" || part.text !== note);
+  return content.length === message.content.length ? message : Message.make({ ...message, content });
+}) : history;
 
 /** Runs one tool call and returns its result for the model. */
 async function runCall(run: Run, env: Env, call: StreamedToolCall, room: number): Promise<string> {
@@ -778,7 +793,7 @@ async function runCall(run: Run, env: Env, call: StreamedToolCall, room: number)
   const signature = signatureOf(name, args);
   const earlier = run.seen.get(signature);
   // The same call again, while its result is still in the conversation, is answered from that result.
-  if (earlier && name !== "write" && name !== "edit" && name !== "run_shell" && name !== "update_todos" && !clearedResult(run, earlier)) {
+  if (earlier && name !== "write" && name !== "edit" && name !== "run_shell" && name !== "update_todos" && name !== "propose_plan" && !clearedResult(run, earlier)) {
     run.failures++;
     return `Not run: this exact call already ran in this request. Its result is above.`;
   }
@@ -810,12 +825,6 @@ async function runCall(run: Run, env: Env, call: StreamedToolCall, room: number)
   if (outside) {
     run.failures++;
     return outside;
-  }
-  const gate = planGate(run, name, args);
-  if (gate) {
-    run.failures++;
-    env.view.blocked?.(label.failed, "Plan first");
-    return gate;
   }
   // The to-do list, the main agent's commands and anything answered on a card show as their own rows or cards.
   const answered = (name === "propose_plan" || name === "ask_user") && run.decisions.has(call.id);
@@ -1011,7 +1020,7 @@ async function drive(run: Run, env: Env, pending: StreamedToolCall[] = [], notic
  */
 function planLeftOpen(run: Run, env: Env) {
   const todos = activeTodos(run);
-  if (!env.coordinator || !run.planId || todos?.planId !== run.planId) return undefined;
+  if (!env.coordinator || !run.planApprovedHere || !run.approvedPlan || !todos || !todosMatchPlan(run.approvedPlan, todos)) return undefined;
   if (run.planNoted !== undefined && run.planNoted === run.turn - 1) return undefined;
   const open = todos.items.filter((item) => item.status !== "completed");
   if (!open.length) return undefined;
@@ -1148,6 +1157,13 @@ async function runCalls(run: Run, env: Env, calls: StreamedToolCall[]) {
   for (let index = 0; index < calls.length; index++) {
     const call = calls[index];
     const name = isTool(call.name) ? call.name : undefined;
+    const refusal = planningRefusal(run.planning, call.name, call.input);
+    if (refusal) {
+      if (name) env.view.blocked?.(wording(name, argsOf(call.input)).failed, "Plan first");
+      run.history.push(resultMessage(run, call, refusal));
+      run.failures++;
+      continue;
+    }
     if (isBrowserTool(name)) {
       const { input: used } = await measureResults();
       const room = Math.floor(resultRoom(budget, used) / (calls.length - index));
@@ -1164,7 +1180,7 @@ async function runCalls(run: Run, env: Env, calls: StreamedToolCall[]) {
       if (env.ask!(calls.slice(index), { kind: "fetch_access", input: { host: siteOf(url), url } })) return false;
     }
     // A plan waits for the person's answer before anything else runs.
-    if (name === "propose_plan" && !run.decisions.has(call.id) && !missing(name, argsOf(call.input)) && env.ask?.(calls.slice(index), { kind: "plan_approval", input: planOf(argsOf(call.input)) }))
+    if (name === "propose_plan" && (env.abilities.changes || env.abilities.plan) && !run.decisions.has(call.id) && !missing(name, argsOf(call.input)) && env.ask?.(calls.slice(index), { kind: "plan_approval", input: undefined }))
       return false;
     // A question waits for the answer; past the limit, or asked before, it is not asked and the model is told so.
     if (name === "ask_user" && !run.decisions.has(call.id) && !missing(name, argsOf(call.input)) && env.ask) {
@@ -1177,8 +1193,7 @@ async function runCalls(run: Run, env: Env, calls: StreamedToolCall[]) {
       }
     }
     // A command the approval mode does not let through asks first; one with nowhere to run is refused by runCall.
-    // A command Plan first refuses anyway is not put to the person first (planGate).
-    if (name === "run_shell" && !run.decisions.has(call.id) && env.ask && !planGate(run, name, argsOf(call.input))) {
+    if (name === "run_shell" && !run.decisions.has(call.id) && env.ask) {
       const args = argsOf(call.input);
       const target = missing(name, args) ? undefined : askableTarget(run, env, args);
       const untrusted = target ? fromContent(run, env, target.command, target.cwd) : [];
@@ -1285,7 +1300,7 @@ const trackTodoOutput = (run: Run, env: Env) => env.coordinator
  * batch of web reads takes as long as its slowest page rather than all of them in turn. Results keep the calls' order.
  */
 const READ_ONLY: ReadonlySet<string> = new Set<ToolName>(["list_files", "search_files", "read_files", "web_search", "web_fetch", "read_document", "search_document"]);
-const readOnly = (call: StreamedToolCall) => READ_ONLY.has(call.name);
+const readOnly = (call: StreamedToolCall) => READ_ONLY.has(call.name) && toolEffect(call.name) === "read";
 /** Whether a fetch call stops to ask about its site, in a run that may go online and can ask. */
 function asksForSite(run: Run, env: Env, call: StreamedToolCall) {
   if (!env.ask || run.web === false || run.decisions.has(call.id)) return false;
@@ -1567,7 +1582,7 @@ async function answerAfterJson(run: Run, env: Env, system: string): Promise<Loop
     const end = await nativeTurn(run, env, system, undefined, false, WRITE_ANSWER);
     return typeof end === "string" ? { kind: "answered", text: "" } : end.kind === "calls" ? { kind: "answered", text: end.text } : end;
   }
-  await streamReply({
+  const finish = await streamReply({
     body: env.body,
     system,
     messages: [...run.history, closing],
@@ -1588,7 +1603,7 @@ async function answerAfterJson(run: Run, env: Env, system: string): Promise<Loop
     makeRoom: (_, plan) => roomToContinue(run, env, system, plan, closing),
     onRefit: (fit) => continuationRefit(run, env, fit),
   });
-  return { kind: "answered", text: "" };
+  return { kind: finish === "stop" ? "answered" : "stopped", text: "" };
 }
 
 /** Loads a skill the agent chose. Its instructions come back once, as the call's result. */
@@ -1661,11 +1676,11 @@ async function runSubagent(parent: Run, env: Env, agent: SubagentData, assignmen
     files: env.abilities.files,
     web: env.abilities.web && parent.web === true,
     documents: env.abilities.documents,
-    readOnly: explore,
+    readOnly: explore || parent.planning,
     // A subagent cannot ask: in Ask mode it gets the shell only when some commands are allowed, and any other command
     // is refused with a note that it needs the main agent to ask (shellCall). On Windows only Full access gives it one.
     // An explore subagent has none.
-    shell: !explore && env.abilities.shell && (sandboxed() ? env.body.approval !== "ask" || allowedIn(parent.chatId).size > 0 : env.body.approval === "full"),
+    shell: !explore && !parent.planning && env.abilities.shell && (sandboxed() ? env.body.approval !== "ask" || allowedIn(parent.chatId).size > 0 : env.body.approval === "full"),
   };
   const system = [
     SUBAGENT_ROLE,
@@ -1789,6 +1804,7 @@ export async function agentResponse(request: Request, dismissedTodos?: string[])
     browser: raw.browserAvailable === true && Boolean(browserTransport()),
     browserVision: raw.visionSupported === true,
     skills: Boolean(raw.skillCatalog?.length),
+    plan: Boolean(raw.planFirst),
     changes: workspace.policy.folders.some((folder) => folder.access === "write"),
     shell: shellAvailable() && workspace.policy.folders.some((folder) => folder.access !== "none"),
   };
@@ -1797,8 +1813,18 @@ export async function agentResponse(request: Request, dismissedTodos?: string[])
   for (const [key, value] of paused) if (value.expires < Date.now()) paused.delete(key);
   const response = approvalResponse(raw.messages);
   const waiting = response ? paused.get(response.toolCallId) : undefined;
-  const resumed = waiting?.run.chatId === chatId ? waiting : undefined;
+  const resumed = waiting?.run.chatId === chatId && waiting.kind === response?.kind ? waiting : undefined;
+  if (response && resumed?.plan) {
+    const plan = resumed.plan;
+    if (!response.plan || response.approvalId !== planApprovalId(plan) || planKey(response.plan) !== planKey(plan) ||
+        JSON.stringify(planContent(response.plan)) !== JSON.stringify(planContent(plan))) {
+      return new Response("This plan revision is no longer available. Review the latest plan.", { status: 409 });
+    }
+  }
   if (response && resumed) paused.delete(response.toolCallId);
+  if (!response && chatId) {
+    for (const [id, pending] of paused) if (pending.kind === "plan_approval" && pending.run.chatId === chatId) paused.delete(id);
+  }
   // What runs without asking is what this request says, so a removed rule asks again; an Always allow answered in
   // this request holds for the rest of it too.
   const allowed = allowedOf(raw.allowed);
@@ -1850,6 +1876,7 @@ export async function agentResponse(request: Request, dismissedTodos?: string[])
       abilities.todos = Boolean(initialTodos());
       if (resumed) {
         run = resumed.run;
+        run.planning = Boolean(body.planFirst) && !run.approvedPlan;
         if (run.todos && todoState(body.messages).closed.has(run.todos.listId)) run.todos = undefined;
         pending = resumed.calls;
         const answer = response!;
@@ -1860,13 +1887,13 @@ export async function agentResponse(request: Request, dismissedTodos?: string[])
           run.decisions.set(pending[0].id, { approved: answer.approved, always: false, toolCallId: answer.toolCallId });
         }
         // A plan or command remembers the answer for the call that asked; that call runs next.
-        else run.decisions.set(pending[0].id, { approved: answer.approved, always: answer.always, reason: answer.reason, toolCallId: answer.toolCallId });
+        else run.decisions.set(pending[0].id, { approved: answer.approved, always: answer.always, reason: answer.reason, toolCallId: answer.toolCallId, plan: resumed.plan });
         // A question's card shows the answer, or that it was skipped.
         if (resumed.kind === "user_question")
           writer.write({ type: "tool-output-available", toolCallId: answer.toolCallId, output: answer.approved ? { answer: answer.reason ?? "" } : { skipped: true }, dynamic: true });
         // An allowed command's card shows its output instead, once it runs.
         else if (!answer.approved) writer.write({ type: "tool-output-denied", toolCallId: answer.toolCallId });
-        else if (resumed.kind !== "run_shell") writer.write({ type: "tool-output-available", toolCallId: answer.toolCallId, output: { allowed: true }, dynamic: true });
+        else if (resumed.kind !== "run_shell" && resumed.kind !== "plan_approval") writer.write({ type: "tool-output-available", toolCallId: answer.toolCallId, output: { allowed: true }, dynamic: true });
       } else {
         const cot: CotData = { agent: true, startedAt: started, steps: [] };
         for (const skill of named)
@@ -1933,17 +1960,11 @@ export async function agentResponse(request: Request, dismissedTodos?: string[])
         const conversation = [...(summary ? [summary] : []), ...toMessages(stored.rest, { vision: body.visionSupported, window: body.contextWindow })];
         const todoNote = addTodoSnapshot(conversation, initialTodos());
         addTodoNote(conversation, dismissal);
-        const previous = body.messages.findLast((message) => message.role === "assistant");
-        const openPlan = previous?.parts.some((part) => {
-          const approved = approvedPlan(part);
-          return approved && approved.toolCallId === earlier.todos?.planId;
-        });
-        const planFirst = Boolean(body.planFirst) && abilities.changes && !openPlan;
-        const asking = conversation.findLastIndex((message) => message.role === "user");
-        if (planFirst && asking >= 0) {
-          const message = conversation[asking];
-          conversation[asking] = Message.make({ ...message, content: [...message.content, Message.text(PLAN_FIRST)] });
-        }
+        const savedPlan = earlier.activePlan;
+        const dismissedPlanList = savedPlan && earlier.todos && todosMatchPlan(savedPlan, earlier.todos) && liveDismissals.has(earlier.todos.listId);
+        const openPlan = dismissedPlanList ? undefined : savedPlan;
+        const planning = Boolean(body.planFirst) && !openPlan;
+        const planNote = addPlanSnapshot(conversation, planning, openPlan);
         carryCounts(conversation, body.messages);
         run = {
           chatId,
@@ -1979,7 +2000,9 @@ export async function agentResponse(request: Request, dismissedTodos?: string[])
           shown: new Map(),
           todos: earlier.todos,
           todoNote,
-          planFirst,
+          planning,
+          approvedPlan: openPlan,
+          planNote,
         };
       }
       // A file is replaced only after this request read it, through every Workspace the run uses, resumed or not.
@@ -2010,14 +2033,14 @@ export async function agentResponse(request: Request, dismissedTodos?: string[])
         cot.steps.push({ id: `step-${cot.steps.length}`, kind: "think", label, doneLabel: label, status: "complete", startedAt: at, finishedAt: at, card });
         publish();
       };
-      const writeTodos = (input: unknown, planId?: string): Outcome => {
-        if (!planId && todosDismissed(run))
+      const writeTodos = (input: unknown, plan?: PlanReference): Outcome => {
+        if (!plan && todosDismissed(run))
           return { text: "Not updated: No active to-do list.", failed: "To-do list closed" };
-        const result = updateTodos(activeTodos(run), input, () => crypto.randomUUID(), planId);
+        const result = updateTodos(activeTodos(run), input, () => crypto.randomUUID(), plan);
         if (result.list) {
-          const { listId, items, nextId, planId, revision, messagesSinceRelevance } = result.list;
+          const { listId, items, nextId, planId, planRevision, revision, messagesSinceRelevance } = result.list;
           run.todos = result.list;
-          writer.write({ type: "data-todos", id: listId, data: { listId, items, nextId, planId, revision, messagesSinceRelevance } });
+          writer.write({ type: "data-todos", id: listId, data: { listId, items, nextId, planId, planRevision, revision, messagesSinceRelevance } });
           placeData("data-todos", listId);
         }
         for (const closure of result.closes) {
@@ -2026,6 +2049,13 @@ export async function agentResponse(request: Request, dismissedTodos?: string[])
         }
         return { text: result.text, ...(result.failed ? { failed: "To-do update rejected" } : {}) };
       };
+      const startPlanTodos = (plan: PlanRevision) =>
+        writeTodos({ items: plan.steps.map((step, index) => ({ title: step.title, status: firstStep(index) })) }, plan);
+      if (!resumed && earlier.needsPlanTodos && run.approvedPlan) {
+        startPlanTodos(run.approvedPlan);
+        run.history = withoutNote(run.history, run.todoNote);
+        run.todoNote = addTodoSnapshot(run.history, activeTodos(run));
+      }
       // Reasoning becomes its own row per call. Deltas arrive per token, so snapshots are throttled.
       let thought: CotStep | undefined;
       let lastPublish = 0;
@@ -2144,7 +2174,7 @@ export async function agentResponse(request: Request, dismissedTodos?: string[])
           const state = (todos?: TodoList) =>
             stateNote({
               changed: [...earlier.changed, ...run.written],
-              plan: run.plan ?? earlier.plan,
+              plan: run.approvedPlan ? planText(run.approvedPlan) : earlier.plan,
               todos,
               read: readerOf(workspace),
               contextWindow: body.contextWindow,
@@ -2158,6 +2188,7 @@ export async function agentResponse(request: Request, dismissedTodos?: string[])
               const conversation = [summaryMessage([result.summary!, await state()].filter(Boolean).join("\n\n"), true), ...toMessages(result.rest, { vision: body.visionSupported, window: body.contextWindow })];
               run.todoNote = addTodoSnapshot(conversation, activeTodos(run));
               addTodoNote(conversation, dismissal);
+              run.planNote = addPlanSnapshot(conversation, run.planning, run.approvedPlan);
               carryCounts(conversation, body.messages);
               run.history = [...conversation, ...run.history.slice(run.from)];
               run.summary = conversation[0];
@@ -2167,10 +2198,7 @@ export async function agentResponse(request: Request, dismissedTodos?: string[])
           }
           // Then the run's own steps, as Codex keeps only the user's messages.
           // The compacted steps carry the current list in place of the one shown at the start of the request.
-          const current = run.todoNote ? run.history.map((message) => {
-            const content = message.content.filter((part) => part.type !== "text" || part.text !== run.todoNote);
-            return content.length === message.content.length ? message : Message.make({ ...message, content });
-          }) : run.history;
+          const current = withoutNote(run.history, run.todoNote);
           const history = await compactSteps({ ...call, history: current, from: run.from, written: run.written, state: await state(activeTodos(run)) });
           if (!history) return false;
           run.history = history;
@@ -2186,14 +2214,19 @@ export async function agentResponse(request: Request, dismissedTodos?: string[])
           if (name === "propose_plan") {
             const decision = run.decisions.get(call.id);
             let todos: string | undefined;
-            if (decision?.approved) {
-              const plan = planOf(args);
-              run.plan = planText(plan);
-              run.planId = decision.toolCallId;
-              if (plan.steps.length >= LEAST_TODOS) {
-                const items = plan.steps.map((step, index) => ({ title: step.title, status: firstStep(index) }));
-                todos = writeTodos({ items }, run.planId).text;
-              }
+            const plan = decision?.plan;
+            if (decision?.approved && plan) {
+              // Gemini CLI's exit-plan flow (Apache-2.0) changes mode only after a confirmed plan.
+              run.planning = false;
+              run.approvedPlan = plan;
+              run.planApprovedHere = true;
+              run.proposedPlan = undefined;
+              run.history = withoutNote(run.history, run.planNote);
+              run.planNote = undefined;
+              writer.write({ type: "tool-output-available", toolCallId: decision.toolCallId, output: { planId: plan.planId, revision: plan.revision }, dynamic: true });
+              if (plan.steps.length >= LEAST_TODOS) todos = startPlanTodos(plan).text;
+            } else {
+              run.proposedPlan = decision?.reason && decision.reason !== "cancel" ? plan : undefined;
             }
             return planOutcome(decision, todos);
           }
@@ -2258,20 +2291,21 @@ export async function agentResponse(request: Request, dismissedTodos?: string[])
           const args = argsOf(call.input);
           const kind = request?.kind ?? "web_access";
           const toolCallId = `${kind}-${crypto.randomUUID()}`;
+          const plan = kind === "plan_approval" ? proposeRevision(planOf(args), run.proposedPlan) : undefined;
           const purpose = call.name === "delegate_task" ? "Let subagents search and read the web" : isTool(call.name) ? wording(call.name, args).active : call.name;
           closeText();
-          writer.write({ type: "tool-input-available", toolCallId, toolName: kind, input: request?.input ?? { purpose, query: args.query, url: args.url }, dynamic: true });
+          writer.write({ type: "tool-input-available", toolCallId, toolName: kind, input: plan ?? request?.input ?? { purpose, query: args.query, url: args.url }, dynamic: true });
           // Every card that asks sits where it asked in the trace, so what the run does after the answer comes below
           // it, in the order it happened; a command's card later shows its output there too.
           if (kind === "run_shell") view.card?.(toolCallId, wording("run_shell", args).done);
-          else if (kind === "plan_approval") view.card?.(toolCallId, wording("propose_plan", args).done, "think");
+          else if (kind === "plan_approval") view.card?.(toolCallId, "Plan", "think");
           else if (kind === "user_question") view.card?.(toolCallId, wording("ask_user", args).done, "think");
           else view.card?.(toolCallId, purpose, "web");
           // After the card, which marks the trace as acting: the pause has to be the last phase sent, or the
           // paused trace reads as stopped, folds, and unfolds with its finished thoughts closed.
           enter("waiting");
-          writer.write({ type: "tool-approval-request", approvalId: `approval-${crypto.randomUUID()}`, toolCallId });
-          paused.set(toolCallId, { run, calls, kind, expires: Date.now() + PAUSE_MS });
+          writer.write({ type: "tool-approval-request", approvalId: plan ? planApprovalId(plan) : `approval-${crypto.randomUUID()}`, toolCallId });
+          paused.set(toolCallId, { run, calls, kind, expires: Date.now() + PAUSE_MS, plan });
           return true;
         },
       };
@@ -2289,6 +2323,7 @@ export async function agentResponse(request: Request, dismissedTodos?: string[])
         run.history[at] = toMessages(withoutNewImages([last!]), { vision: body.visionSupported })[0];
         run.todoNote = addTodoSnapshot(run.history, activeTodos(run));
         addTodoNote(run.history, dismissal);
+        run.planNote = addPlanSnapshot(run.history, run.planning, run.approvedPlan);
         writer.write({ type: "data-toast", data: { message: IMAGES_LEFT_OUT }, transient: true });
         end = await drive(run, env, pending);
       } finally {
@@ -2304,6 +2339,11 @@ export async function agentResponse(request: Request, dismissedTodos?: string[])
         return;
       }
       if (end.kind === "stopped") finishReason = "other";
+      const completedPlan = run.approvedPlan;
+      if (end.kind === "answered" && !request.signal.aborted && completedPlan && completedPlan.steps.length < LEAST_TODOS) {
+        const { planId, revision } = completedPlan;
+        writer.write({ type: "data-plan-completed", id: planKey(completedPlan), data: { planId, revision } });
+      }
       cot.finishedAt = Date.now();
       cot.phase = "answering";
       if (cot.steps.length) publish();
@@ -2322,7 +2362,7 @@ export async function agentResponse(request: Request, dismissedTodos?: string[])
 export const usesAgent = (body: Partial<AgentRequest>) =>
   Boolean(
     body.runtime &&
-      (body.webSearch ||
+      (body.planFirst || body.webSearch ||
       (body.workspace?.folders?.length ?? 0) > 0 ||
       (body.skills?.length ?? 0) > 0 ||
       hasAttachments(body.messages ?? []))

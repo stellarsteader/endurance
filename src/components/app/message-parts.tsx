@@ -20,7 +20,9 @@ import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { commandKeys, commandKeysApply } from "@/lib/command-key";
 import { isToolPart, settleSubagent, toolNameOf, type ToolPartLike } from "@/lib/derive";
-import { approvedPlan, todoListId } from "@/lib/todos";
+import { todoListId } from "@/lib/todos";
+import { approvedPlan, isPlanCard, supersededPlanCards, todosMatchPlan } from "@/lib/plans";
+import { PlanCard } from "./plan-card";
 import { approvalExpired, continuesInPlace, interruptionNote, interruptionOf, outcomeUnknown, type InterruptCause, type Interruption } from "@/lib/interrupted";
 import type {
   AppUIMessage,
@@ -59,7 +61,6 @@ import {
   RepeatIcon,
   GlobeIcon,
   GitCommitHorizontalIcon,
-  HammerIcon,
   LinkIcon,
   ListChecksIcon,
   ListTreeIcon,
@@ -340,7 +341,7 @@ function PlanLeftOpen({ parts }: { parts: AppUIMessage["parts"] }) {
   const approved = parts.map(approvedPlan).findLast(Boolean);
   // A reply waiting on a card (a question, a command) has not ended; its plan is still being worked.
   const waiting = parts.some((part) => part.type === "dynamic-tool" && part.state === "approval-requested");
-  if (!approved || waiting || todos.active?.planId !== approved.toolCallId) return null;
+  if (!approved || waiting || !todos.active || !todosMatchPlan(approved, todos.active)) return null;
   const items = todos.active.items;
   const done = items.filter((item) => item.status === "completed").length;
   if (done === items.length) return null;
@@ -766,85 +767,6 @@ function EditFileRow({ part }: { part: ToolPartLike }) {
 const SMALL_CHANGE = 20;
 
 /**
- * A plan the agent proposed, waiting for the person: Approve carries it out in the same reply, Revise sends what to
- * change so the agent proposes again, Cancel stops it.
- */
-function PlanApproval({ part, expired }: { part: ToolPartLike; expired: boolean }) {
-  const { chat } = useSession();
-  const plan = (part.input ?? {}) as { title?: string; summary?: string; steps?: { title: string; detail: string }[] };
-  const approval = "approval" in part ? part.approval : undefined;
-  const asking = part.state === "approval-requested" && !expired;
-  const [revising, setRevising] = useState(false);
-  const [note, setNote] = useState("");
-  const answer = (approved: boolean, reason?: string) => approval && chat.addToolApprovalResponse({ id: approval.id, approved, reason });
-  const outcome = part.state === "output-available" || (part.state === "approval-responded" && approval?.approved)
-    ? "Approved"
-    : part.state === "output-denied" || approval?.approved === false
-      ? approval?.reason && approval.reason !== "cancel" ? "Changes requested" : "Cancelled"
-      : expired && part.state === "approval-requested"
-        ? "Expired"
-        : undefined;
-  return (
-    <div className="rounded-[12px] border bg-card p-4">
-      <div className="mb-1 flex items-center justify-between gap-3">
-        <div className="flex items-center gap-1.5 font-medium text-amber-600 text-xs uppercase tracking-wide dark:text-amber-300">
-          <HammerIcon className="size-3.5" /> Plan
-        </div>
-        {outcome && <span className="text-[12px] text-muted-foreground">{outcome}</span>}
-      </div>
-      <div className="font-medium text-[15px] leading-[1.4]">{plan.title ?? "Plan"}</div>
-      {plan.summary && <p className="mt-1 text-[13px] leading-[1.5] text-muted-foreground">{plan.summary}</p>}
-      <ol className="mt-3 space-y-2.5">
-        {(plan.steps ?? []).map((step, i) => (
-          <li className="flex gap-3" key={`${i}-${step.title}`}>
-            <span className="flex size-5 shrink-0 items-center justify-center rounded-full border font-mono text-[11px] text-muted-foreground">{i + 1}</span>
-            <div>
-              <div className="font-medium text-[13px] leading-[1.4]">{step.title}</div>
-              {step.detail && <div className="text-[13px] leading-[1.45] text-muted-foreground">{step.detail}</div>}
-            </div>
-          </li>
-        ))}
-      </ol>
-      {asking && (
-        <div className="mt-4 border-t pt-3">
-          {revising ? (
-            <form
-              className="flex flex-col gap-2"
-              onSubmit={(event) => {
-                event.preventDefault();
-                if (note.trim()) answer(false, note.trim());
-              }}
-            >
-              <Textarea aria-label="What to change in the plan" autoFocus className="min-h-16 text-[13px]" onChange={(event) => setNote(event.target.value)} placeholder="What should change?" value={note} />
-              <div className="flex justify-end gap-2">
-                <Button className="h-7 rounded-[6px] text-[12px]" onClick={() => setRevising(false)} type="button" variant="ghost">
-                  Back
-                </Button>
-                <Button className="h-7 rounded-[6px] text-[12px]" disabled={!note.trim()} type="submit">
-                  Send changes
-                </Button>
-              </div>
-            </form>
-          ) : (
-            <div className="flex justify-end gap-2">
-              <Button className="h-7 rounded-[6px] text-[12px]" onClick={() => answer(false, "cancel")} type="button" variant="ghost">
-                Cancel
-              </Button>
-              <Button className="h-7 rounded-[6px] text-[12px]" onClick={() => setRevising(true)} type="button" variant="outline">
-                Revise
-              </Button>
-              <Button className="h-7 rounded-[6px] text-[12px]" onClick={() => answer(true)} type="button">
-                <HammerIcon /> Approve
-              </Button>
-            </div>
-          )}
-        </div>
-      )}
-    </div>
-  );
-}
-
-/**
  * A question the agent asked (ask_user): pick an option or write an answer, or skip. The answer goes back as the
  * approval's reason and the run goes on in the same reply. A question nobody can answer any more shows as expired.
  */
@@ -1042,7 +964,7 @@ function ToolBlock({ part, live, expired }: { part: ToolPartLike; live: boolean;
   }
 
   if (name === "edit_file") return <EditFileRow part={part} />;
-  if (name === "plan_approval") return <PlanApproval expired={expired} part={part} />;
+  if (isPlanCard(part)) return <PlanCard expired={expired} part={part} />;
   if (name === "user_question") return <QuestionCard expired={expired} part={part} />;
 
   const title = ("title" in part && (part.title as string | undefined)) || TOOL_TITLES[name] || name;
@@ -1285,7 +1207,8 @@ export function MessageParts({ message, streaming }: { message: AppUIMessage; st
   const immediate = interruption !== undefined;
   const notice = interruption && <InterruptedNotice interruption={interruption} message={message} />;
   // Commands the agent's trace names by their tool call: each card is drawn at its step instead of after the trace.
-  const toolParts = new Map(parts.filter(isToolPart).map((part) => [part.toolCallId, part] as const));
+  const superseded = supersededPlanCards(parts);
+  const toolParts = new Map(parts.filter(isToolPart).filter((part) => !superseded.has(part.toolCallId)).map((part) => [part.toolCallId, part] as const));
   // A to-do list or a summary made during the run is named in the trace as "<part type>:<part id>" (agent placeData).
   const dataPart = (card: string) => {
     const at = card.indexOf(":");
@@ -1355,7 +1278,7 @@ export function MessageParts({ message, streaming }: { message: AppUIMessage; st
             return i === firstSource ? <SourcesBlock key={key} sources={sources} /> : null;
           case "data-cot":
             return part.data.agent ? (
-              <AgentSteps asking={asking} cards={traceCards} data={part.data} immediate={immediate} key={key} streaming={streaming} />
+              <AgentSteps asking={asking} cards={traceCards} data={superseded.size ? { ...part.data, steps: part.data.steps.filter((step) => !step.card || !superseded.has(step.card)) } : part.data} immediate={immediate} key={key} streaming={streaming} />
             ) : (
               <CotBlock data={part.data} key={key} streaming={streaming} />
             );
@@ -1396,7 +1319,7 @@ export function MessageParts({ message, streaming }: { message: AppUIMessage; st
             ) : null;
           default:
             // A command placed in the trace is drawn there, in the order it ran.
-            return isToolPart(part) && !placed.has(part.toolCallId) ? <ToolBlock expired={expired} key={key} live={streaming} part={part} /> : null;
+            return isToolPart(part) && !placed.has(part.toolCallId) && !superseded.has(part.toolCallId) ? <ToolBlock expired={expired} key={key} live={streaming} part={part} /> : null;
         }
       })}
       {!streaming && <PlanLeftOpen parts={parts} />}

@@ -22,6 +22,7 @@ import { registerStorageIPC } from "./storage-ipc";
 import type { ChatEvent, ChatNotice, CompactEvent, CompactResult, TitleEvent } from "../src/lib/desktop";
 import { IMAGE_SIDE } from "../src/lib/attachments";
 import type { AttachmentAsk } from "../src/harness/attachments";
+import { validPlanDraft, type PlanEdit, type PlanProposal } from "../src/lib/plans";
 
 const identity = configureIdentity(app);
 protocol.registerSchemesAsPrivileged([{ scheme: "endurance", privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true } }]);
@@ -311,6 +312,23 @@ else {
       const starting = startingTodoDismissals.get(chatId);
       if (starting) starting.add(listId);
       else worker?.postMessage({ type: "dismiss-todos", id: chatId, body: listId });
+    });
+    ipcMain.handle("chat:edit-plan", async (event, edit: PlanEdit) => {
+      trusted(event);
+      const target = worker;
+      if (!target || !edit || typeof edit.chatId !== "string" || typeof edit.toolCallId !== "string" ||
+          typeof edit.planId !== "string" || !Number.isSafeInteger(edit.revision) || !validPlanDraft(edit.draft)) return;
+      const { port1, port2 } = new MessageChannelMain();
+      try {
+        return await new Promise<PlanProposal | undefined>((resolve) => {
+          port1.once("message", ({ data }) => resolve(data));
+          port1.once("close", () => resolve(undefined));
+          port1.start();
+          target.postMessage({ type: "edit-plan", body: JSON.stringify(edit) }, [port2]);
+        });
+      } finally {
+        port1.close();
+      }
     });
     ipcMain.handle("models:token-estimate", async (event, connectionId: unknown, model: unknown, reset: unknown) => {
       trusted(event);

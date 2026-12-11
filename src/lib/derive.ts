@@ -9,7 +9,8 @@ import type {
   Usage,
 } from "./types";
 import { combineChanges, type FileChanges } from "./combined-diff";
-import { approvedPlan, todoState, type TodoList } from "./todos";
+import { todoState, type TodoList } from "./todos";
+import { approvedPlan } from "./plans";
 
 /**
  * A subagent as its reply leaves it: one still saved as running or queued in a reply that is no longer live stopped
@@ -66,10 +67,8 @@ export function deriveWorkspace(messages: AppUIMessage[], live = false, todos = 
           if (!isToolPart(part)) break;
           {
             const name = toolNameOf(part);
-            if (approvedPlan(part)) {
-              const plan = part.input as { title?: string; summary?: string; steps?: { title: string; detail: string }[] } | undefined;
-              data.plan = { title: plan?.title ?? "Plan", description: plan?.summary ?? "", steps: plan?.steps ?? [], streaming: false };
-            }
+            const plan = approvedPlan(part);
+            if (plan) data.plan = { title: plan.title, description: plan.summary, steps: plan.steps, streaming: false };
             if (name === "edit_file" && part.state === "output-available") {
               const out = part.output as EditFileOutput;
               edits.set(out.path, [...(edits.get(out.path) ?? []), out]);

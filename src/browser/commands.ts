@@ -8,28 +8,40 @@ const list = (items: object) => ({ type: "array", items });
 const number = { type: "number", minimum: 0 };
 const ref = text("Reference from the latest snapshot, such as e12.");
 
-const spec = (description: string, properties: Record<string, object> = {}, required: string[] = []) =>
-  ({ description, parameters: { type: "object", properties, required } });
+const spec = (effect: "read" | "act", description: string, properties: Record<string, object> = {}, required: string[] = []) =>
+  ({ effect, description, parameters: { type: "object", properties, required } });
 
 export const BROWSER_SPECS = {
-  browser_navigate: spec("Open an HTTP or HTTPS page. Use new_tab to open another tab. Private applies only to a new tab. Returns a fresh snapshot.",
+  browser_navigate: spec("read", "Open an HTTP or HTTPS page. Use new_tab to open another tab. Private applies only to a new tab. Returns a fresh snapshot.",
     { url: text("Full address."), new_tab: bool, private: bool }, ["url"]),
-  browser_snapshot: spec("Read headings, controls, text and element references in the viewport. Set full to include the rest of the page.", { full: bool }),
-  browser_click: spec("Click an element from the snapshot. Returns the outcome and a fresh snapshot.", { ref, double: bool }, ["ref"]),
-  browser_type: spec("Replace the text in a field. Set submit to press Enter after typing.", { ref, text: text("Text to enter."), submit: bool }, ["ref", "text"]),
-  browser_press_key: spec("Press a key in the active tab. Returns a fresh snapshot.", { key: choices(BROWSER_KEYS) }, ["key"]),
-  browser_select_option: spec("Choose values in a native select element. Use the option values.", { ref, values: list({ type: "string" }) }, ["ref", "values"]),
-  browser_hover: spec("Move the pointer over an element. Returns a fresh snapshot.", { ref }, ["ref"]),
-  browser_scroll: spec("Scroll the page or scroll at an element. Without an amount, scroll one viewport.", { ref, direction: choices(["up", "down", "left", "right"]), amount: number }, ["direction"]),
-  browser_wait_for: spec("Wait for text to appear or disappear, or wait for a number of seconds.", { text: text("Text to wait for."), text_gone: text("Text to wait to disappear."), seconds: { ...number, maximum: PAGE_TIMEOUT / 1000 } }),
-  browser_tabs: spec("List tab IDs, select a tab or close a tab. Give a tab ID to select or close it.", { action: choices(["list", "select", "close"]), tab: text("Tab ID, such as t2.") }, ["action"]),
-  browser_handle_dialog: spec("Accept or dismiss the pending page dialog. Supply text for a prompt.", { accept: bool, text: text("Text for the prompt.") }, ["accept"]),
-  browser_page_source: spec("Read live HTML. Give an element reference to read only that element.", { ref }),
-  browser_console_messages: spec("Read recent console messages in the active tab. Filter by level or text.", { level: text("Console level, such as error or warning."), contains: text("Text to match.") }),
-  browser_network_requests: spec("List recent requests and their IDs. Give an ID to read headers and available text bodies.", { id: text("Request ID, such as r12."), contains: text("Text to match."), method: text("HTTP method."), status: { type: "integer" } }),
-  browser_file_upload: spec("Choose readable project files for a file input. The user approves the upload.", { ref, paths: list(text("Project file path as listed.")) }, ["ref", "paths"]),
-  browser_take_screenshot: spec("See the active tab as an image. Set full to capture the whole page.", { full: bool }),
-} satisfies Record<BrowserTool, ReturnType<typeof spec>>;
+  browser_snapshot: spec("read", "Read headings, controls, text and element references in the viewport. Set full to include the rest of the page.", { full: bool }),
+  browser_click: spec("act", "Click an element from the snapshot. Returns the outcome and a fresh snapshot.", { ref, double: bool }, ["ref"]),
+  browser_type: spec("act", "Replace the text in a field. Set submit to press Enter after typing.", { ref, text: text("Text to enter."), submit: bool }, ["ref", "text"]),
+  browser_press_key: spec("act", "Press a key in the active tab. Returns a fresh snapshot.", { key: choices(BROWSER_KEYS) }, ["key"]),
+  browser_select_option: spec("act", "Choose values in a native select element. Use the option values.", { ref, values: list({ type: "string" }) }, ["ref", "values"]),
+  browser_hover: spec("act", "Move the pointer over an element. Returns a fresh snapshot.", { ref }, ["ref"]),
+  browser_scroll: spec("act", "Scroll the page or scroll at an element. Without an amount, scroll one viewport.", { ref, direction: choices(["up", "down", "left", "right"]), amount: number }, ["direction"]),
+  browser_wait_for: spec("read", "Wait for text to appear or disappear, or wait for a number of seconds.", { text: text("Text to wait for."), text_gone: text("Text to wait to disappear."), seconds: { ...number, maximum: PAGE_TIMEOUT / 1000 } }),
+  browser_tabs: { ...spec("act", "List tab IDs, select a tab or close a tab. Give a tab ID to select or close it.", { action: choices(["list", "select", "close"]), tab: text("Tab ID, such as t2.") }, ["action"]), readAction: "list" },
+  browser_handle_dialog: spec("act", "Accept or dismiss the pending page dialog. Supply text for a prompt.", { accept: bool, text: text("Text for the prompt.") }, ["accept"]),
+  browser_page_source: spec("read", "Read live HTML. Give an element reference to read only that element.", { ref }),
+  browser_console_messages: spec("read", "Read recent console messages in the active tab. Filter by level or text.", { level: text("Console level, such as error or warning."), contains: text("Text to match.") }),
+  browser_network_requests: spec("read", "List recent requests and their IDs. Give an ID to read headers and available text bodies.", { id: text("Request ID, such as r12."), contains: text("Text to match."), method: text("HTTP method."), status: { type: "integer" } }),
+  browser_file_upload: spec("act", "Choose readable project files for a file input. The user approves the upload.", { ref, paths: list(text("Project file path as listed.")) }, ["ref", "paths"]),
+  browser_take_screenshot: spec("read", "See the active tab as an image. Set full to capture the whole page.", { full: bool }),
+} satisfies Record<BrowserTool, ReturnType<typeof spec> & { readAction?: string }>;
+
+export function browserEffect(name: BrowserTool, input?: unknown) {
+  const spec = BROWSER_SPECS[name];
+  if ("readAction" in spec) {
+    try {
+      if (browserInput(name, input).action === spec.readAction) return "read";
+    } catch {
+      return "act";
+    }
+  }
+  return spec.effect;
+}
 
 export const INSPECT_TOOLS: readonly BrowserTool[] = ["browser_page_source", "browser_console_messages", "browser_network_requests"];
 

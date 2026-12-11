@@ -17,7 +17,7 @@ export interface ChatChoice {
   model?: string;
   effort?: Effort;
   approval?: Approval;
-  /** The agent proposes a plan and waits for approval before it changes anything (harness/agent planGate). */
+  /** The agent proposes a plan and waits for approval before it changes anything (harness/plan-policy). */
   planFirst?: boolean;
 }
 
@@ -192,6 +192,7 @@ export interface TodosData {
   listId?: string;
   nextId?: number;
   planId?: string;
+  planRevision?: number;
   revision?: number;
   messagesSinceRelevance?: number;
 }
@@ -251,6 +252,7 @@ export type DataTypes = {
   "todos-closed": TodoClosure;
   "todos-noticed": { listIds: string[] };
   plan: PlanData;
+  "plan-completed": { planId: string; revision: number };
   commit: CommitData;
   suggestions: { items: string[] };
   toast: { message: string; tone?: "info" | "success" };
