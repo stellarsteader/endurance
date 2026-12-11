@@ -131,7 +131,7 @@ export function ReplyWebLink({ href, children, ...props }: ComponentProps<"a">) 
   const destination = href && URL.parse(href);
   if (!destination || !["http:", "https:"].includes(destination.protocol)) {
     // Only http(s) opens from a reply, so other destinations read as inline code instead of a dead link.
-    return <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-sm" data-streamdown="inline-code">{children}</code>;
+    return <code className={inlineCode} data-streamdown="inline-code">{children}</code>;
   }
   const url = destination.href;
   const inBrowser = () => {
@@ -161,4 +161,13 @@ function ReplyAnchor({ href, children }: ComponentProps<"a">) {
   if (!href || !/^[a-z][\w+.-]*:/i.test(href)) return <>{children}</>;
   return <ReplyWebLink className="wrap-anywhere font-medium text-primary underline" href={href}>{children}</ReplyWebLink>;
 }
-export const replyMarkdownComponents = { ...markdownComponents, a: ReplyAnchor };
+
+const inlineCode = "rounded bg-muted px-1.5 py-0.5 font-mono text-sm";
+
+/** A model often writes an address in backticks; an inline code that is only an http(s) address still opens. */
+function ReplyInlineCode({ children }: ComponentProps<"code">) {
+  const code = <code className={inlineCode} data-streamdown="inline-code">{children}</code>;
+  const url = typeof children === "string" && !/\s/.test(children) ? URL.parse(children) : null;
+  return url && ["http:", "https:"].includes(url.protocol) ? <ReplyWebLink href={url.href}>{code}</ReplyWebLink> : code;
+}
+export const replyMarkdownComponents = { ...markdownComponents, a: ReplyAnchor, inlineCode: ReplyInlineCode };
