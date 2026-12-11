@@ -74,6 +74,12 @@ function retrievedText(part: Message["content"][number]) {
   return part.result.value.flatMap((item) => item.type === "text" ? [item.text] : []).join("\n");
 }
 
+export function fileContentsOf(message: Message) {
+  return message.content.flatMap((part) => [...retrievedText(part).matchAll(TAGGED)]
+    .filter((match) => match[1].toLowerCase() === FILE)
+    .map((match) => match[0]));
+}
+
 export function retrievedOnAnotherSite(value: string, host: string | undefined, history: readonly Message[]) {
   const normalize = (text: string) => text.trim().replace(/\s+/g, " ").toLowerCase();
   const typed = normalize(value);

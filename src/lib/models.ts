@@ -148,6 +148,9 @@ export function modelGroups(models: ModelInfo[]): ModelGroupInfo[] {
 }
 
 export interface RuntimeConnection {
+  /** Runtime identity reported by discovery, used to invalidate negotiated capabilities. */
+  version?: string;
+  instance?: string;
   /** The API address without query or fragment. */
   baseUrl: string;
   /** Set when main verified the connection exposes the management API. */

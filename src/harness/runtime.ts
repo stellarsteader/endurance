@@ -440,7 +440,9 @@ export async function discoverModels(
     const active = Array.isArray(record(loaded).models)
       ? (record(loaded).models as unknown[])
       : [];
-    const server = details ? await details : {};
+    const server: Record<string, unknown> = runtime === "vllm"
+      ? await optionalRecord(connection, `${serverRoot(base)}/version`)
+      : details ? await details : {};
     // A llama.cpp router lists several models with their state; each loaded one has its own /props.
     const routed =
       runtime === "llamacpp" &&
@@ -597,7 +599,8 @@ export async function discoverModels(
           })),
         };
     }
-    return { ...identity, models };
+    const version = runtime === "llamacpp" ? server.build_info : server.version;
+    return { ...identity, models, ...(typeof version === "string" ? { version } : {}) };
   } catch (error) {
     const message =
       error instanceof Error ? error.message : "Runtime unavailable";

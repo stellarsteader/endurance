@@ -201,13 +201,13 @@ async function summarize(items: string[], previous: string, call: SummaryOptions
         compaction: call.body.compaction,
       });
       const thinks = Boolean(body.reasoningSupported) && !thinkingOff(body);
-      const { budget, ratio } = await measure(body, "", [], thinks);
+      const { budget, ratio } = await measure(body, "", [], thinks, { track: false });
       return await foldSummary(items, previous, { ...call, body, thinks, budget, ratio, forceThinkingOff: false });
     } catch (error) {
       if (call.signal.aborted || failureKind(error) !== "missing") throw error;
     }
   }
-  const { budget, ratio } = await measure(call.body, "", [], call.thinks);
+  const { budget, ratio } = await measure(call.body, "", [], call.thinks, { track: false });
   return foldSummary(items, previous, { ...call, budget, ratio });
 }
 

@@ -14,6 +14,7 @@ export interface CatalogResult {
   /** The connection's kind: the protocol and native endpoints used for it. */
   runtime: RuntimeId;
   models: ModelInfo[];
+  version?: string;
   error?: string;
   reason?: ProbeReason;
   status?: number;

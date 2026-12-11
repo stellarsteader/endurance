@@ -19,16 +19,20 @@ import type { FinishReason } from "ai";
 import { request as makeRequest } from "./vendor/llm/llm";
 import { Message, type LLMEvent } from "./vendor/llm/schema";
 import { layer, modelFor, type ChatRequest } from "./chat";
-import { guardedStream, type CallInfo } from "./guarded";
+import type { CallInfo } from "./guarded";
+import { streamMeasured } from "./context-stream";
+import type { UIMessageStreamWriter } from "ai";
+import type { AppUIMessage } from "../lib/types";
+import type { SystemParts } from "./breakdown";
 import type { Stopped } from "./loop-guard";
 import { outputPlan, withBody } from "./output";
 import { tuned } from "./sampling";
 import { thinkingRequest } from "./thinking";
-import { learnRatio, measure, recheckWindow, windowFromError } from "./profile/models";
+import { measure, recheckWindow, windowFromError } from "./profile/models";
 import { estimateText } from "../lib/token-estimate";
 import type { RuntimeId } from "../lib/models";
 import { failureKind, requireContextFit, CompactionRequired } from "./failure";
-import { messageTokens, wholePrompt } from "./budget";
+import { messageTokens } from "./budget";
 
 type FinishUsage = Extract<LLMEvent, { type: "finish" }>["usage"];
 
@@ -60,6 +64,10 @@ export interface ContinueOptions {
   /** The answer so far, as shown. */
   answer: string;
   signal: AbortSignal;
+  writer?: UIMessageStreamWriter<AppUIMessage>;
+  contextParts?: SystemParts;
+  contextFrom?: number;
+  contextSummary?: Message;
   onText: (delta: string) => void;
   onAssistantOutput?: () => void;
   onResponse?: () => void;
@@ -88,12 +96,17 @@ export async function continueAnswer(options: ContinueOptions): Promise<Continue
   for (let round = 0; round < MAX_ROUNDS; round++) {
     const ending = Message.assistant(answer);
     let sent = [...messages, ending];
-    let measured = await measure(body, system, sent, false);
+    const thinking = await thinkingRequest(body, false);
+    const measureSent = () => measure(body, system, sent, false, {
+      request: makeRequest(withBody({ model: modelFor(body), system, messages: sent, ...thinking }, fields)),
+      signal, parts: options.contextParts, from: options.contextFrom, summary: options.contextSummary, response: ending,
+    });
+    let measured = await measureSent();
     const fitted = await options.makeRoom(Math.ceil(messageTokens(ending) * measured.ratio), measured);
     if (fitted) {
       messages = fitted;
       sent = [...messages, ending];
-      measured = await measure(body, system, sent, false);
+      measured = await measureSent();
     }
     requireContextFit(body.compaction?.auto, measured.budget, measured.input);
     const window = measured.budget.window;
@@ -107,7 +120,7 @@ export async function continueAnswer(options: ContinueOptions): Promise<Continue
           model: modelFor(body),
           system,
           messages: sent,
-          ...(await thinkingRequest(body, false)),
+          ...thinking,
           ...(tuning.generation ? { generation: tuning.generation } : {}),
         },
         { ...tuning.body, ...fields }
@@ -126,7 +139,7 @@ export async function continueAnswer(options: ContinueOptions): Promise<Continue
       flushed = true;
       show(held.slice(overlap(answer, held)));
     };
-    const result = await guardedStream({
+    const result = await streamMeasured(measured, {
       input,
       layer,
       connection: body.connection,
@@ -135,11 +148,7 @@ export async function continueAnswer(options: ContinueOptions): Promise<Continue
       maxTokens: output.maxTokens,
       onAssistantOutput: options.onAssistantOutput,
       onResponse: options.onResponse,
-      onUsage: (reported, call) => {
-        const { usage, trusted } = wholePrompt(reported, measured.estimated);
-        if (trusted) learnRatio(body, measured.estimated, usage?.inputTokens);
-        options.onUsage?.(usage, call);
-      },
+      onUsage: options.onUsage,
       // Thinking asked off but sent anyway is not shown: it would split the answer it continues.
       onPart: (part, text) => {
         if (part !== "text") return;
@@ -147,7 +156,10 @@ export async function continueAnswer(options: ContinueOptions): Promise<Continue
         held += text;
         if (held.length >= HOLD) flush();
       },
-    }).catch(async (error: unknown) => {
+    }, { writer: options.writer, continued: () => {
+      if (!signal.aborted) flush();
+      return added;
+    } }).catch(async (error: unknown) => {
       const named = windowFromError(error instanceof Error ? error.message : String(error));
       if (signal.aborted || (!named && failureKind(error) !== "overflow")) throw error;
       flush();

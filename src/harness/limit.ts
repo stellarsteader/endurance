@@ -28,6 +28,7 @@ export type CallKind = "chat" | "subagent" | "title";
 export interface CallContext {
   /** The chat the call is for; a side chat has its own. */
   chat?: string;
+  contextId?: symbol;
   kind: CallKind;
   /**
    * Told the Ollama model this call waits for while Ollama keeps memory for it (two models that do not fit

@@ -8,8 +8,7 @@ import { resolveCompactionStart } from "@/lib/compaction-settings";
 import { windowStore, type WindowSource as RuntimeSource } from "@/lib/context-window";
 import { formatContext, formatTokens, getModel, MODELS, type ModelInfo } from "@/lib/models";
 import { useStore } from "@/lib/store";
-import { applyStored, estimateTokens } from "@/lib/token-estimate";
-import type { AppUIMessage, ChatMeta, ContextSection, Usage } from "@/lib/types";
+import type { AppUIMessage, ContextCount, ContextSection, Usage } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { Popover } from "@base-ui/react/popover";
 import { ArrowUpRightIcon, InfoIcon, TriangleAlertIcon } from "lucide-react";
@@ -25,13 +24,6 @@ const percent = (ratio: number) => `${ratio > 0 && ratio < 0.1 ? (ratio * 100).t
 
 /** Some servers send no usage at all, others send zeros; neither is a measurement. */
 const reported = (usage?: Usage): usage is Usage => !!usage && usage.input + usage.output + usage.reasoning > 0;
-/**
- * Tokens the reply left in the window. Older replies carry only totals across the turn's calls, which an
- * agent turn can push past the window even though each call fit, so those count only for a single call.
- */
-const occupancy = (usage: Usage) => usage.context ?? (usage.calls === 1 ? usage.input + usage.output : undefined);
-const estimate = (messages: AppUIMessage[]) => messages.reduce((total, message) => total + estimateTokens(message), 0);
-
 /** The parts of a prompt in the order they are sent, as the meter names them. */
 const PARTS: { key: ContextSection; label: string }[] = [
   { key: "system", label: "System prompt" },
@@ -39,6 +31,7 @@ const PARTS: { key: ContextSection; label: string }[] = [
   { key: "skills", label: "Skills" },
   { key: "project", label: "Project folders" },
   { key: "tools", label: "Tool definitions" },
+  { key: "files", label: "File contents" },
   { key: "summary", label: "Summary of earlier turns" },
   { key: "conversation", label: "Conversation" },
   { key: "attachments", label: "Images" },
@@ -59,51 +52,26 @@ interface Part {
   shade: string;
 }
 
-/**
- * The window's tokens split by part. The total is what the runtime counted; the split is the worker's estimate of
- * each part's share (ChatMeta.breakdown), applied to that total. Where the runtime counted the latest reply itself
- * (Usage.reply), that part keeps its count and the others share the rest. Messages sent since count with the conversation.
- */
-function partsOf(breakdown: ChatMeta["breakdown"], total: number, since: number, reply?: number): Part[] {
-  const sum = PARTS.reduce((n, part) => n + (breakdown?.[part.key] ?? 0), 0);
-  if (!breakdown || sum <= 0) return [];
-  const exact = reply !== undefined && (breakdown.reply ?? 0) > 0 && reply <= total;
-  const rest = exact ? sum - (breakdown.reply ?? 0) : sum;
-  const room = exact ? total - reply : total;
-  const share = (key: Part["key"]) => (exact && key === "reply" ? reply : rest > 0 ? ((breakdown[key] ?? 0) / rest) * room : 0);
-  const parts = PARTS.filter((part) => (breakdown[part.key] ?? 0) > 0 || (part.key === "conversation" && since > 0)).map((part) => ({
-    ...part,
-    tokens: share(part.key) + (part.key === "conversation" ? since : 0),
-    shade: SHADES[0],
-  }));
-  // Largest first, in the bar and the rows alike, so each row sits where its colour does.
-  return parts.sort((a, b) => b.tokens - a.tokens).map((part, index) => ({ ...part, shade: SHADES[Math.min(index, SHADES.length - 1)] }));
+function partsOf(breakdown?: ContextCount["breakdown"]): Part[] {
+  return PARTS.map((part) => ({ ...part, tokens: breakdown?.[part.key] ?? 0 }))
+    .filter((part) => part.tokens > 0)
+    .sort((a, b) => b.tokens - a.tokens)
+    .map((part, index) => ({ ...part, shade: SHADES[Math.min(index, SHADES.length - 1)] }));
 }
 
-interface Measure {
-  /** Tokens now in the window, measured where the runtime reported them and estimated after that. */
-  used: number;
-  estimated: boolean;
-  /** The latest finished reply, whether or not its usage was reported. */
-  reply?: { usage?: Usage; model?: string };
-  replies: number;
-  unreported: number;
-  /** The latest measured reply recorded only turn totals, so `used` is estimated from message text instead. */
-  totalsOnly: boolean;
-  processed: number;
-  summarized: number;
-  /** What fills the window by part, when the latest measured reply carried its prompt's parts. */
-  parts: Part[];
-}
+const COUNT_SOURCE = {
+  server: "Counted by the server.",
+  "measured+estimate": "Measured on the last response, plus an estimate for newer messages.",
+  estimate: "Estimated. The server has not reported usage yet.",
+} satisfies Record<ContextCount["source"], string>;
 
-function measure(messages: AppUIMessage[]): Measure {
+function chatTotals(messages: AppUIMessage[]) {
   let processed = 0;
   let summarized = 0;
   let replies = 0;
   let unreported = 0;
-  let measuredAt = -1;
-  let reply: Measure["reply"];
-  messages.forEach((message, index) => {
+  let reply: { usage?: Usage; model?: string } | undefined;
+  messages.forEach((message) => {
     for (const part of message.parts) {
       if (part.type !== "data-compaction") continue;
       summarized = part.data.compacted;
@@ -119,25 +87,10 @@ function measure(messages: AppUIMessage[]): Measure {
       unreported++;
       return;
     }
-    measuredAt = index;
     processed += usage.input + usage.output + usage.reasoning;
   });
 
-  const after = messages.slice(measuredAt + 1);
-  const compactedSince = after.some((message) => message.parts.some((part) => part.type === "data-compaction"));
-  const base = measuredAt >= 0 && !compactedSince ? messages[measuredAt].metadata?.usage : undefined;
-  const occupied = reported(base) ? occupancy(base) : undefined;
-  const totalsOnly = reported(base) && occupied === undefined;
-  if (occupied !== undefined) {
-    const since = estimate(after);
-    const parts = partsOf(messages[measuredAt].metadata?.breakdown, occupied, since, base?.reply);
-    // The runtime's count may have left out its cached prompt; the harness then sent its estimate (harness/budget).
-    return { used: occupied + since, estimated: after.length > 0 || Boolean(base?.estimated), reply, replies, unreported, totalsOnly, processed, summarized, parts };
-  }
-  // Nothing measured since the last summary: estimate what the harness would send, as it does itself.
-  const stored = applyStored(messages);
-  const used = estimate(stored.rest) + (stored.summary ? Math.ceil(stored.summary.length / 3) : 0);
-  return { used, estimated: messages.length > 0, reply, replies, unreported, totalsOnly, processed, summarized, parts: [] };
+  return { reply, replies, unreported, processed, summarized };
 }
 
 function resolveWindow(model: ModelInfo): { tokens: number; source?: WindowSource; ceiling?: number } {
@@ -243,7 +196,7 @@ export function ContextMeter() {
   const { chat, busy, model, effort, compact, pendingApproval } = useSession();
   const { setSettingsSection, general } = useStore();
   usePreferenceRevision();
-  const m = useMemo(() => measure(chat.messages), [chat.messages]);
+  const m = useMemo(() => chatTotals(chat.messages), [chat.messages]);
 
   const local = Boolean(model.runtime);
   const provider = model.providerLabel || "The runtime";
@@ -251,18 +204,21 @@ export function ContextMeter() {
   const listed = resolveWindow(model);
   // A reply on this model that ran with a smaller window found out the runtime's real one (it named it).
   const latest = chat.messages.findLast((message) => message.role === "assistant")?.metadata;
-  const planned = latest?.model && latest.model !== model.id ? undefined : latest?.compaction;
-  const ran = planned?.window ?? (m.reply?.model === model.id ? m.reply.usage?.window : undefined);
-  const window = local && ran && (!listed.tokens || ran < listed.tokens) ? { tokens: ran, source: "reported" as const } : listed;
+  const current = latest?.model === model.id ? latest : undefined;
+  const planned = current?.compaction;
+  const count = current?.contextCount;
+  const used = count?.tokens ?? 0;
+  const parts = partsOf(count?.breakdown);
+  const estimated = count !== undefined && count.source !== "server";
+  const window = count?.window && count.window !== listed.tokens
+    ? { tokens: count.window, source: "reported" as const } : listed;
   const max = window.tokens;
   const known = max > 0;
-  // The model's maximum alone says little of how full the window is: the runtime may load it far smaller. Only
-  // passing it does.
-  const gauged = known && (window.source !== "max" || m.used > max || planned?.window === max);
-  const ratio = known ? m.used / max : 0;
+  const gauged = count !== undefined && count.window !== undefined && known && (window.source !== "max" || used > max);
+  const ratio = known ? used / max : 0;
   const usage = m.reply?.usage;
   // The bar and the parts' shares are of the whole window; past it, or with no window gauged, of what is in use.
-  const scale = Math.max(1, gauged ? Math.max(max, m.used) : m.used);
+  const scale = Math.max(1, gauged ? Math.max(max, used) : used);
   const auto = general.compaction.auto && (planned?.auto ?? true);
   // Old messages kept the measured reserve without the full plan.
   const reserve = m.reply?.model === model.id && usage?.window === max ? usage.reserve : undefined;
@@ -284,7 +240,7 @@ export function ContextMeter() {
   const empty = chat.messages.length === 0;
   // Ollama's default seen on another model is near certain until this one loads; the maximum is only a ceiling.
   const guessed = window.source === "default";
-  const approx = m.estimated || guessed ? "≈ " : "";
+  const approx = estimated || guessed ? "≈ " : "";
   // Written as the model menu writes it (32K, 128K), so one window reads the same everywhere.
   const size = !known ? "—" : window.source === "max" ? `up to ${formatContext(max)}` : `${guessed ? "~" : ""}${formatContext(max)}`;
   const otherModel = m.reply?.model && m.reply.model !== model.id ? getModel(m.reply.model).name : undefined;
@@ -328,10 +284,6 @@ export function ContextMeter() {
     );
   } else if (window.source === "max") {
     notice = <Notice>{provider} reports only the model maximum. The loaded window may be smaller.</Notice>;
-  } else if (m.estimated && !empty && m.replies > 0 && !usage) {
-    notice = <Notice>{provider} did not report token counts, so this is estimated from message text. System prompt and tools are not included.</Notice>;
-  } else if (m.totalsOnly && !empty) {
-    notice = <Notice>The last reply recorded only totals across its model calls, so this is estimated from message text. System prompt and tools are not included.</Notice>;
   }
 
   const label = gauged && !empty ? `Context ${approx}${percent(ratio)} full` : "Context usage";
@@ -356,8 +308,6 @@ export function ContextMeter() {
               <div className="mb-1.5 flex items-center justify-between gap-3 text-[11px] text-muted-foreground">
                 <span className="flex items-center gap-1.5">
                   Context window
-                  {/* The parts below are the harness's estimate of the runtime's total, so the card says it once. */}
-                  {m.parts.length > 0 && <span className="ml-1">Est.</span>}
                   {busy &&<span aria-label="Updating" className="size-1.5 animate-pulse rounded-full bg-sky-500" role="status" />}
                 </span>
                 {(!empty || known) && (
@@ -368,12 +318,12 @@ export function ContextMeter() {
                       tone === "over" && "text-red-500"
                     )}
                   >
-                    {empty ? (
+                    {!count ? (
                       <span>— / {size}</span>
                     ) : (
                       <>
                         {gauged && <span>{`${approx}${percent(ratio)}`}</span>}
-                        <span>{`${gauged ? "" : approx}${tokens(m.used)} / ${size}`}</span>
+                        <span>{`${gauged ? "" : approx}${tokens(used)} / ${size}`}</span>
                       </>
                     )}
                   </span>
@@ -388,8 +338,8 @@ export function ContextMeter() {
                     gauged ? "bg-foreground/10" : "bg-[repeating-linear-gradient(90deg,color-mix(in_oklab,var(--color-foreground)_15%,transparent)_0_3px,transparent_3px_7px)]"
                   )}
                 >
-                  {m.parts.length > 0
-                    ? m.parts.map((part) => (
+                  {parts.length > 0
+                    ? parts.map((part) => (
                         <div className={cn("h-full shrink-0 transition-[width] duration-500 ease-out", part.shade)} key={part.key} style={{ width: `${(part.tokens / scale) * 100}%` }} />
                       ))
                     : gauged && (
@@ -399,7 +349,7 @@ export function ContextMeter() {
                             tone === "calm" && "bg-foreground/75",
                             tone === "near" && "bg-amber-500",
                             tone === "over" && "bg-red-500",
-                            m.estimated && "opacity-60"
+                            estimated && "opacity-60"
                           )}
                           style={{ width: `${Math.min(100, ratio * 100)}%` }}
                         />
@@ -411,14 +361,14 @@ export function ContextMeter() {
                   <div
                     aria-hidden
                     className="absolute inset-y-0 w-[3px] -translate-x-1/2 border-x border-popover bg-foreground/60 transition-[left] duration-500 ease-out"
-                    style={{ left: `${(planned ? line : (line * max) / scale) * 100}%` }}
+                    style={{ left: `${(line * max / scale) * 100}%` }}
                   />
                 )}
               </div>
               <div className="mt-1.5">
-                {m.parts.map((part) => (
+                {parts.map((part) => (
                   <Row
-                    hint={percent(part.tokens / scale)}
+                    hint={gauged ? percent(part.tokens / scale) : undefined}
                     key={part.key}
                     label={
                       <span className="flex items-center gap-1.5">
@@ -429,6 +379,7 @@ export function ContextMeter() {
                     value={tokens(part.tokens)}
                   />
                 ))}
+                {count && <p className="pb-1 text-[11.5px] text-muted-foreground leading-[1.4]">{COUNT_SOURCE[count.source]}</p>}
                 {empty && <p className="pb-1 text-[11.5px] text-muted-foreground leading-[1.4]">Fills in after your first message.</p>}
               </div>
             </section>

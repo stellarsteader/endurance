@@ -12,6 +12,7 @@ import type { ModelReasoningField } from "./vendor/llm/schema/options";
 import { endpoint } from "./runtime";
 import { applyStored, carryCounts, compactHistory, summaryMessage } from "./compaction";
 import { skillCatalog, type SkillEntry } from "./skills";
+import { thinkingRequest } from "./thinking";
 import { streamReply } from "./reply";
 import { measure, nextCompactionPlan, recheckWindow, windowFromError, withLiveWindow } from "./profile/models";
 import { isEstimatedPrompt } from "./budget";
@@ -24,7 +25,9 @@ import type { AppUIMessage, Approval, ChatSettings, Usage } from "../lib/types";
 import type { CompactResult } from "../lib/desktop";
 import { estimateText } from "../lib/token-estimate";
 import { fitInstructions } from "./instructions";
-import { breakdownOf } from "./breakdown";
+import { publishContext } from "./context-stream";
+import { invalidateContext } from "./context-projection";
+import { request as makeRequest } from "./vendor/llm/llm";
 import type { CallInfo } from "./guarded";
 import type { ThinkingSwitchChoice } from "../lib/thinking-switch";
 import type { SamplingSets } from "../lib/sampling";
@@ -43,6 +46,7 @@ export const hasFileText = (messages: AppUIMessage[]) =>
 export interface ChatRequest extends Omit<ChatSettings, "defaultApproval">, ModelCompactionPreferences {
   /** The chat's ID; a side chat has its own. Requests for the chat on screen go first (see ./limit). */
   id?: string;
+  resetContextAnchor?: boolean;
   /** This chat's approval mode. */
   approval: Approval;
   /** The person turned on Plan first for this chat: nothing changes before a plan is approved (./agent). */
@@ -176,7 +180,7 @@ export function turnUsage(usage: Extract<LLMEvent, { type: "finish" }>["usage"],
     output,
     reasoning: usage?.reasoningTokens ?? 0,
     cached: usage?.cacheReadInputTokens ?? 0,
-    context: input + output,
+    ...(usage?.inputTokens !== undefined && (usage.reasoningTokens !== undefined || !call?.thought) ? { context: input + output } : {}),
     calls: 1,
     ...(usage?.inputTokens !== undefined && !isEstimatedPrompt(usage) ? { first: usage.inputTokens } : {}),
     ...(exact ? { reply: output } : {}),
@@ -368,7 +372,7 @@ export async function chatResponse(request: Request, dismissedTodos?: string[]) 
   // Converting first reports unsupported history (old demo tool results, images for a text-only model) before streaming.
   toMessages(raw.messages, { vision: raw.visionSupported });
   // Attached documents and text too long to send whole are read by the agent, which can read them in pieces.
-  if (hasAttachments(raw.messages) || hasLarge(raw.messages, (await measure(raw, "", [], false)).budget)) {
+  if (hasAttachments(raw.messages) || hasLarge(raw.messages, (await measure(raw, "", [], false, { track: false })).budget)) {
     const { agentResponse } = await import("./agent");
     return agentResponse(new Request(request.url, { method: "POST", body: JSON.stringify(raw), signal: request.signal }), dismissedTodos);
   }
@@ -400,8 +404,7 @@ export async function chatResponse(request: Request, dismissedTodos?: string[]) 
       const instructions = fitInstructions(body.projectInstructions, body.contextWindow);
       if (instructions.cut) writer.write({ type: "data-instructions", data: instructions.cut });
       const system = [identity(body), instructions.text, plainChatNote(body), APP_NOTE_GUIDE, imageNote(body), hasFileText(body.messages) ? FILE_CONTENT_NOTE : "", skills, todayNote()].filter(Boolean).join("\n\n");
-      // What the request sent, for the context meter's parts (./breakdown).
-      let sent: { messages: Message[]; summary?: Message } = { messages: [] };
+      const contextParts = { system: [identity(body), plainChatNote(body), APP_NOTE_GUIDE, imageNote(body), hasFileText(body.messages) ? FILE_CONTENT_NOTE : "", todayNote()].filter(Boolean).join("\n\n"), instructions: instructions.text, skills };
       let window = body.contextWindow;
       const { active: todos, dismissals } = todoState(body.messages);
       const send = async (sendWindow: number | undefined) => {
@@ -409,8 +412,11 @@ export async function chatResponse(request: Request, dismissedTodos?: string[]) 
         const thinks = Boolean(body.reasoningSupported) && !thinkingOff(body);
         const stored = applyStored(body.messages);
         const before = plainConversation(fitted, stored);
-        const plan = await measure(fitted, system, before, thinks);
-        writer.write({ type: "message-metadata", messageMetadata: { compaction: plan.compaction } });
+        const draft = makeRequest({ model: modelFor(fitted), system, messages: before, ...(await thinkingRequest(fitted, true)) });
+        const plan = await measure(fitted, system, before, thinks, {
+          request: draft, signal: request.signal, parts: contextParts, summary: stored.summary ? before[0] : undefined,
+        });
+        publishContext(writer, plan);
         const compact = (fit: typeof plan, extra = 0) => compactHistory({
           body: fitted, messages: body.messages, system: estimateText(system) + extra, budget: fit.budget,
           start: fit.compaction, input: fit.input, ratio: fit.ratio, thinks, signal: request.signal, writer,
@@ -420,9 +426,9 @@ export async function chatResponse(request: Request, dismissedTodos?: string[]) 
         // Older turns are summarized at most once per request.
         let compacted = Boolean(history.data);
         const messages = history.data ? plainConversation(fitted, history) : before;
-        sent = { messages, summary: history.summary ? messages[0] : undefined };
+        if (history.data) invalidateContext(fitted.id);
         return streamReply({
-          body: fitted, system, messages, writer, signal: request.signal,
+          body: fitted, system, messages, writer, signal: request.signal, firstPlan: history.data ? undefined : plan, contextParts, contextSummary: history.summary ? messages[0] : undefined,
           onAssistantOutput: () => recordTodoActivity(writer, todos, "output"),
           onUsage: (usage, call) => { if (usage) reported.push({ usage, call }); },
           rejectToolCalls: "Tool execution has not been connected to the local harness yet.",
@@ -433,7 +439,7 @@ export async function chatResponse(request: Request, dismissedTodos?: string[]) 
             compacted = Boolean(more.data) || more.skipped === "failed";
             if (!more.data) return undefined;
             const messages = plainConversation({ ...fitted, contextWindow: fit.compaction.window }, more);
-            sent = { messages, summary: messages[0] };
+            invalidateContext(fitted.id);
             return messages;
           },
           onRefit: (fit) => {
@@ -470,10 +476,8 @@ export async function chatResponse(request: Request, dismissedTodos?: string[]) 
       // Where the meter warns that older turns will be summarized, as the next request will plan it.
       const compaction = await nextCompactionPlan({ ...body, contextWindow: window }, Boolean(body.reasoningSupported) && !thinkingOff(body));
       const usage = joined && compaction.reserve !== undefined ? { ...joined, reserve: compaction.reserve } : joined;
-      const breakdown = breakdownOf({ system: [identity(body), plainChatNote(body), APP_NOTE_GUIDE, imageNote(body), hasFileText(body.messages) ? FILE_CONTENT_NOTE : "", todayNote()].filter(Boolean).join("\n\n"), instructions: instructions.text, skills }, 0, sent.messages, sent.messages.length, sent.summary);
-      if (usage?.output) breakdown.reply = usage.output;
       if (dismissals.length && !request.signal.aborted) writer.write({ type: "data-todos-noticed", data: { listIds: dismissals } });
-      writer.write({ type: "finish", finishReason, messageMetadata: { model: body.model, durationMs: Date.now() - started, usage, breakdown, compaction } });
+      writer.write({ type: "finish", finishReason, messageMetadata: { model: body.model, durationMs: Date.now() - started, usage, compaction } });
     }),
   });
   return createUIMessageStreamResponse({ stream });
@@ -488,7 +492,7 @@ export async function compactChat(raw: ChatRequest & { focus?: string }, signal:
   const focus = typeof raw.focus === "string" && raw.focus.trim() ? raw.focus : undefined;
   const body = await withLiveWindow(raw);
   const thinks = Boolean(body.reasoningSupported) && !thinkingOff(body);
-  const { budget, ratio, compaction } = await measure(body, identity(body), [], thinks);
+  const { budget, ratio, compaction } = await measure(body, identity(body), [], thinks, { track: false });
   // Asked for in the chat, so it waits in line as that chat. What it took is kept with the summary (CompactionData.usage).
   const usage: Usage = { input: 0, output: 0, reasoning: 0, cached: 0 };
   const result = await runAs({ chat: raw.id, kind: "chat" }, () => compactHistory({
@@ -505,5 +509,6 @@ export async function compactChat(raw: ChatRequest & { focus?: string }, signal:
     budget,
     onUsage: (reported, call) => addSideUsage(usage, reported, call),
   }));
+  if (result.data) invalidateContext(body.id);
   return result.data ? { data: { ...result.data, ...(usage.calls ? { usage } : {}) } } : { skipped: result.skipped === "failed" ? "failed" : "short" };
 }

@@ -13,7 +13,7 @@ import { cn } from "../../lib/utils";
 import { formatBytes } from "./download-progress";
 import { defaultEffort, effectiveCapabilities, preferencesFor, savePreferences } from "./preferences";
 import { resolveEffort, thinkingControl } from "../../lib/thinking-switch";
-import { ContextLengthInput, ModelCompactionFields, modelCompactionDraft, parseModelCompaction, parseWholeTokens } from "./compaction-fields";
+import { ContextLengthInput, ModelCompactionFields, TokenEstimateField, modelCompactionDraft, parseModelCompaction, parseWholeTokens } from "./compaction-fields";
 import { draftOf, invalidFields, SamplingFields, setsOf } from "./sampling-fields";
 import { SettingsCard, SettingsSection } from "@/components/app/settings-layout";
 import { abilitiesOf } from "../../model-server/abilities";
@@ -137,6 +137,7 @@ function ManagedEditor({ connection, model, info, onDone }: { connection: Connec
         </p>
       )}
       <ModelCompactionFields disabled={busy} draft={compactionDraft} general={general.compaction} onChange={setCompactionDraft} thinking={thinking} window={effectiveWindow} />
+      <TokenEstimateField connectionId={connection.id} modelId={model.id} />
       {customImage && (
         <div className={field}>
           <div className="min-w-0 flex-1">

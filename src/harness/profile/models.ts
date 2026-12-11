@@ -11,7 +11,12 @@ import { modelServer } from "../../model-server";
 import type { ModelFacts, ModelServer } from "../../model-server/types";
 import { observedDefault, resolveWindow, type WindowSource } from "../../lib/context-window";
 import { knobNamed, thinkingKnob, type Knob } from "./template";
-import { budgetFor, countedTokens, outputCap, requestTokens, type Anchor } from "../budget";
+import { budgetFor, outputCap } from "../budget";
+import { clearMeasurements, contextModelKey, learnedRatio, measurementGeneration, rememberRatio } from "../context-memory";
+import { clearContextAnchors, projectRequest } from "../context-projection";
+import { modelFor } from "../chat";
+import { request as makeRequest } from "../vendor/llm/llm";
+import type { LLMRequest } from "../vendor/llm/schema";
 import { resolveCompactionStart } from "../../lib/compaction-settings";
 import type { ChatCompactionPlan } from "../../lib/types";
 import type { Message } from "../vendor/llm/schema";
@@ -50,12 +55,14 @@ const facts = new Map<string, { at: number; value: Promise<ModelFacts> }>();
 const learned = new Map<string, Learned>();
 /** Ollama's default window per server, seen on a model it loaded with no setting. */
 const defaults = new Map<string, number>();
-const keyOf = (body: Pick<ChatRequest, "connection" | "runtimeModelId">) => `${endpoint(body.connection)}|${body.runtimeModelId}`;
+const keyOf = contextModelKey;
 
 export function resetProfiles() {
   facts.clear();
   learned.clear();
   defaults.clear();
+  clearMeasurements();
+  clearContextAnchors();
 }
 
 function freshFacts(body: ChatRequest, server: ModelServer) {
@@ -97,7 +104,7 @@ export async function modelProfile(body: ChatRequest): Promise<ModelProfile> {
   const resolved = windowOf(body, reported, server, known.window);
   // When the runtime could not be asked, the window the app last saw for the model stands in.
   const window = resolved.tokens ?? body.contextWindow;
-  return { server, facts: reported, window, source: resolved.source, ratio: known.ratio ?? 1, knob: knobFor(body, reported) };
+  return { server, facts: reported, window, source: resolved.source, ratio: learnedRatio(keyOf(body)) ?? 1, knob: knobFor(body, reported) };
 }
 
 const loading = new Map<string, Promise<void>>();
@@ -192,12 +199,14 @@ export function observedOutput(body: ChatRequest, thinking: boolean) {
 }
 
 /** Moves the remembered estimate ratio toward what the runtime reported, bounded so one odd report cannot undo it. */
-export function learnRatio(body: ChatRequest, estimated: number, reported: number | undefined) {
+export function learnRatio(body: ChatRequest, estimated: number, reported: number | undefined, generation = measurementGeneration(keyOf(body))) {
+  // Preserve the existing minimum sample, clamp, and equal-weight averaging.
   if (!reported || estimated < 200) return;
   const key = keyOf(body);
-  const previous = learned.get(key)?.ratio;
+  if (generation !== measurementGeneration(key)) return;
+  const previous = learnedRatio(key);
   const measured = Math.min(3, Math.max(0.4, reported / estimated));
-  learned.set(key, { ...learned.get(key), ratio: previous ? (previous + measured) / 2 : measured });
+  rememberRatio(key, previous ? (previous + measured) / 2 : measured);
 }
 
 /**
@@ -224,13 +233,16 @@ export function windowFromError(message: string): number | undefined {
  * The request's estimated size, unscaled (to compare with what the runtime reports) and scaled by what it
  * reported before, and the room the window leaves for output.
  */
-export async function measure(body: ChatRequest, system: string, messages: readonly Message[], thinking = true, extra = 0, anchor?: Anchor) {
+export async function measure(
+  body: ChatRequest, system: string, messages: readonly Message[], thinking = true,
+  options: Omit<Parameters<typeof projectRequest>[2], "window" | "ratio" | "thinking"> & { request?: LLMRequest } = {},
+) {
   const profile = await modelProfile(body);
-  // The estimate alone is what the runtime's count teaches the ratio from; the input uses its counts where there are any.
-  const estimated = requestTokens(system, messages, 1, extra);
-  const input = countedTokens(system, messages, profile.ratio, extra, anchor);
   const { budget, compaction } = budgetOf(body, profile, thinking);
-  return { estimated, input, budget, compaction, cap: outputCap(budget, input), ratio: profile.ratio };
+  const request = options.request ?? makeRequest({ model: modelFor(body), system, messages });
+  const projection = await projectRequest(body, request, { ...options, window: budget.window || undefined, ratio: profile.ratio, thinking });
+  const input = projection.context.tokens;
+  return { projection, estimated: projection.estimated, input, budget, compaction, cap: outputCap(budget, input), ratio: profile.ratio };
 }
 
 function budgetOf(body: ChatRequest, profile: ModelProfile, thinking: boolean) {

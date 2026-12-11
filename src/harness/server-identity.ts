@@ -31,14 +31,14 @@ export async function identifyServer(connection: RuntimeConnection, transport: t
 /** The runtimes' default addresses. Only these are scanned, and all are on localhost, never the network. */
 export const DEFAULT_ADDRESSES: readonly string[] = [...new Set(RUNTIMES.flatMap((runtime) => (runtime.id === "vllm" ? [runtime.baseUrl, "http://127.0.0.1:8100/v1"] : runtime.baseUrl ? [runtime.baseUrl] : [])))];
 
-/**
- * Servers answering at the default addresses that `skip` does not exclude. Each is named only when its own
- * endpoints confirm the runtime; the port alone never names it.
- */
+// Existing discovery deadline for an optional probe that should not hold up normal work.
+export const FAST_PROBE_MS = 1000;
+
+/** Finds servers at default addresses and identifies them by their own endpoints. */
 export async function findServers(skip: (baseUrl: string) => boolean, transport: typeof fetch = fetch): Promise<FoundServer[]> {
   const found = await Promise.all(
     DEFAULT_ADDRESSES.filter((baseUrl) => !skip(baseUrl)).map(async (baseUrl): Promise<FoundServer | undefined> => {
-      const response = await transport(`${baseUrl}/models`, { redirect: "error", signal: AbortSignal.timeout(1000) }).catch(() => undefined);
+      const response = await transport(`${baseUrl}/models`, { redirect: "error", signal: AbortSignal.timeout(FAST_PROBE_MS) }).catch(() => undefined);
       if (!response) return undefined;
       // 401 is an API asking for its key. A 403 is as likely another service, such as AirPlay on port 5000.
       if (response.status === 401) return { baseUrl, kind: "openai", confirmed: false, models: 0, needsKey: true };

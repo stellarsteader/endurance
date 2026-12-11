@@ -146,6 +146,7 @@ export interface ModelDownload extends DownloadDisplay {
   error?: string;
 }
 export interface ModelSettingsAPI {
+  tokenEstimate(connectionId: string, modelId: string, reset?: boolean): Promise<{ ratio?: number }>;
   details(target: ConnectionTarget, modelId: string): Promise<RuntimeModelDetails>;
   mutate(
     target: ConnectionTarget,

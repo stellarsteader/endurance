@@ -1,3 +1,5 @@
+import { contextModelKey, learnedRatio, resetRatio, type ContextTarget } from "../src/harness/context-memory";
+import { clearContextAnchors, invalidateContext } from "../src/harness/context-projection";
 import { browserWorker } from "../src/harness/browser";
 import type { BrowserAnswer } from "../src/browser/bridge";
 import { chatResponse, compactChat } from "../src/harness/chat";
@@ -38,10 +40,24 @@ const fileUndo = fileUndoWorker((message) => process.parentPort.postMessage(mess
 
 process.on("SIGTERM", () => { stopAllShells(); process.exit(0); });
 
-process.parentPort.on("message", async ({ data }: { data: { id: string; type: string; body?: string; ids?: string[]; dismissedTodos?: string[] } | AttachmentAnswer | BrowserAnswer }) => {
+process.parentPort.on("message", async ({ data, ports }: { ports: Electron.MessagePortMain[]; data: { id: string; type: string; body?: string; ids?: string[]; dismissedTodos?: string[] } | AttachmentAnswer | BrowserAnswer }) => {
   if (data.type === "browser:answer") { browser.answer(data as BrowserAnswer); return; }
   if (data.type === "attachment") { const answer = data as AttachmentAnswer; asked.get(answer.request)?.(answer); asked.delete(answer.request); return; }
   if (fileUndo.handle(data)) return;
+  if (data.type === "token-estimate" && "body" in data) {
+    const { target, reset } = JSON.parse(data.body ?? "{}") as { target: ContextTarget; reset: boolean };
+    const key = contextModelKey(target);
+    try {
+      if (reset) {
+        resetRatio(key);
+        clearContextAnchors(key);
+      }
+      ports[0]?.postMessage({ ratio: learnedRatio(key) });
+    } catch {
+      ports[0]?.postMessage({ error: "The token estimate could not be saved." });
+    }
+    return;
+  }
   // These two carry no chat ID.
   if (data.type === "visible") { setVisibleChats((data as { ids?: string[] }).ids ?? []); return; }
   // The app is quitting: running commands are detached, so they are ended here before this process goes.
@@ -87,6 +103,7 @@ process.parentPort.on("message", async ({ data }: { data: { id: string; type: st
   return browser.run(data.id, async () => {
     try {
       const body = JSON.parse(data.body ?? "{}");
+      if (body.resetContextAnchor === true) invalidateContext(body.id);
       const request = new Request("http://localhost/api/chat", { method: "POST", body: JSON.stringify(body), signal: controller.signal });
       // A chat with no model from a connected runtime is refused by validate(), with what to do.
       // An interrupted text reply goes on in place (src/harness/resume); everything else answers anew.

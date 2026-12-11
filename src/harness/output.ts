@@ -53,7 +53,7 @@ export function outputPlan(runtime: RuntimeId, budget: Budget, input: number, ca
 }
 
 /** Request fields merged: the thinking switch and the thinking budget both go in the body. */
-export function withBody<T extends { http?: { body: Record<string, unknown> } }>(request: T, body: Record<string, unknown> | undefined): T {
+export function withBody<T extends { http?: { body?: Readonly<Record<string, unknown>> } }>(request: T, body: Record<string, unknown> | undefined): T {
   if (!body) return request;
   return { ...request, http: { ...request.http, body: { ...request.http?.body, ...body } } };
 }

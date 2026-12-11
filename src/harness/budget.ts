@@ -61,6 +61,9 @@ export function outputCap(budget: Budget, input: number) {
   return Math.max(256, budget.window - input);
 }
 
+// The existing per-message chat template allowance.
+export const MESSAGE_OVERHEAD = 4;
+
 export function messageTokens(message: Message) {
   return message.content.reduce((total, part) => {
     if (part.type === "text") return total + estimateText(part.text);
@@ -69,7 +72,7 @@ export function messageTokens(message: Message) {
     if (part.type === "tool-result" && part.result.type === "content") return total + estimateText(part.name) + part.result.value.reduce(
       (size, item) => size + (item.type === "text" ? estimateText(item.text) : item.type === "file" && item.mime.startsWith("image/") ? IMAGE_TOKENS : estimateText(JSON.stringify(item))), 0);
     return total + estimateText(JSON.stringify(part));
-  }, 4);
+  }, MESSAGE_OVERHEAD);
 }
 
 /** Estimated tokens of a request, scaled by how the runtime's own counts compared so far. */
@@ -134,11 +137,11 @@ const KEPT: ReadonlySet<string> = new Set(["ask_user", "propose_plan"]);
  * that reads everything back fills the window and clears it once more. The call is not refused if it does run again.
  * Returns how many were cleared and whether the request fits now.
  */
-export function clearResults(system: string, history: readonly Message[], from: number, budget: Budget, ratio: number, labelOf: (id: string) => string, extra = 0, anchor?: Anchor, added = 0) {
+export function clearResults(system: string, history: readonly Message[], from: number, budget: Budget, ratio: number, labelOf: (id: string) => string, extra = 0, anchor?: Anchor, added = 0, measuredInput?: number) {
   const fitted = [...history];
   if (!budget.window) return { history: fitted, cleared: 0, fits: true };
   const limit = inputLimit(budget);
-  let size = countedTokens(system, fitted, ratio, extra, anchor, added);
+  let size = measuredInput ?? countedTokens(system, fitted, ratio, extra, anchor, added);
   if (size <= limit) return { history: fitted, cleared: 0, fits: true };
   const latest = fitted.findLastIndex((message) => message.role === "assistant");
   let count = 0;
@@ -178,7 +181,7 @@ const estimatedPrompts = new WeakSet<object>();
  */
 export function wholePrompt(usage: FinishUsage, estimated: number): { usage: FinishUsage; trusted: boolean } {
   const reported = usage?.inputTokens;
-  if (!usage || reported === undefined) return { usage, trusted: false };
+  if (!usage || reported === undefined || !Number.isSafeInteger(reported) || reported < 0) return { usage, trusted: false };
   if (usage.cacheReadInputTokens !== undefined || estimated < 200 || reported >= estimated * LEAST_WHOLE) return { usage, trusted: true };
   // A new Usage, not a spread copy: the class's visibleOutputTokens getter does not survive a spread.
   const whole = new Usage({ ...usage, inputTokens: estimated });

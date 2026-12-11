@@ -4,6 +4,7 @@
  * shows them as shares of the total the runtime reported, labeled estimated; the runtime does not count by part.
  */
 import { messageTokens } from "./budget";
+import { fileContentsOf } from "./untrusted";
 import type { Message } from "./vendor/llm/schema";
 import { estimateText, IMAGE_TOKENS } from "../lib/token-estimate";
 import type { ContextSection } from "../lib/types";
@@ -18,34 +19,43 @@ export interface SystemParts {
   project?: string;
 }
 
-const imagesIn = (message: Message) => message.content.filter((part) => part.type === "media").length;
+const imagesIn = (message: Message) => message.content.reduce((count, part) => {
+  if (part.type === "media") return count + 1;
+  if (part.type === "tool-result" && part.result.type === "content") {
+    return count + part.result.value.filter((item) => item.type === "file" && item.mime.startsWith("image/")).length;
+  }
+  return count;
+}, 0);
 
 /**
  * The parts of a request: its system prompt, tool definitions (`tools`, in tokens) and its messages. Messages before
  * `from` are the conversation, with `summary` (when there is one) counted on its own and images as attachments;
  * from `from` on, they are this reply's tool calls and results. `reply` is the answer's text so far.
  */
-export function breakdownOf(parts: SystemParts, tools: number, history: readonly Message[], from: number, summary?: Message, reply = ""): Breakdown {
+export function breakdownOf(parts: SystemParts, tools: number, history: readonly Message[], from: number, summary?: Message, reply?: string | Message): Breakdown {
   const result: Breakdown = {
     system: estimateText(parts.system),
     instructions: estimateText(parts.instructions ?? ""),
     skills: estimateText(parts.skills ?? ""),
     project: estimateText(parts.project ?? ""),
     tools,
+    files: 0,
     attachments: 0,
     conversation: 0,
     toolResults: 0,
     summary: 0,
-    reply: estimateText(reply),
+    reply: typeof reply === "string" ? estimateText(reply) : 0,
   };
   history.forEach((message, index) => {
     const tokens = messageTokens(message);
-    if (message === summary) result.summary! += tokens;
-    else if (index >= from) result.toolResults! += tokens;
+    if (message === reply) result.reply! += tokens;
+    else if (message === summary) result.summary! += tokens;
     else {
       const images = imagesIn(message) * IMAGE_TOKENS;
+      const files = Math.min(tokens - images, fileContentsOf(message).reduce((sum, text) => sum + estimateText(text), 0));
+      result.files! += files;
       result.attachments! += images;
-      result.conversation! += tokens - images;
+      result[index >= from ? "toolResults" : "conversation"]! += tokens - images - files;
     }
   });
   // Parts with nothing in them are left out, so the meter lists only what is there.

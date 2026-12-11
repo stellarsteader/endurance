@@ -1,6 +1,6 @@
 import { bindBrowserRun, browserMessage, closeBrowserRuns, endBrowserRun, registerBrowserIPC } from "./browser-ipc";
 import { browsersRunning, closeBrowsers, sendCloseActive, watchCloseActive } from "./browser-manager";
-import { app, BrowserWindow, ipcMain, Menu, nativeImage, net, Notification, protocol, shell, utilityProcess } from "electron";
+import { app, BrowserWindow, ipcMain, Menu, MessageChannelMain, nativeImage, net, Notification, protocol, shell, utilityProcess } from "electron";
 import type { IpcMainEvent, IpcMainInvokeEvent, UtilityProcess, WebContents } from "electron";
 import { join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -9,7 +9,7 @@ import { registerModelSettingsIPC } from "./model-settings-ipc";
 import { attachWorkspace, registerWorkspaceIPC } from "./workspace-ipc";
 import { deleteEphemeralBrowser, recordCancel, recordEvent, recordStart, registerHistoryIPC } from "./history-ipc";
 import { registerConnectionsIPC, resolveConnection } from "./connections-ipc";
-import { InsecureAddressError } from "../src/lib/connections";
+import { InsecureAddressError, validConnectionId } from "../src/lib/connections";
 import { answerAttachment, registerAttachmentsIPC } from "./attachments-ipc";
 import { registerHfTokenIPC } from "./hf-token";
 import { registerFileUndoIPC, routeFileUndo } from "./file-undo-ipc";
@@ -311,6 +311,27 @@ else {
       const starting = startingTodoDismissals.get(chatId);
       if (starting) starting.add(listId);
       else worker?.postMessage({ type: "dismiss-todos", id: chatId, body: listId });
+    });
+    ipcMain.handle("models:token-estimate", async (event, connectionId: unknown, model: unknown, reset: unknown) => {
+      trusted(event);
+      if (!validConnectionId(connectionId) || typeof model !== "string" || !model.trim()) throw new Error("Invalid model.");
+      const resolved = resolveConnection(connectionId);
+      if (!resolved) throw new Error("This server is no longer listed.");
+      const { port1, port2 } = new MessageChannelMain();
+      const target = { connectionId, runtime: resolved.runtime, connection: { baseUrl: resolved.value.baseUrl, apiKey: "" }, runtimeModelId: model };
+      try {
+        return await new Promise<{ ratio?: number }>((resolve, reject) => {
+          port1.once("message", ({ data }) => {
+            if (data.error) reject(new Error(data.error));
+            else resolve(data);
+          });
+          port1.once("close", () => reject(new Error("The local chat process stopped.")));
+          port1.start();
+          engine().postMessage({ type: "token-estimate", body: JSON.stringify({ target, reset: reset === true }) }, [port2]);
+        });
+      } finally {
+        port1.close();
+      }
     });
     registerModelSettingsIPC(trusted, () => {
       if (clients.size || compactions.size) throw new Error("Stop active generations before changing runtime models.");

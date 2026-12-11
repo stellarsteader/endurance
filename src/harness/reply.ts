@@ -7,18 +7,19 @@
  */
 import type { FinishReason, UIMessageStreamWriter } from "ai";
 import { request as makeRequest } from "./vendor/llm/llm";
-import type { LLMEvent, Message } from "./vendor/llm/schema";
+import { type LLMEvent, type LLMRequest, type Message } from "./vendor/llm/schema";
 import { layer, modelFor, thinkingOff, type ChatRequest } from "./chat";
-import { guardedStream, type CallInfo } from "./guarded";
+import type { CallInfo } from "./guarded";
+import { streamMeasured } from "./context-stream";
+import type { SystemParts } from "./breakdown";
 import { Stopped, type Watched } from "./loop-guard";
 import { outputPlan, withBody } from "./output";
 import { tuned } from "./sampling";
 import { thinkingRequest } from "./thinking";
 import { continueAnswer, type ContinueOptions } from "./continuation";
-import { explainOverflow, learnOutput, learnRatio, measure } from "./profile/models";
+import { explainOverflow, learnOutput, measure } from "./profile/models";
 import type { AppUIMessage } from "../lib/types";
 import { requireContextFit } from "./failure";
-import { wholePrompt } from "./budget";
 
 type FinishUsage = Extract<LLMEvent, { type: "finish" }>["usage"];
 
@@ -33,6 +34,11 @@ export interface ReplyOptions {
   onAssistantOutput?: () => void;
   onResponse?: () => void;
   prepareMessages?: () => Message[];
+  firstPlan?: Awaited<ReturnType<typeof measure>>;
+  fit?: (draft: LLMRequest, thinking: boolean, system: string) => ReturnType<typeof measure>;
+  contextParts?: SystemParts;
+  contextFrom?: number;
+  contextSummary?: Message;
   /** Turns a streamed tool call into an error, for a chat that runs no tools. */
   rejectToolCalls?: string;
   /** Frees room to continue an answer of this many tokens; see ContinueOptions.makeRoom. */
@@ -68,25 +74,17 @@ async function once(options: ReplyOptions, parts: Parts, retry: boolean) {
   const think = !retry;
   const system = retry ? `${options.system}\n\n${DIRECT}` : options.system;
   const messages = options.prepareMessages?.() ?? options.messages;
-  const measured = await measure(body, system, messages, think && thinks(body));
+  const settings = { model: modelFor(body), system, messages, ...(await thinkingRequest(body, think, retry)) };
+  const draft = makeRequest(settings);
+  const thinking = think && thinks(body);
+  const measured = await ((!retry ? options.firstPlan : undefined) ?? options.fit?.(draft, thinking, system) ?? measure(body, system, messages, thinking, {
+    request: draft, signal: options.signal, parts: options.contextParts, from: options.contextFrom, summary: options.contextSummary,
+  }));
   requireContextFit(body.compaction?.auto, measured.budget, measured.input);
   const output = outputPlan(body.runtime, measured.budget, measured.input, measured.cap, think && thinks(body), retry, body.connection.managed);
-  // Only the sampling the person set for the model is sent; the rest stays the model's own or the runtime's.
   const sent = tuned(body, think && thinks(body), output);
-  const input = makeRequest(
-    withBody(
-      {
-        model: modelFor(body),
-        system,
-        messages,
-        ...(await thinkingRequest(body, think, retry)),
-        ...(sent.generation ? { generation: sent.generation } : {}),
-      },
-      sent.body
-    )
-  );
-  const { estimated } = measured;
-  const result = await guardedStream({
+  const input = makeRequest(withBody({ ...settings, messages: measured.projection.input.messages, ...(sent.generation ? { generation: sent.generation } : {}) }, sent.body));
+  const result = await streamMeasured(measured, {
     input,
     layer,
     connection: body.connection,
@@ -95,17 +93,13 @@ async function once(options: ReplyOptions, parts: Parts, retry: boolean) {
     maxTokens: output.maxTokens,
     onAssistantOutput: options.onAssistantOutput,
     onResponse: options.onResponse,
-    onUsage: (reported, call) => {
-      // A count that left out the cached prompt is replaced by the estimate and teaches nothing (budget.wholePrompt).
-      const { usage, trusted } = wholePrompt(reported, estimated);
-      if (trusted) learnRatio(body, estimated, usage?.inputTokens);
-      // A reply stopped for looping says nothing about how long this model's answers run.
+    onUsage: (usage, call) => {
       if (!retry) learnOutput(body, think && thinks(body), usage?.outputTokens);
       options.onUsage?.(usage, call);
     },
     rejectToolCalls: options.rejectToolCalls,
     onPart: (part, text) => parts.write(part, text),
-  });
+  }, { writer: options.writer });
   return { ...result, system };
 }
 
@@ -137,6 +131,10 @@ async function reply(options: ReplyOptions): Promise<FinishReason> {
       signal: options.signal,
       onText: (delta) => parts.write("text", delta),
       onUsage: options.onUsage,
+      writer: options.writer,
+      contextParts: options.contextParts,
+      contextFrom: options.contextFrom,
+      contextSummary: options.contextSummary,
       onAssistantOutput: options.onAssistantOutput,
       onResponse: options.onResponse,
       makeRoom: options.makeRoom ?? (async () => undefined),

@@ -59,6 +59,7 @@ export async function resumeResponse(request: Request) {
           messages: plainConversation(body, stored),
           answer,
           signal: request.signal,
+          writer,
           onText: (delta) => {
             if (!open) writer.write({ type: "text-start", id });
             open = true;

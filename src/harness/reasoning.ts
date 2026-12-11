@@ -12,14 +12,16 @@ import { request as makeRequest } from "./vendor/llm/llm";
 import { Message } from "./vendor/llm/schema";
 import { layer, modelFor, thinkingOff, type ChatRequest } from "./chat";
 import { endpoint } from "./runtime";
-import { guardedStream, type Caps, type CallInfo } from "./guarded";
+import { type Caps, type CallInfo } from "./guarded";
 import { outputPlan, withBody } from "./output";
 import { tuned } from "./sampling";
-import { explainOverflow, learnOutput, learnRatio, measure } from "./profile/models";
+import { explainOverflow, learnOutput, measure } from "./profile/models";
 import { Stopped } from "./loop-guard";
 import { thinkingRequest } from "./thinking";
-import { wholePrompt } from "./budget";
-import { requireContextFit } from "./failure";
+import { streamMeasured } from "./context-stream";
+import type { UIMessageStreamWriter } from "ai";
+import type { AppUIMessage } from "../lib/types";
+import { CompactionRequired, requireContextFit } from "./failure";
 
 export type ThinkMode = "together" | "separate" | "off";
 const MODES: ThinkMode[] = ["together", "separate", "off"];
@@ -41,6 +43,8 @@ export function thinkModes(body: ChatRequest): ThinkMode[] {
 }
 
 interface Call {
+  writer?: UIMessageStreamWriter<AppUIMessage>;
+  fit?: (request: ReturnType<typeof makeRequest>, thinking: boolean) => Promise<Awaited<ReturnType<typeof measure>>>;
   body: ChatRequest;
   system: string;
   messages: Message[];
@@ -73,25 +77,18 @@ export async function streamCall(call: Call) {
 async function guardedCall(call: Call) {
   // Only the sampling the person set for the model is sent; the rest stays the model's own or the runtime's.
   const thinks = call.think && wantsThinking(call.body) && Boolean(call.body.reasoningSupported);
-  const measured = await measure(call.body, call.system, call.messages, thinks);
+  const settings = {
+    model: modelFor(call.body), system: call.system, messages: call.messages,
+    ...(await thinkingRequest(call.body, call.think)),
+    ...(call.schema ? { responseFormat: { type: "json" as const, schema: call.schema as never } } : {}),
+  };
+  const draft = makeRequest(settings);
+  const measured = call.fit ? await call.fit(draft, thinks) : await measure(call.body, call.system, call.messages, thinks, { request: draft, signal: call.signal });
   requireContextFit(call.body.compaction?.auto, measured.budget, measured.input);
   const output = outputPlan(call.body.runtime, measured.budget, measured.input, measured.cap, thinks, false, call.body.connection.managed);
   const sent = tuned(call.body, thinks, output);
-  const input = makeRequest(
-    withBody(
-      {
-        model: modelFor(call.body),
-        system: call.system,
-        messages: call.messages,
-        ...(await thinkingRequest(call.body, call.think)),
-        ...(call.schema ? { responseFormat: { type: "json" as const, schema: call.schema as never } } : {}),
-        ...(sent.generation ? { generation: sent.generation } : {}),
-      },
-      sent.body
-    )
-  );
-  const { estimated } = measured;
-  const result = await guardedStream({
+  const input = makeRequest(withBody({ ...settings, messages: measured.projection.input.messages, ...(sent.generation ? { generation: sent.generation } : {}) }, sent.body));
+  const result = await streamMeasured(measured, {
     input,
     layer,
     connection: call.body.connection,
@@ -100,16 +97,14 @@ async function guardedCall(call: Call) {
     maxTokens: output.maxTokens,
     onAssistantOutput: call.onAssistantOutput,
     onResponse: call.onResponse,
-    onUsage: (reported, info) => {
-      const { usage, trusted } = wholePrompt(reported, estimated);
-      if (trusted) learnRatio(call.body, estimated, usage?.inputTokens);
+    onUsage: (usage, info) => {
       learnOutput(call.body, thinks, usage?.outputTokens);
       call.addUsage(usage, info);
     },
     onPart: (part, text) => {
       if (part === "reasoning") call.onReasoning?.(text);
     },
-  });
+  }, { writer: call.writer });
   if (result.stopped) {
     call.onStopped?.(result.stopped);
     throw result.stopped;
@@ -148,7 +143,7 @@ export async function thinkingCall<T>(
       if (value !== undefined || last) return { value, mode, thought: result.thought };
     } catch (error) {
       if (error instanceof Stopped && last && !call.signal.aborted) return { value: undefined, mode, thought: "" };
-      if (call.signal.aborted || last) throw error;
+      if (call.signal.aborted || last || error instanceof CompactionRequired) throw error;
       if (error instanceof Stopped) {
         skip = true;
         continue;

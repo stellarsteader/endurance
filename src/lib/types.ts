@@ -67,7 +67,15 @@ export interface Usage {
 }
 
 /** The parts of a request's prompt, as the context meter names them. */
-export type ContextSection = "system" | "instructions" | "skills" | "project" | "tools" | "attachments" | "conversation" | "toolResults" | "summary" | "reply";
+export type ContextSection = "system" | "instructions" | "skills" | "project" | "tools" | "files" | "attachments" | "conversation" | "toolResults" | "summary" | "reply";
+
+export interface ContextCount {
+  tokens: number;
+  source: "server" | "measured+estimate" | "estimate";
+  measuredAt?: number;
+  window?: number;
+  breakdown: Partial<Record<ContextSection, number>>;
+}
 
 /** The context plan, available even when the runtime gives no token usage. */
 export interface ChatCompactionPlan extends ResolvedCompactionStart {
@@ -77,6 +85,7 @@ export interface ChatCompactionPlan extends ResolvedCompactionStart {
 }
 
 export interface ChatMeta {
+  contextCount?: ContextCount;
   /** Planned with the effective window and model settings for this turn. */
   compaction?: ChatCompactionPlan;
   model?: string;

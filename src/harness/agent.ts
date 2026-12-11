@@ -17,6 +17,8 @@
  * for approval mode, the first online call pauses the reply; the approval resumes the same run. A plan, and a
  * shell command the approval mode does not let through (./shell), pause it the same way.
  */
+import { streamMeasured, publishContext } from "./context-stream";
+import { invalidateContext } from "./context-projection";
 import { browserInput, INSPECT_TOOLS } from "../browser/commands";
 import { browserAccess, sitesIn, type BrowserGrants } from "../browser/policy";
 import { BROWSER_TOOLS, isBrowserTool, type BrowserResult, type BrowserTool } from "../browser/types";
@@ -24,11 +26,11 @@ import { browserTransport } from "./browser";
 import { urlKey } from "./web";
 import { modelServer } from "../model-server";
 import { createUIMessageStream, createUIMessageStreamResponse, type FinishReason, type UIMessageStreamWriter } from "ai";
-import { Message, ToolCallPart, type ContentPart, type LLMEvent } from "./vendor/llm/schema";
+import { LLMRequest, Message, ToolCallPart, type ContentPart, type LLMEvent } from "./vendor/llm/schema";
 import { request as makeRequest } from "./vendor/llm/llm";
 import { addSideUsage, hasFileText, identity, imageNote, imageRejected, IMAGES_LEFT_OUT, layer, modelFor, rejectedReasoningField, requestText, thinkingOff, todayNote, toMessages, validate, withoutNewImages, type ChatRequest } from "./chat";
 import { thinkingRequest } from "./thinking";
-import { learnOutput, learnRatio, measure, modelProfile, nextCompactionPlan, recheckWindow, windowFromError, withLiveWindow } from "./profile/models";
+import { learnOutput, measure, modelProfile, nextCompactionPlan, recheckWindow, windowFromError, withLiveWindow } from "./profile/models";
 import { findSkill, readSkill, skillBudget, skillCatalog } from "./skills";
 import { AccessDenied, Workspace } from "./workspace-tools";
 import { checkOnly, needsApproval, refusedHomePaths, runShell, sandboxed, shellAvailable, TIMEOUT_MS, triedNetwork } from "./shell";
@@ -37,8 +39,8 @@ import { MAX_KEY, commandKeys } from "../lib/command-key";
 import { applyStored, carryCounts, compactHistory, compactSteps, stateNote, summaryMessage, type State } from "./compaction";
 import { addTodoNote, earlierState, noteChars, planText, todoDismissalNote } from "./earlier";
 import { APP_NOTE_GUIDE, appNote, quoteTags } from "./app-note";
-import { calibrate, charsFor, LEAST_RESULT, clearResults, countedTokens, inputLimit, isCleared, isEstimatedPrompt, measuredTokens, messageTokens, resultRoom, RESULT_PREFIX, wholePrompt, type Anchor } from "./budget";
-import { guardedStream, type CallInfo, type StreamedToolCall } from "./guarded";
+import { charsFor, LEAST_RESULT, clearResults, inputLimit, isCleared, isEstimatedPrompt, resultRoom, RESULT_PREFIX } from "./budget";
+import { type CallInfo, type StreamedToolCall } from "./guarded";
 import { outputPlan, withBody } from "./output";
 import { tuned } from "./sampling";
 import { Stopped } from "./loop-guard";
@@ -58,7 +60,7 @@ import { recordTodoActivity, todoRelevanceNote } from "./todo-activity";
 import { estimateText, IMAGE_TOKENS } from "../lib/token-estimate";
 import { fitInstructions } from "./instructions";
 import { FILE_CONTENT_NOTE, fromWeb, retrievedOnAnotherSite, untrustedIn, untrustedParts } from "./untrusted";
-import { breakdownOf, type SystemParts } from "./breakdown";
+import { type SystemParts } from "./breakdown";
 import { accessFor, rootOf, sanitizePolicy, type WorkspacePolicy } from "../lib/workspace-policy";
 import type { AppUIMessage, CotData, CotKind, CotPhase, CotStep, SubagentData, Usage } from "../lib/types";
 
@@ -113,34 +115,13 @@ function addUsage(total: Usage, usage: FinishUsage | undefined, call?: CallInfo)
   total.reasoning += usage.reasoningTokens ?? 0;
   total.output += visible;
   total.cached += usage.cacheReadInputTokens ?? 0;
-  total.context = (usage.inputTokens ?? 0) + visible;
+  total.context = usage.inputTokens !== undefined && (usage.reasoningTokens !== undefined || !call?.thought) ? usage.inputTokens + visible : undefined;
   // The latest call's reply count, only when neither thinking nor tool arguments are folded into it.
   const exact = !!call && usage.outputTokens !== undefined && (usage.reasoningTokens !== undefined || !call.thought) && !call.tools;
   total.reply = exact ? visible : undefined;
   if (call?.decodeMs) total.decodeMs = (total.decodeMs ?? 0) + call.decodeMs;
   total.calls = (total.calls ?? 0) + 1;
   if (isEstimatedPrompt(usage)) total.estimated = true;
-}
-
-/**
- * A call's count, kept for the next request: what the prompt grew by since the last call is put on the messages added
- * in between (tool results), shared by their estimated size, and the call's prompt and output become the new anchor,
- * which the message its output turns into completes.
- */
-function settle(run: Run, usage: FinishUsage) {
-  const input = usage?.inputTokens;
-  if (input === undefined) return;
-  const anchor = run.anchor;
-  if (anchor && anchor.length <= run.history.length) {
-    const added = run.history.slice(anchor.length);
-    const grown = input - anchor.tokens;
-    const estimated = added.reduce((total, message) => total + messageTokens(message), 0);
-    if (added.length && grown > 0 && estimated > 0)
-      for (const message of added) measuredTokens.set(message, Math.round((grown * messageTokens(message)) / estimated));
-  }
-  const output = usage?.outputTokens ?? 0;
-  run.lastOutput = output;
-  run.anchor = { tokens: input + output, length: run.history.length + 1 };
 }
 
 /**
@@ -347,6 +328,7 @@ interface Run {
   /** Messages before this index are the conversation; after it, what this request did. */
   from: number;
   history: Message[];
+  callShape?: { input: LLMRequest; thinks: boolean };
   /** Each call's trace wording, for the line left when its result is cleared. */
   labels: Map<string, string>;
   /** Calls already run, by name and arguments, with the ID of their result. */
@@ -362,14 +344,11 @@ interface Run {
   web?: boolean;
   /** Compactions made since the run's first call (MAX_COMPACTIONS). */
   compactions: number;
+  conversationMessages?: AppUIMessage[];
   /** The conversation before this request was summarized already, so the next compaction goes to the run's steps. */
   conversationCompacted: boolean;
   /** The runtime refused the last request as too long for its window, so the next one is made smaller first. */
   overflowed?: boolean;
-  /** The last call's count, which the next request's size starts from (budget.countedTokens); gone once the history before it changes. */
-  anchor?: Anchor;
-  /** The last call's output as counted, put on the message it becomes. */
-  lastOutput?: number;
   plan?: string;
   planId?: string;
   todos?: TodoList;
@@ -915,39 +894,40 @@ function clearedResult(run: Run, id: string) {
  * Fits the next request in the window, right before it is sent: old tool results of the run are cleared first,
  * then summaries are made, a few at most per answer, each one required to shrink the request.
  */
-async function makeRoom(run: Run, env: Env, system: string, plan: Awaited<ReturnType<typeof measure>>, extra: number, added = 0) {
-  const { budget, compaction } = plan;
-  const size = () => countedTokens(system, run.history, run.ratio, extra, run.anchor, added);
-  const fit = () => {
-    const fitted = clearResults(system, run.history, run.from, budget, run.ratio, (id) => run.labels.get(id) ?? "A tool ran", extra, run.anchor, added);
-    run.history = fitted.history;
+async function fitProjection(
+  run: Run, env: Env, prepare: () => Promise<Awaited<ReturnType<typeof measure>>>,
+) {
+  let plan = await prepare();
+  const fit = async () => {
+    if (!plan.budget.window || plan.input <= inputLimit(plan.budget)) return true;
+    const fitted = clearResults(run.system, run.history, run.from, plan.budget, plan.ratio, (id) => run.labels.get(id) ?? "A tool ran", 0, undefined, 0, plan.input);
     if (fitted.cleared) {
+      run.history = fitted.history;
       run.cleared += fitted.cleared;
-      run.anchor = undefined;
       env.view.room?.(run.cleared);
+      plan = await prepare();
     }
-    return fitted.fits;
+    return plan.input <= inputLimit(plan.budget);
   };
-  // A request the runtime refused is made smaller even where the estimate says it fits: the estimate was low.
-  let fits = fit();
+  let fits = await fit();
   const refused = run.overflowed && Boolean(env.compact);
   run.overflowed = false;
-  if (!compaction.auto) {
-    if (!fits) throw new CompactionRequired();
-    return true;
+  if (!plan.compaction.auto && !fits) {
+    publishContext(env.coordinator ? env.writer : undefined, plan);
+    throw new CompactionRequired();
   }
-  if (refused) fits = false;
-  let needed = !fits || shouldCompact(size(), compaction);
+  let needed = plan.compaction.auto && (refused || !fits || shouldCompact(plan.input, plan.compaction));
   while (needed && env.compact && run.compactions < MAX_COMPACTIONS) {
     run.compactions++;
-    const before = size();
+    const before = plan.input;
     if (!(await env.compact(run, plan))) break;
-    run.anchor = undefined;
-    fits = fit();
-    // Only a hard overflow merits another summary at the same decision site.
-    needed = !fits && size() <= before * SHRINK;
+    invalidateContext(env.body.id);
+    plan = await prepare();
+    fits = await fit();
+    needed = !fits && plan.input <= before * SHRINK;
   }
-  return fits;
+  run.ratio = plan.ratio;
+  return { plan, fits };
 }
 
 /** The loop: one call per turn until the model answers, the turns run out or the context is full. */
@@ -956,7 +936,6 @@ async function drive(run: Run, env: Env, pending: StreamedToolCall[] = [], notic
   const names = toolsFor(env.abilities, env.coordinator);
   const skillNames = (body.skillCatalog ?? []).map((skill) => skill.name);
   const defs = definitions(names, skillNames);
-  const extra = estimateText(JSON.stringify(defs));
   // A paused turn's remaining calls run first, then the loop goes on.
   if (pending.length && !(await runCalls(run, env, pending))) return { kind: "paused" };
   if (notice) run.history.push(Message.user(appNote(notice)));
@@ -965,21 +944,20 @@ async function drive(run: Run, env: Env, pending: StreamedToolCall[] = [], notic
     const thinks = !run.thinkingOff && !thinkingOff(body) && Boolean(body.reasoningSupported);
     // The same system prompt on every call of the run, the last one included, so the runtime keeps it cached.
     const system = run.native || !names.length ? run.system : `${run.system}\n\n${jsonGuide(names)}`;
-    const plan = await measure(body, system, run.history, thinks, final ? 0 : extra, run.anchor);
-    if (env.coordinator) env.writer.write({ type: "message-metadata", messageMetadata: { compaction: plan.compaction } });
-    const added = todoReminderTokens(run, env) + (final ? Math.ceil(messageTokens(Message.user(ANSWER_NOW)) * run.ratio) : 0);
-    const fits = await makeRoom(run, env, system, plan, final ? 0 : extra, added);
-    const last = final || !fits;
-    if (!fits) env.view.blocked?.("Context window full", "Answering with what was found so far");
     run.turn++;
-    if (!run.native && !last) {
+    if (!run.native && !final) {
       const step = await jsonTurn(run, env, system).catch(async (error: unknown) => {
+        if (error instanceof CompactionRequired && body.compaction?.auto !== false) return "full" as const;
         if (await refit(run, env, error instanceof Error ? error.message : String(error))) return "retry" as const;
         throw error;
       });
       if (step === "retry") {
         run.turn--;
         continue;
+      }
+      if (step === "full") {
+        env.view.blocked?.("Context window full", "Answering with what was found so far");
+        return answerAfterJson(run, env, system);
       }
       if (step === "answer") {
         const note = planLeftOpen(run, env);
@@ -992,7 +970,7 @@ async function drive(run: Run, env: Env, pending: StreamedToolCall[] = [], notic
       continue;
     }
     // The last call offers no tools: a full window needs their room, and a call could not run anyway.
-    const outcome = await nativeTurn(run, env, system, last ? undefined : defs, thinks, last ? 0 : extra, last ? ANSWER_NOW : undefined);
+    const outcome = await nativeTurn(run, env, system, final ? undefined : defs, thinks, final ? ANSWER_NOW : undefined);
     if (outcome === "unsupported") {
       // The runtime refused native tools: this run goes on writing JSON, from the same conversation.
       strikes.set(toolKey(body), (strikes.get(toolKey(body)) ?? 0) + 1);
@@ -1004,7 +982,7 @@ async function drive(run: Run, env: Env, pending: StreamedToolCall[] = [], notic
       run.turn--;
       continue;
     }
-    if (outcome.kind === "answered" && !last) {
+    if (outcome.kind === "answered" && !final) {
       const note = planLeftOpen(run, env);
       if (note) {
         // The text stays in the reply and in the conversation; the run goes on after it.
@@ -1017,7 +995,7 @@ async function drive(run: Run, env: Env, pending: StreamedToolCall[] = [], notic
     }
     if (outcome.kind !== "calls") return outcome;
     // Offered no tools, a model may still write a call; what it wrote besides is its answer.
-    if (last) return { kind: "answered", text: outcome.text };
+    if (final) return { kind: "answered", text: outcome.text };
     if (!(await runCalls(run, env, outcome.calls))) return { kind: "paused" };
     if (signal.aborted) throw signal.reason;
   }
@@ -1146,15 +1124,21 @@ async function runBrowserCall(run: Run, env: Env, call: StreamedToolCall, name: 
 
 /** Runs a turn's calls in order. False when an online call paused the run for approval. */
 async function runCalls(run: Run, env: Env, calls: StreamedToolCall[]) {
-  const { budget } = await measure(env.body, run.system, run.history, true, 0, run.anchor);
+  const measureResults = () => {
+    const shape = run.callShape;
+    const messages = singleCall.has(toolKey(env.body)) ? oneCallPerMessage(run.history) : run.history;
+    const request = shape && LLMRequest.make({ ...LLMRequest.input(shape.input), messages });
+    return measure(env.body, run.system, messages, shape?.thinks ?? true, { request, track: "read" });
+  };
+  const pending = await measureResults();
+  const { budget } = pending;
   // Clearing older results for this turn's results beats shrinking each new one toward nothing.
   if (budget.window) {
     const need = Math.floor(inputLimit(budget) * RESULT_SHARE);
-    const fitted = clearResults(run.system, run.history, run.from, budget, run.ratio, (id) => run.labels.get(id) ?? "A tool ran", 0, run.anchor, need);
+    const fitted = clearResults(run.system, run.history, run.from, budget, run.ratio, (id) => run.labels.get(id) ?? "A tool ran", 0, undefined, need, pending.input + need);
     run.history = fitted.history;
     if (fitted.cleared) {
       run.cleared += fitted.cleared;
-      run.anchor = undefined;
       env.view.room?.(run.cleared);
     }
   }
@@ -1165,7 +1149,7 @@ async function runCalls(run: Run, env: Env, calls: StreamedToolCall[]) {
     const call = calls[index];
     const name = isTool(call.name) ? call.name : undefined;
     if (isBrowserTool(name)) {
-      const used = countedTokens(run.system, run.history, run.ratio, 0, run.anchor);
+      const { input: used } = await measureResults();
       const room = Math.floor(resultRoom(budget, used) / (calls.length - index));
       const result = await runBrowserCall(run, env, call, name, room, calls.slice(index));
       if (!result) return false;
@@ -1217,7 +1201,7 @@ async function runCalls(run: Run, env: Env, calls: StreamedToolCall[]) {
       signatures.add(signature);
     }
     // Each call of the turn gets an equal share of what the request leaves.
-    const used = countedTokens(run.system, run.history, run.ratio, 0, run.anchor);
+    const { input: used } = await measureResults();
     const room = Math.floor(resultRoom(budget, used) / (calls.length - index));
     // A file, page or command can hold the app's tag; quoted, it cannot pass for the app's note (app-note).
     const texts = (await Promise.all(group.map((item) => runCall(run, env, item, room))));
@@ -1276,11 +1260,6 @@ function pendingTodoReminder(run: Run, env: Env) {
   if (relevance) return { list, text: relevance, relevance: true };
   const progress = run.progressReminderDue ? todosReminder(list) : undefined;
   if (progress) return { list, text: progress, relevance: false };
-}
-
-function todoReminderTokens(run: Run, env: Env) {
-  const reminder = pendingTodoReminder(run, env);
-  return reminder ? Math.ceil(messageTokens(Message.user(reminder.text)) * run.ratio) : 0;
 }
 
 function todoPrompt(run: Run, env: Env) {
@@ -1352,34 +1331,32 @@ async function nativeTurn(
   system: string,
   tools: ReturnType<typeof definitions> | undefined,
   thinks: boolean,
-  extra: number,
   /** A last user message sent after the history, not kept in it (ANSWER_NOW, WRITE_ANSWER). */
   closing?: string
 ): Promise<{ kind: "calls"; calls: StreamedToolCall[]; text: string } | LoopEnd | "unsupported" | "retry"> {
   const { body } = env;
-  run.lastOutput = undefined;
-  const prompt = todoPrompt(run, env);
-  const history = singleCall.has(toolKey(body)) ? oneCallPerMessage(prompt) : prompt;
-  const messages = closing ? [...history, Message.user(closing)] : history;
-  // The anchor does not include the added closing message or changes to the message shape.
-  const anchor = messages === run.history ? run.anchor : undefined;
-  const plan = await measure(body, system, messages, thinks, extra, anchor);
+  const thinking = await thinkingRequest(body, thinks, run.thinkingOff);
+  const prepare = () => {
+    const prompt = todoPrompt(run, env);
+    const history = singleCall.has(toolKey(body)) ? oneCallPerMessage(prompt) : prompt;
+    const messages = closing ? [...history, Message.user(closing)] : history;
+    const request = makeRequest(withBody({ model: modelFor(body), system, messages, tools, ...thinking },
+      tools && modelServer(body).can.parallelToolCalls ? { parallel_tool_calls: true } : undefined));
+    return measure(body, system, messages, thinks, { request, signal: env.signal, parts: run.parts, from: run.from, summary: run.summary });
+  };
+  const { plan, fits } = await fitProjection(run, env, prepare);
+  if (!fits && tools) {
+    env.view.blocked?.("Context window full", "Answering with what was found so far");
+    return nativeTurn(run, env, system, undefined, thinks, ANSWER_NOW);
+  }
+  run.callShape = { input: plan.projection.input, thinks };
+  const messages = [...plan.projection.input.messages];
   requireContextFit(body.compaction?.auto, plan.budget, plan.input);
   const output = outputPlan(body.runtime, plan.budget, plan.input, plan.cap, thinks, false, body.connection.managed);
   const sent = tuned(body, thinks, output);
-  const input = makeRequest(
-    withBody(
-      {
-        model: modelFor(body),
-        system,
-        messages,
-        ...(tools ? { tools } : {}),
-        ...(await thinkingRequest(body, thinks, run.thinkingOff)),
-        ...(sent.generation ? { generation: sent.generation } : {}),
-      },
-      tools && modelServer(body).can.parallelToolCalls ? { ...sent.body, parallel_tool_calls: true } : sent.body
-    )
-  );
+  const input = makeRequest(withBody({
+    ...LLMRequest.input(plan.projection.input), ...(sent.generation ? { generation: sent.generation } : {}),
+  }, sent.body));
   let reasoning = "";
   let text = "";
   // Text up to here went to the screen. When tools were offered, tool-call markup a runtime left in the text
@@ -1392,7 +1369,7 @@ async function nativeTurn(
   };
   let result;
   try {
-    result = await guardedStream({
+    result = await streamMeasured(plan, {
       input,
       layer,
       connection: body.connection,
@@ -1401,15 +1378,8 @@ async function nativeTurn(
       maxTokens: output.maxTokens,
       onAssistantOutput: trackTodoOutput(run, env),
       onResponse: () => acceptTodoReminder(run, env),
-      onUsage: (reported, call) => {
-        // A count that left out the cached prompt is replaced by the estimate and teaches nothing (budget.wholePrompt).
-        const { usage, trusted } = wholePrompt(reported, plan.estimated);
+      onUsage: (usage, call) => {
         addUsage(run.usage, usage, call);
-        if (trusted) settle(run, usage);
-        if (trusted) {
-          learnRatio(body, plan.estimated, usage?.inputTokens);
-          run.ratio = calibrate(run.ratio, plan.estimated, usage?.inputTokens);
-        }
         learnOutput(body, thinks, usage?.outputTokens);
       },
       onPart: (part, delta) => {
@@ -1422,6 +1392,10 @@ async function nativeTurn(
           show(held < 0 ? text.length : shown + held);
         }
       },
+    }, {
+      writer: env.coordinator ? env.writer : undefined,
+      replay: (result) => result.toolCalls.length ? nativeStep(result.text, result.thought, result.toolCalls)
+        : result.text ? Message.assistant(result.text) : undefined,
     });
   } catch (error) {
     // A runtime that refuses tools, or calls the harness could not repair, moves this run to JSON.
@@ -1476,7 +1450,9 @@ async function nativeTurn(
         addUsage(run.usage, usage, call);
         run.usage.reply = undefined;
       },
-      makeRoom: (answer, plan) => roomToContinue(run, env, system, answer, plan),
+      writer: env.coordinator ? env.writer : undefined,
+      contextParts: run.parts, contextFrom: run.from, contextSummary: run.summary,
+      makeRoom: (_, plan) => roomToContinue(run, env, system, plan),
       onRefit: (fit) => continuationRefit(run, env, fit),
     });
     if (!end.stopped && !end.full) return { kind: "answered", text };
@@ -1489,28 +1465,34 @@ async function nativeTurn(
     text = recovered.text;
     result.toolCalls.push(...recovered.calls.map((call) => ({ id: `call-${crypto.randomUUID()}`, ...call })));
   } else show(text.length);
-  if (!result.toolCalls.length) return { kind: "answered", text };
-  const content: ContentPart[] = [
-    ...(reasoning ? [{ type: "reasoning" as const, text: reasoning }] : []),
-    ...(text ? [{ type: "text" as const, text }] : []),
-    ...result.toolCalls.map((call) => ToolCallPart.make({ id: call.id, name: call.name, input: call.input })),
-  ];
-  const step = Message.assistant(content);
-  if (run.lastOutput !== undefined) measuredTokens.set(step, run.lastOutput);
-  run.history.push(step);
+  if (!tools || !result.toolCalls.length) return { kind: "answered", text };
+  run.history.push(nativeStep(text, reasoning, result.toolCalls));
   return { kind: "calls", calls: result.toolCalls, text };
 }
 
-/** Room to continue an answer of `answer` tokens: older results cleared, then the conversation summarized once. */
-async function roomToContinue(run: Run, env: Env, system: string, answer: number, plan: Awaited<ReturnType<typeof measure>>) {
-  if (env.coordinator) env.writer.write({ type: "message-metadata", messageMetadata: { compaction: plan.compaction } });
-  await makeRoom(run, env, system, plan, 0, answer + todoReminderTokens(run, env));
-  return todoPrompt(run, env);
+function nativeStep(text: string, reasoning: string, calls: StreamedToolCall[]) {
+  const content: ContentPart[] = [
+    ...(reasoning ? [{ type: "reasoning" as const, text: reasoning }] : []),
+    ...(text ? [{ type: "text" as const, text }] : []),
+    ...calls.map((call) => ToolCallPart.make({ id: call.id, name: call.name, input: call.input })),
+  ];
+  return Message.assistant(content);
+}
+
+async function roomToContinue(run: Run, env: Env, system: string, plan: Awaited<ReturnType<typeof measure>>, closing?: Message) {
+  const context = () => [...todoPrompt(run, env), ...(closing ? [closing] : [])];
+  const ending = plan.projection.input.messages.at(-1)!;
+  await fitProjection(run, env, () => {
+    const messages = [...context(), ending];
+    const request = LLMRequest.make({ ...LLMRequest.input(plan.projection.input), messages });
+    return measure(env.body, system, messages, false, { request, signal: env.signal, parts: run.parts, from: run.from, summary: run.summary });
+  });
+  return context();
 }
 
 function continuationRefit(run: Run, env: Env, fit: Awaited<ReturnType<typeof recheckWindow>>) {
   run.usage.window = fit.window;
-  run.anchor = undefined;
+  invalidateContext(env.body.id);
   env.view.refit?.(fit);
 }
 
@@ -1523,7 +1505,7 @@ async function refit(run: Run, env: Env, message: string) {
   if (!named || run.refitted || env.signal.aborted) return false;
   run.refitted = true;
   run.overflowed = true;
-  run.anchor = undefined;
+  invalidateContext(env.body.id);
   // The runtime is asked again, so the window has one source (see recheckWindow).
   const fit = await recheckWindow(env.body, named);
   run.usage.window = fit.window;
@@ -1534,7 +1516,6 @@ async function refit(run: Run, env: Env, message: string) {
 /** One turn for a model that writes its tool calls as JSON. Returns "answer" when it is ready to answer. */
 async function jsonTurn(run: Run, env: Env, system: string): Promise<"answer" | "paused" | "ran"> {
   const { body } = env;
-  run.lastOutput = undefined;
   const chosen = await thinkingCall({
     body,
     system,
@@ -1546,25 +1527,31 @@ async function jsonTurn(run: Run, env: Env, system: string): Promise<"answer" | 
     onAssistantOutput: trackTodoOutput(run, env),
     onResponse: () => acceptTodoReminder(run, env),
     prepareMessages: () => todoPrompt(run, env),
-    addUsage: (usage, call) => {
-      addUsage(run.usage, usage as FinishUsage, call);
-      // The JSON written back is the call, not the thinking before it, so the count over-states it a little.
-      if (usage && !isEstimatedPrompt(usage as FinishUsage)) settle(run, usage as FinishUsage);
+    writer: env.coordinator ? env.writer : undefined,
+    fit: async (draft, thinks) => {
+      const suffix = draft.messages.slice(todoPrompt(run, env).length);
+      const { plan, fits } = await fitProjection(run, env, () => {
+        const messages = [...todoPrompt(run, env), ...suffix];
+        const request = LLMRequest.make({ ...LLMRequest.input(draft), messages });
+        return measure(body, system, messages, thinks, { request, signal: env.signal, parts: run.parts, from: run.from, summary: run.summary });
+      });
+      if (!fits) throw new CompactionRequired();
+      run.callShape = { input: plan.projection.input, thinks };
+      return plan;
     },
+    addUsage: (usage, call) => addUsage(run.usage, usage as FinishUsage, call),
   }).finally(() => env.view.thoughtDone());
   const step = chosen.value;
   if (!step) return "answer";
   if (step.tool === "answer") {
     // Kept, so the request to write the answer follows the model's own choice to answer.
     const written = Message.assistant(JSON.stringify({ tool: "answer" }));
-    if (run.lastOutput !== undefined) measuredTokens.set(written, run.lastOutput);
     run.history.push(written);
     return "answer";
   }
   // A tool that is not offered runs as any call would: its result names the tools there are (runCall).
   const call: StreamedToolCall = { id: `call-${crypto.randomUUID()}`, name: step.tool!, input: step.arguments ?? {} };
   const written = Message.assistant(JSON.stringify({ tool: call.name, arguments: call.input }));
-  if (run.lastOutput !== undefined) measuredTokens.set(written, run.lastOutput);
   run.history.push(written);
   return (await runCalls(run, env, [call])) ? "ran" : "paused";
 }
@@ -1575,12 +1562,9 @@ async function jsonTurn(run: Run, env: Env, system: string): Promise<"answer" | 
  */
 async function answerAfterJson(run: Run, env: Env, system: string): Promise<LoopEnd> {
   const closing = Message.user(WRITE_ANSWER);
-  const thinks = !run.thinkingOff && !thinkingOff(env.body) && Boolean(env.body.reasoningSupported);
-  const plan = await measure(env.body, system, run.history, thinks);
-  await makeRoom(run, env, system, plan, 0, Math.ceil(messageTokens(closing) * run.ratio) + todoReminderTokens(run, env));
   if (!env.view.text) {
     // A subagent's report is its last call's text; nothing streams to the reply.
-    const end = await nativeTurn(run, env, system, undefined, false, 0, WRITE_ANSWER);
+    const end = await nativeTurn(run, env, system, undefined, false, WRITE_ANSWER);
     return typeof end === "string" ? { kind: "answered", text: "" } : end.kind === "calls" ? { kind: "answered", text: end.text } : end;
   }
   await streamReply({
@@ -1588,15 +1572,20 @@ async function answerAfterJson(run: Run, env: Env, system: string): Promise<Loop
     system,
     messages: [...run.history, closing],
     prepareMessages: () => [...todoPrompt(run, env), closing],
+    fit: async (draft, thinking, prompt) => (await fitProjection(run, env, () => {
+      const messages = [...todoPrompt(run, env), closing];
+      return measure(env.body, prompt, messages, thinking, {
+        request: LLMRequest.make({ ...LLMRequest.input(draft), messages }),
+        signal: env.signal, parts: run.parts, from: run.from, summary: run.summary,
+      });
+    })).plan,
     writer: env.writer,
     signal: env.signal,
     onUsage: (usage, call) => addUsage(run.usage, usage, call),
     onAssistantOutput: trackTodoOutput(run, env),
     onResponse: () => acceptTodoReminder(run, env),
-    makeRoom: async (answer, plan) => [
-      ...await roomToContinue(run, env, system, answer + Math.ceil(messageTokens(closing) * plan.ratio), plan),
-      closing,
-    ],
+    contextParts: run.parts, contextFrom: run.from, contextSummary: run.summary,
+    makeRoom: (_, plan) => roomToContinue(run, env, system, plan, closing),
     onRefit: (fit) => continuationRefit(run, env, fit),
   });
   return { kind: "answered", text: "" };
@@ -1695,6 +1684,7 @@ async function runSubagent(parent: Run, env: Env, agent: SubagentData, assignmen
   const own: Usage = { input: 0, output: 0, reasoning: 0, cached: 0 };
   const run: Run = {
     ...parent,
+    callShape: undefined,
     usage: own,
     system,
     from: 0,
@@ -1742,6 +1732,7 @@ async function runSubagent(parent: Run, env: Env, agent: SubagentData, assignmen
     note: () => {},
   };
   let partial = false;
+  const contextId = Symbol();
   try {
     // A subagent's calls wait behind the chats' own (see ./limit). Its card says which model Ollama makes it
     // wait for; the chat is told when two models take turns.
@@ -1752,7 +1743,7 @@ async function runSubagent(parent: Run, env: Env, agent: SubagentData, assignmen
       else agent.currentStep = before;
       update(agent);
     };
-    const end = await runAs({ chat: currentCall()?.chat, kind: "subagent", wait, swapped: currentCall()?.swapped }, () => drive(run, { ...env, abilities, coordinator: false, maxTurns: MAX_SUBAGENT_TURNS, view, compact: undefined, special: undefined, ask: undefined }));
+    const end = await runAs({ chat: currentCall()?.chat, kind: "subagent", contextId, wait, swapped: currentCall()?.swapped }, () => drive(run, { ...env, abilities, coordinator: false, maxTurns: MAX_SUBAGENT_TURNS, view, compact: undefined, special: undefined, ask: undefined }));
     agent.result = fitReport((end.kind === "paused" ? "" : end.text).trim() || "Finished without a report.", words);
     agent.status = "done";
     // Made to answer at its step limit or after repeated failures, it may not have finished the assignment.
@@ -1761,6 +1752,8 @@ async function runSubagent(parent: Run, env: Env, agent: SubagentData, assignmen
     if (env.signal.aborted) throw error;
     agent.status = "error";
     agent.result = error instanceof Error ? error.message : "The subagent failed.";
+  } finally {
+    invalidateContext(contextId);
   }
   agent.progress = 100;
   agent.currentStep = undefined;
@@ -1924,7 +1917,7 @@ export async function agentResponse(request: Request, dismissedTodos?: string[])
           reader: body.reader,
           onProgress: (progress) => writer.write({ type: "data-status", data: { state: "reading", ...progress }, transient: true }),
         });
-        const plan = await measure(body, system, [], thinks);
+        const plan = await measure(body, system, [], thinks, { track: false });
         // Text too long to send whole is read as a document before anything is summarized, so a summary never
         // has to take in a whole long paste.
         const { messages: readable, documents } = documentize(body.messages, plan.budget);
@@ -1933,28 +1926,11 @@ export async function agentResponse(request: Request, dismissedTodos?: string[])
           const label = `Opened ${document.name.replace(/^The /, "the ")} as a document`;
           cot.steps.push({ id: `document-${document.id}`, kind: "read", label, doneLabel: label, status: "complete", note: `${document.pieces.length} pieces` });
         }
-        const names = toolsFor(abilities, true);
         const stored = applyStored(readable);
-        const history = [
-          ...(stored.summary ? [summaryMessage(stored.summary, names.length > 0)] : []),
-          ...toMessages(stored.rest, { vision: body.visionSupported, window: body.contextWindow }),
-        ];
-        addTodoSnapshot(history, initialTodos());
-        addTodoNote(history, dismissal);
-        carryCounts(history, body.messages);
-        const initialSystem = native || !names.length ? system : `${system}\n\n${jsonGuide(names)}`;
-        const extra = estimateText(JSON.stringify(definitions(names, (body.skillCatalog ?? []).map((skill) => skill.name))));
-        const { budget, ratio, compaction, input } = await measure(body, initialSystem, history, thinks, extra);
-        writer.write({ type: "message-metadata", messageMetadata: { compaction } });
-        const compacted = await compactHistory({
-          body, messages: readable, system: estimateText(initialSystem) + extra,
-          start: compaction, budget, ratio, input, thinks, signal: request.signal, writer,
-          onUsage: (reported, call) => addSideUsage(usage, reported, call),
-        });
-        // A summary comes with the current state of what it covered, read now rather than remembered.
-        const restored = compacted.summary ? await stateNote({ changed: earlier.changed, plan: earlier.plan, read: readerOf(workspace), contextWindow: body.contextWindow, ratio }) : "";
-        const summary = compacted.summary ? summaryMessage([compacted.summary, restored].filter(Boolean).join("\n\n"), toolsFor(abilities, true).length > 0) : undefined;
-        const conversation = [...(summary ? [summary] : []), ...toMessages(compacted.rest, { vision: body.visionSupported, window: body.contextWindow })];
+        const ratio = plan.ratio;
+        const restored = stored.summary ? await stateNote({ changed: earlier.changed, plan: earlier.plan, read: readerOf(workspace), contextWindow: body.contextWindow, ratio }) : "";
+        const summary = stored.summary ? summaryMessage([stored.summary, restored].filter(Boolean).join("\n\n"), toolsFor(abilities, true).length > 0) : undefined;
+        const conversation = [...(summary ? [summary] : []), ...toMessages(stored.rest, { vision: body.visionSupported, window: body.contextWindow })];
         const todoNote = addTodoSnapshot(conversation, initialTodos());
         addTodoNote(conversation, dismissal);
         const previous = body.messages.findLast((message) => message.role === "assistant");
@@ -1991,7 +1967,8 @@ export async function agentResponse(request: Request, dismissedTodos?: string[])
           // Approve for me and Full access treat turning Internet Access on as consent.
           web: !abilities.web ? false : body.approval === "ask" && !alwaysOnline.has(chatId) ? undefined : true,
           compactions: 0,
-          conversationCompacted: Boolean(compacted.data),
+          conversationMessages: readable,
+          conversationCompacted: false,
           failures: 0,
           turn: 0,
           native,
@@ -2152,7 +2129,7 @@ export async function agentResponse(request: Request, dismissedTodos?: string[])
         coordinator: true,
         maxTurns: MAX_TURNS,
         view,
-        compact: async (run, { budget, compaction }) => {
+        compact: async (run, { budget, compaction, projection }) => {
           // A summary made for this answer counts in what the answer took; the window stays the answer's own.
           const thinks = !run.thinkingOff && !thinkingOff(body) && Boolean(body.reasoningSupported);
           const call = {
@@ -2160,7 +2137,7 @@ export async function agentResponse(request: Request, dismissedTodos?: string[])
             signal: request.signal,
             thinks,
             forceThinkingOff: run.thinkingOff,
-            ratio: run.ratio,
+            ratio: projection.ratio,
             budget,
             onUsage: (reported: Parameters<typeof addSideUsage>[1], info: Parameters<typeof addSideUsage>[2]) => addSideUsage(run.usage, reported, info),
           };
@@ -2176,13 +2153,14 @@ export async function agentResponse(request: Request, dismissedTodos?: string[])
           // The conversation before this request is the oldest part, so it goes first, once.
           if (!run.conversationCompacted) {
             run.conversationCompacted = true;
-            const result = await compactHistory({ ...call, messages: body.messages, system: estimateText(run.system), start: compaction, writer: env.writer, force: true });
+            const result = await compactHistory({ ...call, messages: run.conversationMessages ?? body.messages, system: estimateText(run.system), start: compaction, writer: env.writer, force: true });
             if (result.data) {
               const conversation = [summaryMessage([result.summary!, await state()].filter(Boolean).join("\n\n"), true), ...toMessages(result.rest, { vision: body.visionSupported, window: body.contextWindow })];
               run.todoNote = addTodoSnapshot(conversation, activeTodos(run));
               addTodoNote(conversation, dismissal);
               carryCounts(conversation, body.messages);
               run.history = [...conversation, ...run.history.slice(run.from)];
+              run.summary = conversation[0];
               run.from = conversation.length;
               return true;
             }
@@ -2317,28 +2295,22 @@ export async function agentResponse(request: Request, dismissedTodos?: string[])
         closeText();
       }
       // What the latest main call's prompt held, part by part, with the tools it was offered.
-      const partsOf = (text: string) => {
-        const tools = estimateText(JSON.stringify(definitions(toolsFor(abilities, true), (body.skillCatalog ?? []).map((skill) => skill.name))));
-        return run.parts ? breakdownOf(run.parts, tools, run.history, run.from, run.summary, text) : undefined;
-      };
       if (dismissal && run.turn > beforeTurn && !request.signal.aborted)
         writer.write({ type: "data-todos-noticed", data: { listIds: earlier.dismissals } });
       if (end.kind === "paused") {
         // A reply waiting on a plan or a question is the meter's latest reply until it goes on, so it carries its parts
         // too: without them the context card lost its rows for the whole run after an approval.
-        const waiting = partsOf("");
-        writer.write({ type: "finish", finishReason: "tool-calls", messageMetadata: { model: body.model, durationMs: Date.now() - started, usage, ...(waiting ? { breakdown: waiting } : {}) } });
+        writer.write({ type: "finish", finishReason: "tool-calls", messageMetadata: { model: body.model, durationMs: Date.now() - started, usage } });
         return;
       }
       if (end.kind === "stopped") finishReason = "other";
       cot.finishedAt = Date.now();
       cot.phase = "answering";
       if (cot.steps.length) publish();
-      const breakdown = partsOf(end.text);
       // Where the meter warns that older turns will be summarized, as the next request will plan it.
       const compaction = await nextCompactionPlan(body, !run.thinkingOff && !thinkingOff(body) && Boolean(body.reasoningSupported));
       if (compaction.reserve !== undefined) usage.reserve = compaction.reserve;
-      writer.write({ type: "finish", finishReason, messageMetadata: { model: body.model, durationMs: Date.now() - started, usage, compaction, ...(breakdown ? { breakdown } : {}) } });
+      writer.write({ type: "finish", finishReason, messageMetadata: { model: body.model, durationMs: Date.now() - started, usage, compaction } });
     }).finally(() => {
       if (liveTodoDismissals.get(chatId) === liveDismissals) liveTodoDismissals.delete(chatId);
     }),

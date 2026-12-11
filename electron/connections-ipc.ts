@@ -39,6 +39,7 @@ const rechecks = new Map<string, { timer: ReturnType<typeof setTimeout>; attempt
 /** What each server named itself as, and at which address. Asked again only when that may have changed. */
 interface ServerIdentity {
   baseUrl: string;
+  instance: string;
   identified: RuntimeId | "unknown";
   management: ManagedProbe;
 }
@@ -58,7 +59,7 @@ async function identityOf(id: string, resolved: NonNullable<ReturnType<typeof bo
   const result = (async (): Promise<ServerIdentity> => {
     const management = await probeManagement(resolved.value);
     const identified = (await identifyServer(resolved.value, fetch, management.status === "managed")) ?? "unknown";
-    return { baseUrl, identified, management };
+    return { baseUrl, identified, management, instance: crypto.randomUUID() };
   })();
   identityChecks.set(id, { baseUrl, result });
   try {
@@ -418,8 +419,13 @@ export function resolveConnection(id: string) {
   if (!resolved) return undefined;
   const { baseUrl } = resolved.connection;
   const identity = identities.get(id);
-  const management = identity && sameAddress(identity.baseUrl, baseUrl) && catalog.get(id)?.state === "connected"
-    ? identity.management
-    : undefined;
-  return { ...resolved, value: { ...resolved.value, ...(management?.status === "managed" ? { managed: true } : {}) }, location: book.location(baseUrl), management };
+  const current = identity && sameAddress(identity.baseUrl, baseUrl) ? catalog.get(id) : undefined;
+  const management = current?.state === "connected" ? identity?.management : undefined;
+  const value = {
+    ...resolved.value,
+    ...(management?.status === "managed" ? { managed: true } : {}),
+    version: current?.version,
+    instance: current ? identity?.instance : undefined,
+  };
+  return { ...resolved, value, location: book.location(baseUrl), management };
 }

@@ -8,7 +8,7 @@ import { formatContext, MODEL_KINDS, runtimeName, type ModelInfo, type ModelKind
 import type { ConnectionView } from "../../lib/connections";
 import { useStore } from "../../lib/store";
 import { cn } from "../../lib/utils";
-import { ContextLengthInput, ModelCompactionFields, ModelEditorField as Field, modelCompactionDraft, parseModelCompaction, parseWholeTokens } from "./compaction-fields";
+import { ContextLengthInput, ModelCompactionFields, TokenEstimateField, ModelEditorField as Field, modelCompactionDraft, parseModelCompaction, parseWholeTokens } from "./compaction-fields";
 import { HuggingFaceSettings } from "./huggingface-settings";
 import { clearInstallFocus, useInstallFocus } from "./downloads";
 import { connectionKey, decorateModel, preferencesFor, recordReportedMemory, savePreferences } from "./preferences";
@@ -300,6 +300,7 @@ function ModelEditor({
         thinking={thinks && resolveEffort(thinkingControl(model), reported && !thinking ? "none" : undefined) !== "none"}
         window={effectiveWindow}
       />
+      <TokenEstimateField connectionId={connection.id} modelId={modelId} />
       {reported ? (
         <Field hint={canThink ? "New chats start with this; change it per chat in the model menu" : "Not supported by this model"} label="Thinking">
           <SettingsSwitch

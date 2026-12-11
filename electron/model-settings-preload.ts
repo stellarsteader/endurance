@@ -5,6 +5,7 @@ import type {
 } from "../src/features/model-settings/types";
 export function installModelSettingsBridge() {
   const api: ModelSettingsAPI = {
+    tokenEstimate: (id, model, reset) => ipcRenderer.invoke("models:token-estimate", id, model, reset),
     details: (target, modelId) =>
       ipcRenderer.invoke("models:details", target, modelId),
     mutate: (target, modelId, action, context) =>

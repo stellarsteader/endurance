@@ -207,11 +207,11 @@ function useSessionCore({
       api: "/api/chat",
       fetch: chatFetch,
       // Read at send time: the chat may have been moved into or out of a project since this was created.
-      prepareSendMessagesRequest: ({ messages, id, body }) => {
+      prepareSendMessagesRequest: ({ messages, id, body, trigger, messageId }) => {
         const run = chatRuns.get(id) ?? { model: currentSettings.value?.model ?? "", effort: "high", approval: currentSettings.value?.defaultApproval ?? "ask", planFirst: false };
         const project = ephemeral ? undefined : projectOf(id);
         const allowed = allowedFor(messages, id, project, updateProject);
-        return { body: { ...currentSettings.value, ...extraBody, ...body, id, messages, allowed, ...run, ...currentRuntime(run, project) } };
+        return { body: { ...currentSettings.value, ...extraBody, ...body, id, messages, resetContextAnchor: trigger === "regenerate-message" || Boolean(messageId && messages.at(-1)?.role === "user"), allowed, ...run, ...currentRuntime(run, project) } };
       },
     });
     if (ephemeral) return http;
@@ -363,7 +363,7 @@ function useSessionCore({
         if (at < 0) return current;
         stored = true;
         return current.map((message, index) =>
-          index === at ? { ...message, parts: [...message.parts, { type: "data-compaction", id: `compaction-${data.upTo}`, data }] } : message
+          index === at ? { ...message, metadata: { ...message.metadata, contextCount: undefined }, parts: [...message.parts, { type: "data-compaction", id: `compaction-${data.upTo}`, data }] } : message
         );
       });
       if (!stored) return void toast("Conversation changed while compacting", { id, description: "Nothing was stored. Try /compact again." });
