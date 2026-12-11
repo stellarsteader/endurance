@@ -344,6 +344,7 @@ export function ThreadView({ empty, compact = false }: { empty?: ReactNode; comp
     <Conversation className="min-h-0 flex-1">
       <ConversationContent
         className={cn("mx-auto w-full max-w-(--chat-width) gap-6 pt-6 pb-10", compact ? "px-4" : "px-6")}
+        scrollClassName="chat-scroll-fade"
       >
         {chat.messages.length === 0 ? (
           empty

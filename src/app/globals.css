@@ -1,6 +1,7 @@
 @import "tailwindcss";
 @import "tw-animate-css";
 @import "shadcn/tailwind.css";
+@import "streamdown/styles.css";
 
 @source "../../node_modules/streamdown/dist/*.js";
 
@@ -195,6 +196,32 @@ html[data-themed-diff="false"] [data-diff-line] {
   }
 }
 html, body, #root { height: 100%; }
+
+/* Mask from MIT-licensed T3 Code's topbar-scroll-fade (068f903963fd), with Endurance's 10px scrollbar width. */
+.chat-scroll-fade {
+  --chat-scroll-mask:
+    linear-gradient(
+      to bottom,
+      transparent 0%,
+      rgb(0 0 0 / 10%) 10%,
+      rgb(0 0 0 / 30%) 24%,
+      rgb(0 0 0 / 58%) 42%,
+      rgb(0 0 0 / 82%) 62%,
+      rgb(0 0 0 / 96%) 82%,
+      black 100%
+    ),
+    linear-gradient(black, black),
+    linear-gradient(black, black);
+  -webkit-mask-image: var(--chat-scroll-mask);
+  mask-image: var(--chat-scroll-mask);
+  -webkit-mask-position: top, bottom, right;
+  mask-position: top, bottom, right;
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+  -webkit-mask-size: 100% calc(1.5rem + 1px), 100% calc(100% - 1.5rem), 10px 100%;
+  mask-size: 100% calc(1.5rem + 1px), 100% calc(100% - 1.5rem), 10px 100%;
+}
+
 html[data-desktop] .desktop-drag { -webkit-app-region: drag; }
 html[data-desktop] .desktop-drag :is(button, input, a, [role="button"]) { -webkit-app-region: no-drag; }
 
@@ -218,6 +245,17 @@ html[data-reordering] [data-row-actions] { opacity: 0 !important; pointer-events
 .chat-text li { padding-block: 0; }
 .chat-text li + li,
 .chat-text li > :is(ul, ol) { margin-top: 4px; }
+
+.chat-text :is(pre, code, table, .katex, [data-streamdown="mermaid"]) [data-sd-animate],
+.chat-text table [data-sd-animate-marker]::marker,
+.chat-text :not(span)[data-sd-animate],
+.chat-text-no-fade [data-sd-animate],
+.chat-text-no-fade [data-sd-animate-marker]::marker { animation: none; }
+
+@media (prefers-reduced-motion: reduce) {
+  .chat-text [data-sd-animate],
+  .chat-text [data-sd-animate-marker]::marker { animation: none; }
+}
 
 /* A code block in a reply is one box: the library's frame and language bar go (see markdown-blocks.tsx). */
 [data-streamdown="code-frame"] [data-streamdown="code-block"] { margin: 0; padding: 0; gap: 0; border: 0; background: transparent; }

@@ -9,6 +9,7 @@ import {
   ChainOfThoughtStep,
 } from "@/components/ai-elements/chain-of-thought";
 import { DiffView } from "./diff-view";
+import { streamdownTextFade } from "@/components/ai-elements/markdown-plugins";
 import { MessageResponse } from "@/components/ai-elements/message";
 import { usePacedText } from "@/components/ai-elements/paced-text";
 import { Reasoning, ReasoningContent, ReasoningTrigger, useReasoning } from "@/components/ai-elements/reasoning";
@@ -301,7 +302,7 @@ function FileChips({ files, max = 6 }: { files: string[]; max?: number }) {
  * The agent's reasoning before a step: open while it streams, then "Thought for 4s". A finished thought
  * stays open until the whole trace ends, also when the row is drawn again mid-trace.
  */
-function ReasoningStepRow({ step, state, now }: { step: CotStep; state: TraceState; now: number }) {
+function ReasoningStepRow({ step, state, now, immediate, initiallyCaughtUp }: { step: CotStep; state: TraceState; now: number; immediate: boolean; initiallyCaughtUp: boolean }) {
   const live = step.status === "active" && state === "running";
   const took = visibleElapsed(stepElapsed(step, live ? now : undefined));
   return (
@@ -316,7 +317,13 @@ function ReasoningStepRow({ step, state, now }: { step: CotStep; state: TraceSta
           <ChevronRightIcon className="size-3.5 shrink-0 text-muted-foreground group-data-[panel-open]/trigger:rotate-90" />
         </ReasoningTrigger>
         {step.note && <div className="pt-0.5 pl-[27px] text-[12px] leading-[1.35] text-amber-500/90">{step.note}</div>}
-        <ReasoningContent className="mt-1 pb-1 pl-[27px] text-[12.5px] leading-[1.45]">{step.reasoning ?? ""}</ReasoningContent>
+        <PacedThought
+          className="mt-1 pb-1 pl-[27px] text-[12.5px] leading-[1.45]"
+          immediate={immediate}
+          initiallyCaughtUp={initiallyCaughtUp}
+          live={live}
+          text={step.reasoning ?? ""}
+        />
       </Reasoning>
     </li>
   );
@@ -364,8 +371,10 @@ function StepDetail({ note, detail }: { note: string; detail: string }) {
   );
 }
 
-function AgentStepRow({ step, state, now }: { step: CotStep; state: TraceState; now: number }) {
-  if (step.kind === "reasoning") return <ReasoningStepRow now={now} state={state} step={step} />;
+function AgentStepRow({ step, state, now, immediate, initiallyCaughtUp }: { step: CotStep; state: TraceState; now: number; immediate: boolean; initiallyCaughtUp: boolean }) {
+  if (step.kind === "reasoning") {
+    return <ReasoningStepRow immediate={immediate} initiallyCaughtUp={initiallyCaughtUp} now={now} state={state} step={step} />;
+  }
   const Icon = cotIcons[step.kind];
   const live = step.status === "active" && state === "running";
   const cutOff = step.status === "active" && state === "stopped";
@@ -409,12 +418,12 @@ interface TraceCards {
   decision: (toolCallId: string) => boolean;
 }
 
-function AgentSteps({ data, streaming, asking, cards }: { data: CotData; streaming: boolean; asking: boolean; cards?: TraceCards }) {
+function AgentSteps({ data, streaming, asking, cards, immediate }: { data: CotData; streaming: boolean; asking: boolean; cards?: TraceCards; immediate: boolean }) {
   const state = traceState(data, streaming, asking);
   const running = state === "running";
-  const [toggled, setToggled] = useState<boolean | null>(null);
+  const [toggled, setToggled] = useState<{ open: boolean; activeStepId?: string }>();
   // Open while it works and while a command in it waits for approval, so the buttons are in sight.
-  const open = toggled ?? (running || state === "waiting");
+  const open = toggled?.open ?? (running || state === "waiting");
   const now = useNow(running);
   // Until the first step, the status line under the reply says what is happening.
   if (data.steps.length === 0) return null;
@@ -437,7 +446,7 @@ function AgentSteps({ data, streaming, asking, cards }: { data: CotData; streami
       <button
         aria-expanded={open}
         className="flex h-7 w-full items-center gap-2 rounded-[6px] px-1 text-left hover:bg-muted/50"
-        onClick={() => setToggled(!open)}
+        onClick={() => setToggled({ open: !open, activeStepId: open ? undefined : active?.id })}
         type="button"
       >
         <ListTreeIcon className="size-[15px] shrink-0 text-muted-foreground" />
@@ -454,7 +463,7 @@ function AgentSteps({ data, streaming, asking, cards }: { data: CotData; streami
                 {card}
               </li>
             ) : (
-              <AgentStepRow key={step.id} now={now} state={state} step={step} />
+              <AgentStepRow immediate={immediate} initiallyCaughtUp={toggled?.activeStepId === step.id} key={step.id} now={now} state={state} step={step} />
             );
           })}
         </ol>
@@ -1224,18 +1233,18 @@ const linkCitations = (text: string, sources: Extract<Part, { type: "source-url"
       });
 
 /** The reply's text as it streams, at a steady pace (paced-text). */
-function PacedResponse({ text, live, sources }: { text: string; live: boolean; sources: Extract<Part, { type: "source-url" }>[] }) {
-  const shown = usePacedText(text, live);
+function PacedResponse({ text, live, immediate, sources }: { text: string; live: boolean; immediate: boolean; sources: Extract<Part, { type: "source-url" }>[] }) {
+  const { shown, isAnimating, fade } = usePacedText(text, live, { immediate });
   return (
-    <MessageResponse className="py-2" isAnimating={live || shown.length < text.length}>
+    <MessageResponse animated={fade && streamdownTextFade} className="py-2" isAnimating={isAnimating}>
       {linkCitations(shown, sources)}
     </MessageResponse>
   );
 }
 
-function PacedThought({ text, live }: { text: string; live: boolean }) {
-  const shown = usePacedText(text, live);
-  return <ReasoningContent className="mt-1 pb-2 pl-[27px] text-[13px] leading-[1.4]">{shown}</ReasoningContent>;
+function PacedThought({ text, live, immediate, className, initiallyCaughtUp }: { text: string; live: boolean; immediate: boolean; className: string; initiallyCaughtUp?: boolean }) {
+  const { shown, isAnimating, fade } = usePacedText(text, live, { immediate, initiallyCaughtUp });
+  return <ReasoningContent className={className} fade={fade} isAnimating={isAnimating}>{shown}</ReasoningContent>;
 }
 
 export function MessageParts({ message, streaming }: { message: AppUIMessage; streaming: boolean }) {
@@ -1259,6 +1268,7 @@ export function MessageParts({ message, streaming }: { message: AppUIMessage; st
   const statusLine = status && <TurnStatus label={status} since={message.metadata?.createdAt} />;
   const expired = !streaming && approvalExpired(message);
   const interruption = interruptionOf(message, streaming);
+  const immediate = interruption !== undefined;
   const notice = interruption && <InterruptedNotice interruption={interruption} message={message} />;
   // Commands the agent's trace names by their tool call: each card is drawn at its step instead of after the trace.
   const toolParts = new Map(parts.filter(isToolPart).map((part) => [part.toolCallId, part] as const));
@@ -1301,7 +1311,13 @@ export function MessageParts({ message, streaming }: { message: AppUIMessage; st
         switch (part.type) {
           case "text":
             return (
-              <PacedResponse key={key} live={streaming && i === lastIndex} sources={sources} text={part.text} />
+              <PacedResponse
+                immediate={immediate}
+                key={key}
+                live={streaming && (part.state === "streaming" || (part.state === undefined && i === lastIndex))}
+                sources={sources}
+                text={part.text}
+              />
             );
           case "reasoning":
             return (
@@ -1313,14 +1329,19 @@ export function MessageParts({ message, streaming }: { message: AppUIMessage; st
                   </span>
                   <ChevronRightIcon className="size-3.5 shrink-0 text-muted-foreground group-data-[panel-open]/trigger:rotate-90" />
                 </ReasoningTrigger>
-                <PacedThought live={streaming && part.state === "streaming"} text={part.text} />
+                <PacedThought
+                  className="mt-1 pb-2 pl-[27px] text-[13px] leading-[1.4]"
+                  immediate={immediate}
+                  live={streaming && part.state === "streaming"}
+                  text={part.text}
+                />
               </Reasoning>
             );
           case "source-url":
             return i === firstSource ? <SourcesBlock key={key} sources={sources} /> : null;
           case "data-cot":
             return part.data.agent ? (
-              <AgentSteps asking={asking} cards={traceCards} data={part.data} key={key} streaming={streaming} />
+              <AgentSteps asking={asking} cards={traceCards} data={part.data} immediate={immediate} key={key} streaming={streaming} />
             ) : (
               <CotBlock data={part.data} key={key} streaming={streaming} />
             );

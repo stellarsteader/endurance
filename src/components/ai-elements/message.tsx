@@ -320,8 +320,6 @@ export const MessageBranchPage = ({
 
 export type MessageResponseProps = ComponentProps<typeof Streamdown>;
 
-
-
 export const MessageResponse = memo(
   ({ className, children, ...props }: MessageResponseProps) => (
     <Streamdown
@@ -336,10 +334,7 @@ export const MessageResponse = memo(
     >
       {typeof children === "string" ? mathText(children) : children}
     </Streamdown>
-  ),
-  (prevProps, nextProps) =>
-    prevProps.children === nextProps.children &&
-    nextProps.isAnimating === prevProps.isAnimating
+  )
 );
 
 MessageResponse.displayName = "MessageResponse";

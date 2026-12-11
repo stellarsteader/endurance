@@ -17,12 +17,13 @@ import {
   useEffect,
   useMemo,
   useRef,
+  useState,
 } from "react";
 import { Streamdown } from "streamdown";
 
 import { Shimmer } from "./shimmer";
 import { markdownComponents } from "./markdown-blocks";
-import { streamdownPlugins } from "./markdown-plugins";
+import { streamdownPlugins, streamdownTextFade } from "./markdown-plugins";
 import { mathText } from "@/lib/math-text";
 
 interface ReasoningContextValue {
@@ -183,10 +184,29 @@ export type ReasoningContentProps = ComponentProps<
   typeof CollapsibleContent
 > & {
   children: string;
+  fade?: boolean;
+  isAnimating?: boolean;
 };
 
+function ThoughtMarkdown({ text, fade, isAnimating }: { text: string; fade: boolean; isAnimating: boolean }) {
+  // Opening a disclosure shows the existing text immediately. Streamdown can fade subsequent words.
+  const [openedText] = useState(text);
+  return (
+    <Streamdown
+      animated={fade && streamdownTextFade}
+      className={cn("chat-text", text === openedText && "chat-text-no-fade")}
+      components={markdownComponents}
+      controls={false}
+      isAnimating={isAnimating}
+      plugins={streamdownPlugins}
+    >
+      {mathText(text)}
+    </Streamdown>
+  );
+}
+
 export const ReasoningContent = memo(
-  ({ className, children, ...props }: ReasoningContentProps) => (
+  ({ className, children, fade = false, isAnimating = false, ...props }: ReasoningContentProps) => (
     <CollapsibleContent
       className={cn(
         // Opens and closes at once, without a slide or fade (DESIGN.md: disclosures in the chat).
@@ -197,9 +217,7 @@ export const ReasoningContent = memo(
       data-thought=""
       {...props}
     >
-      <Streamdown className="chat-text" components={markdownComponents} controls={false} plugins={streamdownPlugins}>
-        {mathText(children)}
-      </Streamdown>
+      <ThoughtMarkdown fade={fade} isAnimating={isAnimating} text={children} />
     </CollapsibleContent>
   )
 );
