@@ -114,6 +114,7 @@ export function useVoiceRecording({
   const [levels, setLevels] = useState<number[]>([]);
   const session = useRef<RecordingSession | null>(null);
   const starting = useRef(false);
+  const startVersion = useRef(0);
   // The text and callbacks as of the last render: a transcription finishes long after it was started.
   const latest = useRef({ getText, setText, onError });
   useLayoutEffect(() => {
@@ -127,6 +128,7 @@ export function useVoiceRecording({
   }, []);
 
   const cancel = useCallback(() => {
+    startVersion.current++;
     const s = session.current;
     if (!s) return;
     s.cancelled = true;
@@ -196,6 +198,7 @@ export function useVoiceRecording({
       return;
     }
     starting.current = true;
+    const version = startVersion.current;
     const status = (): Promise<MicrophoneStatus> => window.enduranceVoice?.microphoneStatus().catch(() => "unknown") ?? Promise.resolve("unknown");
     const fail = (error: unknown, permission: MicrophoneStatus) => {
       const name = error && typeof error === "object" && "name" in error ? String(error.name) : "";
@@ -208,11 +211,16 @@ export function useVoiceRecording({
     let analyser: AnalyserNode;
     try {
       const permission = await status();
+      if (version !== startVersion.current) return;
       if (permission === "denied" || permission === "restricted") {
         fail(undefined, permission);
         return;
       }
       stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (version !== startVersion.current) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
       context = new AudioContext();
       analyser = context.createAnalyser();
       analyser.fftSize = 1024;
@@ -222,7 +230,8 @@ export function useVoiceRecording({
     } catch (error) {
       stream?.getTracks().forEach((track) => track.stop());
       await context?.close().catch(() => {});
-      fail(error, await status());
+      const permission = await status();
+      if (version === startVersion.current) fail(error, permission);
       return;
     } finally {
       starting.current = false;

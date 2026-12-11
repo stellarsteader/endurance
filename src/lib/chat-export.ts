@@ -1,13 +1,13 @@
 /**
  * A whole chat written out as a file the person keeps. Built here, saved by the main process
  * (electron/export-ipc), which only checks and writes. The file is a plaintext copy outside the vault.
- * - Markdown: what the person and the model wrote, in order. Thoughts, tool calls and the app's own notes are left
- *   out; attached files appear by name only.
+ * - Markdown: chat text and inline question records in order. Attachments appear by name.
  * - JSON: the messages as stored, without file contents and without `attachment:` names, which mean nothing
  *   outside the vault.
  * Pure, so it is tested without the app.
  */
 import { ATTACHMENT_URL } from "./attachments";
+import { isQuestionPart, questionAnswerText, questionInTrace, questionRecord } from "./questions";
 import type { AppUIMessage } from "./types";
 
 export type ChatExportFormat = "markdown" | "json";
@@ -46,6 +46,10 @@ export function chatMarkdown(title: string, messages: readonly AppUIMessage[], o
     const body = message.parts.flatMap((part) => {
       if (part.type === "text") return part.text.trim() ? [part.text.replace(DATA_IN_TEXT, "[data omitted]").trim()] : [];
       if (part.type === "file") return [fileLine(part)];
+      if (isQuestionPart(part) && !questionInTrace(message.parts, part.toolCallId)) {
+        return questionRecord(part).map(({ question, answer }) =>
+          [question, questionAnswerText(answer)].filter(Boolean).join("\n\n").replace(DATA_IN_TEXT, "[data omitted]"));
+      }
       return [];
     });
     if (!body.length) return [];

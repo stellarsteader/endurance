@@ -83,7 +83,7 @@ export function FindBar() {
     const all: Range[] = [];
     const target = matches[shown];
     for (const message of content.querySelectorAll("[data-message-id]")) {
-      const ranges = rangesIn(message, pattern);
+      const ranges = [...message.querySelectorAll(".find-message-text, [data-find-text]")].flatMap((part) => rangesIn(part, pattern));
       all.push(...ranges);
       if (target && message.getAttribute("data-message-id") === target.messageId) currentRange.current = ranges[Math.min(target.occurrence, ranges.length - 1)];
     }

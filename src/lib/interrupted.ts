@@ -6,6 +6,7 @@ import { isApprovalPart } from "./approval-checkpoint";
 import { abilitiesOf } from "../model-server/abilities";
 import type { RuntimeId } from "./models";
 import { isToolPart, toolNameOf } from "./derive";
+import { isQuestionPart } from "./questions";
 import { stepTitle } from "./trace";
 import type { AppUIMessage, ShellOutput } from "./types";
 
@@ -82,6 +83,13 @@ export function waitingQuestion(messages: AppUIMessage[]) {
   for (const part of last.parts)
     if (isToolPart(part) && toolNameOf(part) === "user_question" && part.state === "approval-requested" && "approval" in part && part.approval) return part.approval.id;
   return undefined;
+}
+
+export function waitingQuestionTurn(message: AppUIMessage, streaming: boolean) {
+  if (waitingQuestion([message])) return true;
+  if (message.metadata?.interrupted && !streaming) return false;
+  return message.parts.some((part) =>
+    isQuestionPart(part) && (part.state === "approval-responded" || (streaming && part.state === "input-available")));
 }
 
 /** Parts a reply that was only writing can hold; anything else means it used tools or the agent. */

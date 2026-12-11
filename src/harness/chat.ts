@@ -25,6 +25,7 @@ import { attachmentId, documentFormat, imageFormat, SENT_IMAGE_FORMATS } from ".
 import { describeFailure } from "./failure";
 import { chatWaits, runAs } from "./limit";
 import type { AppUIMessage, Approval, ChatSettings, Usage } from "../lib/types";
+import { isQuestionPart, questionInTrace } from "../lib/questions";
 import type { CompactResult } from "../lib/desktop";
 import { estimateText } from "../lib/token-estimate";
 import { fitInstructions } from "./instructions";
@@ -36,7 +37,7 @@ import type { ThinkingSwitchChoice } from "../lib/thinking-switch";
 import type { SamplingSets } from "../lib/sampling";
 import type { CompactionSettings, ModelCompactionPreferences } from "../lib/compaction-settings";
 import { runtimeName, type RuntimeConnection, type RuntimeId, type ServerLocation } from "../lib/models";
-import { addTodoNote, noteChars, replyNote, todoDismissalNote } from "./earlier";
+import { addTodoNote, inlineQuestionHistory, noteChars, replyNote, todoDismissalNote } from "./earlier";
 import { formatTodos, todoState } from "../lib/todos";
 import { recordTodoActivity } from "./todo-activity";
 import { APP_NOTE_GUIDE, appNote, builtPart, isBuilt, quoteTags } from "./app-note";
@@ -310,6 +311,7 @@ export function imageNote(body: Pick<ChatRequest, "messages" | "visionSupported"
 
 export function toMessages(input: AppUIMessage[], options: { vision?: boolean; window?: number } = {}) {
   const last = input.findLastIndex((message) => message.role === "user");
+  const chars = noteChars(options.window);
   return input.map((message, index) => {
     const images = message.parts.filter(isImage);
     // The images that go as image input, in order, for the line that lists them.
@@ -317,6 +319,10 @@ export function toMessages(input: AppUIMessage[], options: { vision?: boolean; w
     const content: ContentPart[] = message.parts.flatMap((part): ContentPart[] => {
       // What the person, a file or a page wrote cannot pass for the app's notes; what the app built keeps them.
       if (part.type === "text") return [{ type: "text", text: isBuilt(part) ? part.text : quoteTags(part.text) }];
+      if (isQuestionPart(part) && !questionInTrace(message.parts, part.toolCallId)) {
+        const note = inlineQuestionHistory(part, chars);
+        return note ? [{ type: "text", text: appNote(quoteTags(note)) }] : [];
+      }
       // An attached document is read into text before the conversation is built (./attachments); here it is only checked.
       if (part.type === "file" && attachmentId(part.url)) {
         if (!documentFormat(part.mediaType, part.filename)) throw new Error(`${part.filename ?? "The attachment"} can't be read. Attach PDF, Word, Excel, CSV or text files.`);
@@ -353,7 +359,7 @@ export function toMessages(input: AppUIMessage[], options: { vision?: boolean; w
     }
     if (message.role === "user" && typeof message.metadata?.note === "string") content.push({ type: "text", text: appNote(message.metadata.note) });
     // A reply's tool calls are not sent; what they did goes first in the message after it (./earlier).
-    const previous = message.role === "user" && index > 0 && input[index - 1].role === "assistant" ? replyNote(input[index - 1], noteChars(options.window)) : undefined;
+    const previous = message.role === "user" && index > 0 && input[index - 1].role === "assistant" ? replyNote(input[index - 1], chars) : undefined;
     if (previous) content.unshift({ type: "text", text: previous });
     return Message.make({ id: message.id, role: message.role, content });
   });

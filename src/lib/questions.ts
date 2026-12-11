@@ -1,4 +1,5 @@
 import type { FileUIPart } from "ai";
+import type { AppUIMessage } from "./types";
 
 export const QUESTIONS_PER_CALL = 4;
 export const QUESTION_OPTIONS = 4;
@@ -86,4 +87,43 @@ export function questionAnswers(set: QuestionSet, approved: boolean, reason?: st
     const result = { labels: question.multiple ? labels : labels.slice(0, 1), text: text(answer.text).slice(0, QUESTION_ANSWER_LENGTH), files };
     return hasQuestionAnswer(result) ? result : null;
   });
+}
+
+type Part = AppUIMessage["parts"][number];
+export type QuestionPart = Extract<Part, { type: "dynamic-tool" }> & { toolName: "user_question" };
+
+export const isQuestionPart = (part: Part): part is QuestionPart =>
+  part.type === "dynamic-tool" && part.toolName === "user_question";
+
+export const questionInTrace = (parts: readonly Part[], toolCallId: string) =>
+  parts.some((part) => part.type === "data-cot" && part.data.agent && part.data.steps.some((step) => step.card === toolCallId));
+
+export function questionRecord(part: QuestionPart) {
+  const set = questionSet(part.input);
+  const output = part.state === "output-available" ? part.output as { answer?: string; answers?: unknown; skipped?: boolean } | undefined : undefined;
+  const approval = part.approval;
+  const legacyAnswer = typeof output?.answer === "string" ? output.answer : undefined;
+  const approved = !output?.skipped && (legacyAnswer !== undefined || Array.isArray(output?.answers) || approval?.approved === true);
+  const answers = questionAnswers(set, approved, legacyAnswer ?? approval?.reason, output?.answers);
+  const stopped = approval?.approved === false && approval.reason === "Stopped";
+  const resolved = !stopped && (part.state === "output-available" || part.state === "output-denied" || part.state === "approval-responded");
+  return set.questions.map(({ question }, index) => ({ question, answer: answers[index] ?? (resolved ? null : undefined) }));
+}
+
+export function questionAnswerText(answer: QuestionAnswer | null | undefined) {
+  if (answer == null) return answer === null ? "Skipped" : "";
+  return [answer.labels.join(", "), answer.text, ...answer.files.map((file) => file.filename ?? "Attachment")].filter(Boolean).join(", ");
+}
+
+type ShortcutEvent = Pick<KeyboardEvent, "key" | "code" | "altKey" | "ctrlKey" | "metaKey" | "shiftKey" | "isComposing" | "keyCode">;
+
+export function questionShortcutIndex(event: ShortcutEvent, inAnswer: boolean, mac: boolean) {
+  if (event.isComposing || event.keyCode === 229 || event.metaKey || event.shiftKey) return;
+  if (!inAnswer) return !event.altKey && !event.ctrlKey && /^[1-9]$/.test(event.key) ? Number(event.key) - 1 : undefined;
+  const option = event.altKey && !event.ctrlKey;
+  const control = mac && event.ctrlKey && !event.altKey;
+  if (!option && !control) return;
+  if (option && mac && /^[!-/:-~]$/.test(event.key)) return;
+  const digit = /^Digit([1-9])$/.exec(event.code)?.[1];
+  return digit ? Number(digit) - 1 : undefined;
 }

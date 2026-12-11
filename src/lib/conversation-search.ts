@@ -1,9 +1,8 @@
 /**
- * Find in the open chat (⌘F): where a phrase occurs in what the person and the model wrote. Only the text of
- * messages is searched, as the chat shows it (lib/derive messageText); thoughts, tool calls and their results are
- * not. Case is ignored. Pure, so the find bar (components/app/find-bar) only shows and jumps.
+ * Find in the open chat (⌘F): where a phrase occurs in message text and inline question records. Case is ignored.
  */
-import { messageText } from "./derive";
+import { isQuestionPart, questionAnswerText, questionInTrace, questionRecord } from "./questions";
+import { approvalExpired } from "./interrupted";
 import type { AppUIMessage } from "./types";
 
 export interface FindMatch {
@@ -30,7 +29,15 @@ export function findInConversation(messages: AppUIMessage[], query: string): Fin
   for (const message of messages) {
     if (message.role !== "user" && message.role !== "assistant") continue;
     let occurrence = 0;
-    for (const found of messageText(message).matchAll(pattern)) {
+    const text = message.parts.flatMap((part) => {
+      if (part.type === "text") return [part.text];
+      if (isQuestionPart(part) && !questionInTrace(message.parts, part.toolCallId)) {
+        if (part.state === "input-available" || (part.state === "approval-requested" && !approvalExpired(message))) return [];
+        return questionRecord(part).flatMap(({ question, answer }) => [question, questionAnswerText(answer)].filter(Boolean));
+      }
+      return [];
+    }).join("\n");
+    for (const found of text.matchAll(pattern)) {
       matches.push({ messageId: message.id, occurrence: occurrence++, start: found.index, end: found.index + found[0].length });
     }
   }

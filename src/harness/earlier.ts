@@ -1,4 +1,4 @@
-import { questionAnswers, questionSet } from "../lib/questions";
+import { isQuestionPart, questionInTrace, questionRecord, type QuestionPart } from "../lib/questions";
 /**
  * What earlier replies did, read back from the parts the chat keeps. The conversation sent to the model holds each
  * reply's text only, not its tool calls and results, so without this a model would not know on the next message
@@ -48,6 +48,21 @@ function fitList(items: string[], room: number, separator: string) {
 const HEADER = "What your previous reply did:";
 const record = (value: unknown): Record<string, unknown> => (value && typeof value === "object" ? (value as Record<string, unknown>) : {});
 const clip = (text: string, length: number) => (text.length > length ? `${text.slice(0, length)}…` : text);
+
+function questionHistoryLines(part: QuestionPart) {
+  if (part.state !== "output-available") return [];
+  const output = record(part.output);
+  if (!("answer" in output || Array.isArray(output.answers) || output.skipped)) return [];
+  return questionRecord(part).map(({ question, answer }) => {
+    const given = answer ? [...answer.labels, answer.text, ...answer.files.map((file) => `Attached ${file.filename ?? "a file"}`)].filter(Boolean).join("\n") : "";
+    return `${clip(question, 300)} — ${given ? `they answered: ${clip(given, 600)}` : "they skipped it"}`;
+  });
+}
+
+export function inlineQuestionHistory(part: QuestionPart, chars: number) {
+  const lines = questionHistoryLines(part);
+  return lines.length ? `Asked the user: ${fitList(lines, chars - 16, "; ")}` : undefined;
+}
 
 /** A plan as text, for what a summary or a note puts back. */
 export const planText = (plan: PlanContent) =>
@@ -116,15 +131,8 @@ export function replyNote(reply: AppUIMessage, chars = noteChars(undefined)): st
       const end = output.timedOut ? "timed out" : typeof output.exitCode === "number" ? `exit code ${output.exitCode}` : "stopped";
       commands.push(`\`${clip(input.command.replace(/\s+/g, " "), 160)}\` (${end})`);
     }
-    if (part.toolName === "user_question" && ("answer" in output || Array.isArray(output.answers) || output.skipped)) {
-      const set = questionSet(part.input);
-      const supplied = typeof output.answer === "string" ? output.answer : part.approval?.reason;
-      const answers = questionAnswers(set, !output.skipped, supplied, output.answers);
-      set.questions.forEach(({ question }, index) => {
-        const answer = answers[index];
-        const given = answer ? [...answer.labels, answer.text, ...answer.files.map((file) => `Attached ${file.filename ?? "a file"}`)].filter(Boolean).join("\n") : "";
-        questions.push(`${clip(question, 300)} — ${given ? `they answered: ${clip(given, 600)}` : "they skipped it"}`);
-      });
+    if (isQuestionPart(part) && questionInTrace(reply.parts, part.toolCallId)) {
+      questions.push(...questionHistoryLines(part));
     }
     const proposal = approvedPlan(part);
     if (proposal) plan = planText(proposal);

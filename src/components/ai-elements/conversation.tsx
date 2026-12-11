@@ -42,7 +42,7 @@ export const ConversationContent = ({
  * set straight on the element as the content resizes, before the frame is drawn, so following and shrinking never
  * pull against each other. Messages the person sent are marked data-user-message.
  */
-export const ConversationSpacer = () => {
+export const ConversationSpacer = ({ suspended = false }: { suspended?: boolean }) => {
   const { scrollRef, contentRef } = useStickToBottomContext();
   const spacer = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
@@ -50,6 +50,10 @@ export const ConversationSpacer = () => {
     const content = contentRef.current;
     const own = spacer.current;
     if (!scroll || !content || !own) return;
+    if (suspended) {
+      own.style.height = "0px";
+      return;
+    }
     const fit = () => {
       const sent = content.querySelectorAll<HTMLElement>("[data-user-message]");
       const last = sent[sent.length - 1];
@@ -67,9 +71,9 @@ export const ConversationSpacer = () => {
     observer.observe(content);
     fit();
     return () => observer.disconnect();
-  }, [scrollRef, contentRef]);
+  }, [scrollRef, contentRef, suspended]);
   // The negative margin takes back the content's gap, so an empty spacer adds nothing.
-  return <div aria-hidden className="pointer-events-none -mt-6 shrink-0" ref={spacer} />;
+  return <div aria-hidden className={cn("pointer-events-none -mt-6 shrink-0", suspended && "hidden")} ref={spacer} />;
 };
 
 export type ConversationEmptyStateProps = ComponentProps<"div"> & {

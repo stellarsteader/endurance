@@ -1,5 +1,6 @@
 import { MAC_FOLDER_DENIED } from "../lib/os-permissions";
 import { questionAnswers, questionSet, QUESTIONS_PER_CALL, type QuestionAnswer, type QuestionSet } from "../lib/questions";
+import { agentTracePart } from "../lib/trace";
 import { mergeShellRecords, shellArgs, shellStatus, type ShellJournal, type ShellRecord } from "../lib/shell-session";
 import type { ShellOutput } from "../lib/types";
 import { memoryShellJournal, shellSessions, SHELL_UPDATE_MS, SHOWN_OUTPUT, type ShellRead, type ShellSessions } from "./shell-sessions";
@@ -2161,7 +2162,8 @@ export async function agentResponse(request: Request, dismissedTodos?: string[],
       runAs({ chat: chatId, kind: "chat", entered: releaseChildren, ...chatWaits((part) => writer.write(part)) }, async () => {
       liveTodoDismissals.set(chatId, liveDismissals);
       const savedReply = resumed ? raw.messages.at(-1) : undefined;
-      const started = savedReply?.metadata?.createdAt ?? Date.now();
+      const segmentStarted = Date.now();
+      const started = savedReply?.metadata?.createdAt ?? segmentStarted;
       // A resumed run continues the assistant message that asked for approval.
       writer.write({ type: "start", messageMetadata: { model: raw.model, createdAt: started }, messageId });
       if (response && unusable) {
@@ -2186,8 +2188,11 @@ export async function agentResponse(request: Request, dismissedTodos?: string[],
       const dismissal = todoDismissalNote(earlier.dismissals);
       const initialTodos = () => earlier.todos && !liveDismissals.has(earlier.todos.listId) ? earlier.todos : undefined;
       abilities.todos = Boolean(initialTodos());
+      const savedTrace = savedReply && agentTracePart(savedReply.parts);
+      const afterQuestion = resumed?.kind === "user_question";
+      const traceId = afterQuestion ? `agent-cot:${resumed.toolCallId}` : savedTrace?.id ?? "agent-cot";
       {
-        const cot: CotData = savedReply?.parts.findLast((part) => part.type === "data-cot")?.data ?? { agent: true, startedAt: started, steps: [] };
+        const cot: CotData = !afterQuestion && savedTrace ? structuredClone(savedTrace.data) : { agent: true, startedAt: afterQuestion ? segmentStarted : started, steps: [] };
         if (!resumed) for (const skill of named)
           cot.steps.push({ id: `skill-${skill.name}`, kind: "skill", label: `Using ${skill.name}`, doneLabel: `Used ${skill.name}`, status: "complete" });
         const outline = abilities.files ? await chatOutline(chatId, workspace, body.messages, body.contextWindow) : undefined;
@@ -2353,8 +2358,18 @@ export async function agentResponse(request: Request, dismissedTodos?: string[],
       workspace.useReads(run.reads);
       abilities.documents = run.documents.length > 0;
       const { cot, usage } = run;
-      // Every change goes out as a full snapshot under one ID; the renderer words it from the phase and step times.
-      const publish = () => writer.write({ type: "data-cot", id: "agent-cot", data: { ...cot, steps: cot.steps.map((step) => ({ ...step })) } });
+      const publish = () => writer.write({ type: "data-cot", id: traceId, data: { ...cot, steps: cot.steps.map((step) => ({ ...step })) } });
+      const finishTrace = () => {
+        if (!cot.steps.length) return;
+        cot.finishedAt = Date.now();
+        publish();
+      };
+      // A legacy pending question belongs to the saved trace. End that segment before resuming it in a new one.
+      if (afterQuestion && savedTrace?.id && !savedTrace.data.finishedAt) {
+        const finishedAt = Math.min(segmentStarted, started + (savedReply?.metadata?.durationMs ?? 0));
+        writer.write({ ...savedTrace, data: { ...savedTrace.data, finishedAt } });
+      }
+      if (!savedTrace && cot.steps.length) publish();
       const enter = (phase: CotPhase) => {
         if (cot.phase === phase) return;
         cot.phase = phase;
@@ -2369,12 +2384,19 @@ export async function agentResponse(request: Request, dismissedTodos?: string[],
        * A summary made during the run, or the to-do list where it was first written, as a step of the trace: drawn
        * after the trace, they sat below steps that came after them. The list is drawn once and shows its latest state.
        */
+      const savedTraces = savedReply?.parts.filter((part) => part.type === "data-cot") ?? [];
+      const cardsOf = (parts: typeof savedTraces) => parts.flatMap((part) => part.data.steps.flatMap(({ card }) => card ?? []));
+      const placedCards = new Set(cardsOf(savedTraces));
+      const earlierCards = new Set(cardsOf(savedTraces.filter((part) => part.id !== traceId)));
       const placeData = (type: "data-todos" | "data-compaction" | "data-subagent" | "data-child-results", id: string) => {
         const card = `${type}:${id}`;
-        if (cot.steps.some((step) => step.card === card)) return;
+        const update = type === "data-todos" && earlierCards.has(card);
+        const stepId = update ? `todo-update:${id}` : `step-${cot.steps.length}`;
+        if (update ? cot.steps.some((step) => step.id === stepId) : placedCards.has(card)) return;
+        placedCards.add(card);
         const at = Date.now();
-        const label = { "data-todos": "To-dos", "data-compaction": "Summarized earlier turns", "data-subagent": "Subagent started", "data-child-results": "Subagent results" }[type];
-        cot.steps.push({ id: `step-${cot.steps.length}`, kind: "think", label, doneLabel: label, status: "complete", startedAt: at, finishedAt: at, card });
+        const label = update ? "Updated to-dos" : { "data-todos": "To-dos", "data-compaction": "Summarized earlier turns", "data-subagent": "Subagent started", "data-child-results": "Subagent results" }[type];
+        cot.steps.push({ id: stepId, kind: "think", label, doneLabel: label, status: "complete", startedAt: at, finishedAt: at, ...(update ? {} : { card }) });
         publish();
       };
       const writeTodos = (input: unknown, plan?: PlanReference): Outcome => {
@@ -2677,17 +2699,15 @@ export async function agentResponse(request: Request, dismissedTodos?: string[],
           const plan = kind === "plan_approval" ? proposeRevision(planOf(args), run.proposedPlan) : undefined;
           const purpose = call.name === "delegate_task" ? "Let subagents search and read the web" : isTool(call.name) ? wording(call.name, args).active : call.name;
           closeText();
+          if (kind === "user_question") finishTrace();
           writer.write({ type: "tool-input-available", toolCallId, toolName: kind, input: plan ?? request?.input ?? { purpose, query: args.query, url: args.url }, dynamic: true });
-          // Every card that asks sits where it asked in the trace, so what the run does after the answer comes below
-          // it, in the order it happened; a command's card later shows its output there too.
-          if (kind === "run_shell") view.card?.(toolCallId, wording("run_shell", args).done);
-          else if (kind === "shell_input") view.card?.(toolCallId, "Send input");
-          else if (kind === "plan_approval") view.card?.(toolCallId, "Plan", "think");
-          else if (kind === "user_question") view.card?.(toolCallId, wording("ask_user", args).done, "think");
-          else view.card?.(toolCallId, purpose, "web");
-          // After the card, which marks the trace as acting: the pause has to be the last phase sent, or the
-          // paused trace reads as stopped, folds, and unfolds with its finished thoughts closed.
-          enter("waiting");
+          if (kind !== "user_question") {
+            if (kind === "run_shell") view.card?.(toolCallId, wording("run_shell", args).done);
+            else if (kind === "shell_input") view.card?.(toolCallId, "Send input");
+            else if (kind === "plan_approval") view.card?.(toolCallId, "Plan", "think");
+            else view.card?.(toolCallId, purpose, "web");
+            enter("waiting");
+          }
           const approvalId = plan ? planApprovalId(plan) : `approval-${crypto.randomUUID()}`;
           const root = firstAccessibleRoot(workspace.policy);
           nextApproval = {
@@ -2748,9 +2768,8 @@ export async function agentResponse(request: Request, dismissedTodos?: string[],
         const { planId, revision } = completedPlan;
         writer.write({ type: "data-plan-completed", id: planKey(completedPlan), data: { planId, revision } });
       }
-      cot.finishedAt = Date.now();
       cot.phase = "answering";
-      if (cot.steps.length) publish();
+      finishTrace();
       // Where the meter warns that older turns will be summarized, as the next request will plan it.
       const compaction = await nextCompactionPlan(body, !run.thinkingOff && !thinkingOff(body) && Boolean(body.reasoningSupported));
       if (compaction.reserve !== undefined) usage.reserve = compaction.reserve;

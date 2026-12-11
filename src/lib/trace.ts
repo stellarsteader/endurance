@@ -4,6 +4,7 @@
  * The worker reports what happened and when; the wording of states, phases and summaries lives here.
  */
 import type { AppUIMessage, CotData, CotKind, CotPhase, CotStep } from "./types";
+import { isQuestionPart } from "./questions";
 
 type Part = AppUIMessage["parts"][number];
 
@@ -142,8 +143,8 @@ export function isShown(part: Part) {
   return true;
 }
 
-export const agentTrace = (parts: Part[]) =>
-  parts.findLast((part): part is Extract<Part, { type: "data-cot" }> => part.type === "data-cot" && Boolean(part.data.agent))?.data;
+export const agentTracePart = (parts: Part[]) =>
+  parts.findLast((part): part is Extract<Part, { type: "data-cot" }> => part.type === "data-cot" && Boolean(part.data.agent));
 
 /**
  * The one status line under a streaming reply, or null when something else already shows progress:
@@ -153,7 +154,13 @@ export function turnStatus(parts: Part[], streaming: boolean) {
   if (!streaming) return null;
   const last = parts.findLast(isShown);
   if (last?.type === "text" || (last?.type === "reasoning" && last.state === "streaming")) return null;
-  const cot = agentTrace(parts);
+  const trace = agentTracePart(parts);
+  const question = parts.findLast(isQuestionPart);
+  if (question && (!trace || parts.indexOf(question) > parts.indexOf(trace))) {
+    if (question.state === "approval-requested" || question.state === "input-available") return null;
+    if (trace?.data.finishedAt) return "Thinking";
+  }
+  const cot = trace?.data;
   if (!cot) return last?.type === "reasoning" ? "Writing the answer" : "Thinking";
   if (!cot.finishedAt && cot.steps.length > 0) return null;
   return phaseLabel(cot);

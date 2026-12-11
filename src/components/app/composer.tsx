@@ -12,12 +12,13 @@ import {
   PromptInputButton,
   PromptInputFooter,
   PromptInputHeader,
-  PromptInputProvider,
+  PromptInputScope,
   PromptInputSubmit,
   PromptInputTextarea,
   PromptInputTools,
   usePromptInputAttachments,
   usePromptInputController,
+  usePromptInputDraft,
   type PromptInputMessage,
   type PromptInputProps,
 } from "@/components/ai-elements/prompt-input";
@@ -35,8 +36,9 @@ import {
 } from "@/components/ui/dropdown-menu";
 import type { FileUIPart } from "ai";
 import { Button } from "@/components/ui/button";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { draftFor, dropDraft } from "@/lib/drafts";
-import { encodeQuestionAnswers, hasQuestionAnswer, QUESTION_ANSWER_LENGTH, questionPanelId, questionSet, type Question, type QuestionAnswer } from "@/lib/questions";
+import { encodeQuestionAnswers, hasQuestionAnswer, QUESTION_ANSWER_LENGTH, questionPanelId, questionSet, questionShortcutIndex, type Question, type QuestionAnswer } from "@/lib/questions";
 import { pendingApprovalOf } from "@/lib/approval-checkpoint";
 import { ipcMessage } from "@/lib/desktop";
 import { chatAttachmentLimit, MAX_DOCUMENT, attachmentUrl, claimedImageFormat, documentFormat, MAC_IMAGE_FORMATS } from "@/lib/attachments";
@@ -55,6 +57,8 @@ import {
   ImageIcon,
   ListOrderedIcon,
   ChevronDownIcon,
+  ChevronLeftIcon,
+  ChevronRightIcon,
   FolderIcon,
   FolderPlusIcon,
   FolderXIcon,
@@ -73,7 +77,7 @@ import {
   SparklesIcon,
   Trash2Icon,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { toast } from "sonner";
 import { ContextMeter } from "./context-meter";
 import { SafeImage, useImageViewer } from "./image-viewer";
@@ -339,14 +343,14 @@ function AttachmentChips({ imageWarning = false }: { imageWarning?: boolean }) {
   );
 }
 
-function AddMenu() {
+function AddMenu({ answering }: { answering: boolean }) {
   const attachments = usePromptInputAttachments();
   const { setInput, value } = usePromptInputController().textInput;
   return (
     <DropdownMenu>
       <DropdownMenuTrigger
         render={
-          <PromptInputButton aria-label="Add" className="size-7 rounded-[8px]" tooltip="Add files, screenshots, context">
+          <PromptInputButton aria-label="Add" className="size-7 rounded-[8px]" tooltip={answering ? "Add files or screenshots" : "Add files, screenshots, context"}>
             <PlusIcon className="size-4" />
           </PromptInputButton>
         }
@@ -381,15 +385,17 @@ function AddMenu() {
         >
           <MonitorIcon /> Take screenshot
         </DropdownMenuItem>
-        <DropdownMenuSeparator />
-        <DropdownMenuItem onClick={() => setInput(`${value}${value && !value.endsWith(" ") ? " " : ""}@`)}>
-          <AtSignIcon /> Mention a file
-          <DropdownMenuShortcut>@</DropdownMenuShortcut>
-        </DropdownMenuItem>
-        <DropdownMenuItem onClick={() => setInput("/")}>
-          <SlashIcon /> Run a command
-          <DropdownMenuShortcut>/</DropdownMenuShortcut>
-        </DropdownMenuItem>
+        {!answering && <>
+          <DropdownMenuSeparator />
+          <DropdownMenuItem onClick={() => setInput(`${value}${value && !value.endsWith(" ") ? " " : ""}@`)}>
+            <AtSignIcon /> Mention a file
+            <DropdownMenuShortcut>@</DropdownMenuShortcut>
+          </DropdownMenuItem>
+          <DropdownMenuItem onClick={() => setInput("/")}>
+            <SlashIcon /> Run a command
+            <DropdownMenuShortcut>/</DropdownMenuShortcut>
+          </DropdownMenuItem>
+        </>}
       </DropdownMenuContent>
     </DropdownMenu>
   );
@@ -524,134 +530,171 @@ function ComposerInput(props: PromptInputProps) {
 }
 
 const questionDraftKey = (id: string, index: number) => `${id}:question:${index}`;
-const QUESTION_BUTTON = "h-7 rounded-[6px] text-[12px]";
+const QUESTION_ICON = "size-7 rounded-[8px] text-muted-foreground";
+const DISMISS_QUESTION = "Dismiss question without answering";
+const SINGLE_CHOICE_ADVANCE_MS = 200;
 
-function QuestionStep({ question, panelId, index, count, selected, select, back, advance, steer, submitting, vision, shortcut }: {
+// Panel and single-choice timing follow T3 Code's ComposerPendingUserInputPanel (MIT).
+function QuestionArea({ question, panelId, index, count, selected, select, open, toggle, dismiss, submitting, mac }: {
   question: Question; panelId: string; index: number; count: number;
-  selected: string[]; select: (label: string) => void; back: () => void;
-  advance: (skip?: boolean) => void; steer: () => void; submitting: boolean; vision: boolean; shortcut: string;
+  selected: string[]; select: (label: string, advance?: boolean) => void;
+  open: boolean; toggle: () => void; dismiss: () => void; submitting: boolean; mac: boolean;
 }) {
-  const { textInput, attachments } = usePromptInputController();
-  const box = useRef<HTMLTextAreaElement>(null);
-  useEffect(() => { box.current?.focus(); }, [index]);
-  const ready = hasQuestionAnswer({ labels: selected, text: textInput.value, files: attachments.files });
-  const next = index + 1 < count;
-  const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing || event.keyCode === 229) return;
-    event.preventDefault();
-    if (submitting) return;
-    if (event.metaKey || event.ctrlKey) {
-      if (textInput.value.trim() || attachments.files.length) steer();
-    } else if (ready) advance();
-  };
+  const promptId = `${panelId}-prompt`;
+  const bodyId = `${panelId}-body`;
   return (
-    <div className="space-y-2 rounded-[16px] border bg-card p-3">
-      <fieldset disabled={submitting}>
-        <legend className="text-[15px] font-medium">{question.question}</legend>
-        {count > 1 && <p className="mb-1 text-xs text-muted-foreground" aria-live="polite">{index + 1} of {count}</p>}
-        {question.options.map(({ label, description }) => (
-          <label className="flex cursor-pointer items-start gap-2 rounded-md px-2 py-1.5 text-sm hover:bg-muted/50" key={label}>
-            <input checked={selected.includes(label)} className="mt-0.5" name={panelId} onChange={() => select(label)} type={question.multiple ? "checkbox" : "radio"} />
-            <span>{label}{description && <span className="block text-xs text-muted-foreground">{description}</span>}</span>
-          </label>
-        ))}
-        <ComposerInput onSubmit={() => { if (ready && !submitting) advance(); else throw new Error("No answer"); }}>
-          <AttachmentChips imageWarning={!vision} />
-          <PromptInputTextarea aria-label="Your answer" className="min-h-12 px-3.5 pt-3 text-(length:--chat-font-size) leading-[1.6] md:text-(length:--chat-font-size)"
-            id={panelId} maxLength={QUESTION_ANSWER_LENGTH} onKeyDown={onKeyDown} placeholder="Your answer…" ref={box} />
-        </ComposerInput>
-      </fieldset>
-      {textInput.value.length >= QUESTION_ANSWER_LENGTH && <p className="text-xs text-muted-foreground">Answer limit reached.</p>}
-      <div className="flex flex-wrap items-center gap-2">
-        <Button className={QUESTION_BUTTON} disabled={submitting} onClick={() => attachments.openFileDialog()} type="button" variant="ghost"><PaperclipIcon /> Attach files</Button>
-        <div className="ml-auto flex gap-2">
-          {index > 0 && <Button className={QUESTION_BUTTON} disabled={submitting} onClick={back} type="button" variant="ghost">Back</Button>}
-          <Button className={QUESTION_BUTTON} disabled={submitting} onClick={() => advance(true)} type="button" variant="ghost">Skip</Button>
-          <Button className={QUESTION_BUTTON} disabled={submitting || !ready} onClick={() => advance()} type="button">{next ? "Next" : "Answer"}</Button>
-        </div>
+    <section aria-labelledby={promptId} className="mx-2 -mb-4 min-w-0 rounded-[16px] border bg-muted/40 pb-4">
+      <div className="flex items-center justify-end gap-1 px-2 pt-1 pb-1">
+        {count > 1 && <span aria-live="polite" className="sr-only">{index + 1} of {count}</span>}
+        <Tooltip>
+          <TooltipTrigger render={<Button aria-label={DISMISS_QUESTION} className={QUESTION_ICON} disabled={submitting} onClick={dismiss} size="icon-sm" type="button" variant="ghost" />}>
+            <XIcon className="size-[15px]" />
+          </TooltipTrigger>
+          <TooltipContent>{DISMISS_QUESTION}</TooltipContent>
+        </Tooltip>
+        <Button aria-controls={bodyId} aria-expanded={open}
+          aria-label={`${open ? "Collapse question" : "Expand question"}${count > 1 ? `, ${index + 1} of ${count}` : ""}`}
+          className="h-7 gap-1 rounded-[8px] px-1 font-normal text-[12px] leading-[1.35] text-muted-foreground tabular-nums"
+          onClick={toggle} type="button" variant="ghost">
+          {count > 1 && <span aria-hidden>{index + 1}/{count}</span>}
+          <ChevronRightIcon className={cn("size-[15px]", open && "rotate-90")} />
+        </Button>
       </div>
-      <p className="text-xs text-muted-foreground">Enter to {next ? "go to the next question" : "answer"}. {shortcut} sends a new message and closes the questions.</p>
-    </div>
+      <fieldset className="min-w-0" disabled={submitting} hidden={!open} id={bodyId}>
+        <legend className="sr-only">{question.question}</legend>
+        <div className="max-h-48 space-y-1 overflow-y-auto px-2 pb-2">
+          <p className="px-2 pb-1 whitespace-pre-wrap text-(length:--chat-font-size) leading-[1.6] font-medium break-words" id={promptId}>{question.question}</p>
+          {question.options.map(({ label, description }, i) => (
+            <label className={cn("flex cursor-pointer items-start gap-2 rounded-[8px] px-2 py-1 text-[13px] leading-[1.4] has-[:focus-visible]:ring-1 has-[:focus-visible]:ring-inset has-[:focus-visible]:ring-ring",
+              selected.includes(label) ? "bg-accent" : "hover:bg-muted")}
+              key={label}>
+              <input aria-keyshortcuts={`${i + 1} Alt+${i + 1}${mac ? ` Control+${i + 1}` : ""}`}
+                checked={selected.includes(label)} className="mt-0.5" name={panelId}
+                onChange={() => select(label)} onClick={!question.multiple && selected.includes(label) ? () => select(label) : undefined}
+                onKeyDown={(event) => {
+                  if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+                  if (event.key === "Enter") {
+                    event.preventDefault();
+                    event.currentTarget.click();
+                    return;
+                  }
+                  if (question.multiple || !event.key.startsWith("Arrow")) return;
+                  event.preventDefault();
+                  const offset = event.key === "ArrowLeft" || event.key === "ArrowUp" ? -1 : 1;
+                  const next = (i + offset + question.options.length) % question.options.length;
+                  event.currentTarget.closest("fieldset")?.querySelectorAll<HTMLInputElement>("input")[next]?.focus();
+                  select(question.options[next].label, false);
+                }}
+                type={question.multiple ? "checkbox" : "radio"} />
+              <span className="min-w-0 flex-1 break-words">{label}{description && <span className="block text-[12px] leading-[1.35] text-muted-foreground">{description}</span>}</span>
+              <span aria-hidden className="shrink-0 text-[12px] leading-[1.35] text-muted-foreground tabular-nums">{i + 1}</span>
+            </label>
+          ))}
+        </div>
+      </fieldset>
+    </section>
   );
 }
 
-// T3 Code keeps composer attachment drafts per pending request and question.
-function QuestionPanel({ approvalId }: { approvalId: string }) {
-  const { chat, enqueue, model } = useSession();
-  const set = questionSet(pendingApprovalOf(chat.messages)?.part.input);
-  const count = set.questions.length;
-  const [index, setIndex] = useState(0);
-  const [picks, setPicks] = useState<Record<number, string[]>>({});
-  const [skips, setSkips] = useState<Record<number, boolean>>({});
-  const [submitting, setSubmitting] = useState(false);
-  const locked = useRef(false);
-  const mounted = useRef(false);
-  useEffect(() => {
-    mounted.current = true;
+function useQuestionComposer(approvalId: string | undefined) {
+  const { chat, enqueue } = useSession();
+  const set = approvalId ? questionSet(pendingApprovalOf(chat.messages)?.part.input) : undefined;
+  const count = set?.questions.length ?? 0;
+  const empty = { approvalId, index: 0, picks: {} as Record<number, string[]>, submitting: false };
+  const [progress, setProgress] = useState(empty);
+  if (progress.approvalId !== approvalId) setProgress(empty);
+  const { index, picks, submitting } = progress.approvalId === approvalId ? progress : empty;
+  const question = set?.questions[index];
+  const selected = picks[index] ?? [];
+  const draftKey = approvalId ? questionDraftKey(approvalId, index) : undefined;
+  const controller = usePromptInputDraft(draftKey);
+  const active = useRef<string | undefined>(undefined);
+  const locked = useRef<string | undefined>(undefined);
+
+  useLayoutEffect(() => {
+    active.current = approvalId;
     return () => {
-      mounted.current = false;
-      for (let i = 0; i < count; i++) dropDraft(questionDraftKey(approvalId, i));
+      active.current = undefined;
+      if (approvalId) for (let i = 0; i < count; i++) dropDraft(questionDraftKey(approvalId, i));
     };
   }, [approvalId, count]);
-  const question = set.questions[index];
-  if (!question) return null;
-  const selected = picks[index] ?? [];
-  const select = (label: string) => setPicks((current) => ({
-    ...current, [index]: question.multiple ? selected.includes(label) ? selected.filter((item) => item !== label) : [...selected, label] : [label],
-  }));
-  const draft = (at: number) => {
-    const saved = draftFor(questionDraftKey(approvalId, at));
+
+  const autoAdvance = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const cancelAutoAdvance = useCallback(() => clearTimeout(autoAdvance.current), []);
+  useLayoutEffect(() => cancelAutoAdvance, [approvalId, index, cancelAutoAdvance]);
+
+  const draft = (id: string, at: number): QuestionAnswer => {
+    const saved = draftFor(questionDraftKey(id, at));
     return { labels: picks[at] ?? [], text: saved?.text.trim() ?? "", files: saved?.files.map(({ type, url, mediaType, filename }) => ({ type, url, mediaType, filename })) ?? [] };
   };
-  const submit = async (skip: boolean, steer: boolean) => {
-    if (locked.current) return;
-    if (!steer && index + 1 < count) {
-      setSkips((current) => ({ ...current, [index]: skip }));
-      setIndex(index + 1);
+  const ready = hasQuestionAnswer({ labels: selected, text: controller.textInput.value, files: controller.attachments.files });
+  const submit = async (action: "answer" | "dismiss" | "steer", chosen?: string) => {
+    if (!approvalId || !set || active.current !== approvalId || locked.current === approvalId) return;
+    cancelAutoAdvance();
+    const current = draft(approvalId, index);
+    if (chosen !== undefined) current.labels = [chosen];
+    if (action === "answer" && !hasQuestionAnswer(current)) return;
+    if (action === "steer" && !current.text && current.files.length === 0) return;
+    if (action === "answer" && index + 1 < count) {
+      setProgress((previous) => ({ ...previous, index: index + 1 }));
       return;
     }
-    locked.current = true;
-    setSubmitting(true);
+    locked.current = approvalId;
+    setProgress((previous) => ({ ...previous, submitting: true }));
     try {
-      if (steer) {
-        const { text, files } = draft(index);
-        const prepared = await prepareComposerFiles(files);
-        if (mounted.current) enqueue({ text, files: prepared }, true);
+      if (action === "steer") {
+        const files = await prepareComposerFiles(current.files);
+        if (active.current === approvalId) enqueue({ text: current.text, files }, true);
       } else {
-        const answers = await Promise.all(set.questions.map(async (_, at): Promise<QuestionAnswer | null> => {
-          if (at === index ? skip : skips[at]) return null;
-          const answer = draft(at);
+        const answers = await Promise.all(set.questions.map(async (_, at) => {
+          if (action === "dismiss") return null;
+          const answer = at === index ? current : draft(approvalId, at);
           return hasQuestionAnswer(answer) ? { ...answer, files: await prepareComposerFiles(answer.files) } : null;
         }));
-        if (mounted.current) await chat.addToolApprovalResponse({ id: approvalId, approved: true, reason: encodeQuestionAnswers(answers) });
+        if (active.current === approvalId) await chat.addToolApprovalResponse({ id: approvalId, approved: true, reason: encodeQuestionAnswers(answers) });
       }
     } catch {
-      if (mounted.current) toast.error("Could not send your answer. Try again.");
+      if (active.current === approvalId) toast.error("Could not send your answer. Try again.");
     } finally {
-      locked.current = false;
-      if (mounted.current) setSubmitting(false);
+      if (locked.current === approvalId) locked.current = undefined;
+      if (active.current === approvalId) setProgress((previous) => ({ ...previous, submitting: false }));
     }
   };
-  const key = questionDraftKey(approvalId, index);
-  return (
-    <PromptInputProvider draftKey={key} key={key}>
-      <QuestionStep question={question} panelId={questionPanelId(approvalId)} index={index} count={count}
-        selected={selected} select={select} back={() => setIndex(index - 1)} advance={(skip = false) => void submit(skip, false)}
-        steer={() => void submit(false, true)} submitting={submitting}
-        vision={model.capabilities.includes("vision")} shortcut={window.endurance?.platform === "darwin" ? "Cmd+Enter" : "Ctrl+Enter"} />
-    </PromptInputProvider>
-  );
+
+  const select = (label: string, advance = true) => {
+    if (!question || locked.current === approvalId) return;
+    cancelAutoAdvance();
+    setProgress((current) => {
+      const previous = current.picks[index] ?? [];
+      const labels = question.multiple ? previous.includes(label) ? previous.filter((item) => item !== label) : [...previous, label] : [label];
+      return { ...current, picks: { ...current.picks, [index]: labels } };
+    });
+    if (!question.multiple && advance) autoAdvance.current = setTimeout(() => void submit("answer", label), SINGLE_CHOICE_ADVANCE_MS);
+  };
+  const back = () => {
+    cancelAutoAdvance();
+    setProgress((previous) => ({ ...previous, index: Math.max(0, index - 1) }));
+  };
+  return { question, controller, draftKey, index, count, selected, select, submitting, ready, submit, back };
 }
 
 export function Composer() {
   const { general, settings, setSettings, setModelPickerOpen, newThread, setSettingsSection } = useStore();
   const { chat, busy, pendingApproval, enqueue, send, compact, thread, openSideChat, isSide, active, model, childrenActive, stopChildren } = useSession();
-  const { textInput: { value, setInput }, attachments } = usePromptInputController();
+  const ordinary = usePromptInputController();
+  const asked = !busy ? waitingQuestion(chat.messages) : undefined;
+  const question = useQuestionComposer(asked);
+  const panelId = asked && question.question ? questionPanelId(asked) : undefined;
+  const [collapsedFor, setCollapsedFor] = useState<string>();
+  const expanded = Boolean(panelId && collapsedFor !== panelId);
+  const mac = window.endurance?.platform === "darwin";
+  const controller = panelId ? question.controller : ordinary;
+  const { textInput: { value, setInput }, attachments } = controller;
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const alternateSubmitRef = useRef<HTMLButtonElement>(null);
   const recalled = useRef<Recall>(NOT_BROWSING);
   const runtime = Boolean(model.runtime);
-  const menu = useTriggerMenu(value, runtime, isSide, thread.projectId);
+  const menu = useTriggerMenu(panelId ? "" : value, runtime, isSide, thread.projectId);
   const [menuIndex, setMenuIndex] = useState(0);
   const [dismissedFor, setDismissedFor] = useState<string | null>(null);
   const notice = menu?.kind === "mention" ? menu.notice : undefined;
@@ -672,7 +715,6 @@ export function Composer() {
     }
   };
   const waiting = busy || pendingApproval;
-  const asked = !busy ? waitingQuestion(chat.messages) : undefined;
   const sendsNow = busy && general.enterWhileBusy === "send";
   const modifiedEnter = window.endurance && window.endurance.platform !== "darwin" ? "Ctrl+Enter" : "⌘↵";
   const submitLabel = sendsNow ? "Send now" : "Queue message";
@@ -690,12 +732,17 @@ export function Composer() {
       textareaRef.current?.focus();
       return;
     }
-    setTimeout(() => textareaRef.current?.form?.requestSubmit(alternate ? alternateSubmitRef.current ?? undefined : undefined), 60);
+    setTimeout(() => {
+      const input = textareaRef.current;
+      if (input && input.dataset.questionDraft === question.draftKey) input.form?.requestSubmit(alternate ? alternateSubmitRef.current ?? undefined : undefined);
+    }, 60);
   };
 
+  useLayoutEffect(() => voice.cancel, [voice.cancel, question.draftKey]);
+
   useEffect(() => {
-    textareaRef.current?.focus();
-  }, [thread.id, asked]);
+    if (active) textareaRef.current?.focus();
+  }, [thread.id, active, question.draftKey]);
 
   const runCommand = useCallback(
     (id: string, argument?: string) => {
@@ -765,12 +812,34 @@ export function Composer() {
     [waiting, busy, sendsNow, chat, enqueue, send]
   );
 
+  const selectQuestionOption = useEffectEvent((event: globalThis.KeyboardEvent) => {
+    const input = textareaRef.current;
+    const target = event.target;
+    const pane = input?.closest("[data-drop-zone]");
+    if (!pane || event.defaultPrevented || !(target instanceof HTMLElement) || target.closest("[data-drop-zone]") !== pane) return;
+    const inAnswer = target === input;
+    if (!inAnswer && (target.isContentEditable || target.closest('textarea, input:not([type="checkbox"], [type="radio"]), [role="dialog"], [role="menu"], [role="combobox"], [data-slot$="popup"]'))) return;
+    const index = questionShortcutIndex(event, inAnswer, mac);
+    const option = index === undefined ? undefined : question.question?.options[index];
+    if (!option) return;
+    event.preventDefault();
+    if (!event.repeat) question.select(option.label);
+  });
+  const shortcutsOn = active && expanded && !question.submitting && !voice.active && Boolean(question.question?.options.length);
+  useEffect(() => {
+    if (!shortcutsOn) return;
+    const onDigit = (event: globalThis.KeyboardEvent) => selectQuestionOption(event);
+    document.addEventListener("keydown", onDigit);
+    return () => document.removeEventListener("keydown", onDigit);
+  }, [shortcutsOn]);
+
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     const submit = e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229;
     const alternate = e.metaKey || e.ctrlKey;
     if (voice.active) {
       if (e.key === "Escape") {
         e.preventDefault();
+        e.stopPropagation();
         voice.cancel();
       } else if (submit) {
         e.preventDefault();
@@ -780,7 +849,19 @@ export function Composer() {
     }
     if (menuOpen && e.key === "Escape") {
       e.preventDefault();
+      e.stopPropagation();
       setDismissedFor(value);
+      return;
+    }
+    if (panelId) {
+      if (e.key === "Escape" && !value && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+        e.preventDefault();
+        e.stopPropagation();
+        void question.submit("dismiss");
+      } else if (submit) {
+        e.preventDefault();
+        void question.submit(alternate ? "steer" : "answer");
+      }
       return;
     }
     if (menuActive && menu) {
@@ -872,77 +953,104 @@ export function Composer() {
       )}
 
       <ServerNotice />
-      <ComposerQueue />
+      <ComposerQueue questionOpen={Boolean(panelId)} />
 
-      {asked ? <QuestionPanel key={asked} approvalId={asked} /> : <ComposerInput onSubmit={handleSubmit}>
-        <AttachmentChips />
-        <PromptInputTextarea
-          className="min-h-12 px-3.5 pt-3 text-(length:--chat-font-size) leading-[1.6] md:text-(length:--chat-font-size)"
-          onKeyDown={handleKeyDown}
-          placeholder={
-            voice.active
-              ? voice.transcribing ? "Transcribing…" : "Listening…"
-              : waiting
-                ? sendsNow
-                  ? `Send a follow-up now…  (${modifiedEnter} to queue)`
-                  : `Queue a follow-up…  (${modifiedEnter} to steer now)`
-                : "Ask anything…  (/ for commands, @ for files)"
-          }
-          ref={textareaRef}
-        />
-        <PromptInputFooter className="px-2 pb-2 pt-0.5">
-          {voice.active ? (
-            <RecordingBar
-              levels={voice.levels}
-              onCancel={voice.cancel}
-              onSend={() => finishVoice(true)}
-              onStop={() => finishVoice(false)}
-              transcribing={voice.transcribing}
-            />
-          ) : (
-            <>
-              <PromptInputTools className="shrink-0">
-                <AddMenu />
-                <PermissionsMenu />
-              </PromptInputTools>
-              <div className="flex min-w-0 items-center gap-1">
-                <ModelEffortMenu />
-                {/* ⌘/ opens one picker, for the main chat on screen; side chats pick from their model menu. */}
-                {active && !isSide && <ModelPicker />}
-                {/* Without a speech-to-text model nothing records; the button opens Settings → Voice to choose one. */}
-                <PromptInputButton
-                  aria-label={voice.available ? "Voice input" : "Voice input: choose a speech-to-text model in Settings"}
-                  className={cn("size-7 rounded-[8px] text-muted-foreground", !voice.available && "opacity-50")}
-                  onClick={voice.available ? voice.start : () => setSettingsSection("voice")}
-                  size="icon-sm"
-                  tooltip={voice.available ? "Voice input" : "Voice input · Choose a speech-to-text model in Settings → Voice"}
-                >
-                  <MicIcon className="size-4" />
-                </PromptInputButton>
-                {pendingApproval && !busy && hasMessage && <PromptInputSubmit className="size-7 rounded-full" onStop={stop} size="icon-sm" status="submitted" />}
-                {waiting && hasMessage ? (
+      {panelId && question.question && <QuestionArea question={question.question} panelId={panelId} index={question.index} count={question.count}
+        selected={question.selected} select={question.select} open={expanded} toggle={() => setCollapsedFor(expanded ? undefined : panelId)}
+        dismiss={() => void question.submit("dismiss")} submitting={question.submitting} mac={mac} />}
+
+      <PromptInputScope controller={controller}>
+        <ComposerInput onSubmit={handleSubmit} onSubmitCapture={panelId ? (event) => {
+          event.preventDefault();
+          const submitter = (event.nativeEvent as SubmitEvent).submitter;
+          void question.submit(submitter === alternateSubmitRef.current ? "steer" : "answer");
+        } : undefined}>
+          <AttachmentChips imageWarning={Boolean(panelId) && !model.capabilities.includes("vision")} />
+          <PromptInputTextarea
+            className="min-h-12 px-3.5 pt-3 text-(length:--chat-font-size) leading-[1.6] md:text-(length:--chat-font-size)"
+            aria-label={panelId ? "Your answer" : undefined}
+            aria-describedby={panelId ? `${panelId}-prompt` : undefined}
+            data-question-draft={question.draftKey}
+            id={panelId}
+            maxLength={panelId ? QUESTION_ANSWER_LENGTH : undefined}
+            readOnly={Boolean(panelId && question.submitting)}
+            onKeyDown={handleKeyDown}
+            placeholder={
+              voice.active
+                ? voice.transcribing ? "Transcribing…" : "Listening…"
+                : panelId ? question.question?.options.length ? "Type your own answer, or leave this blank to use the selected option" : "Your answer…" : waiting
+                  ? sendsNow
+                    ? `Send a follow-up now…  (${modifiedEnter} to queue)`
+                    : `Queue a follow-up…  (${modifiedEnter} to steer now)`
+                  : "Ask anything…  (/ for commands, @ for files)"
+            }
+            ref={textareaRef}
+          />
+          <PromptInputFooter className="px-2 pb-2 pt-0.5">
+            {voice.active ? (
+              <RecordingBar
+                levels={voice.levels}
+                onCancel={voice.cancel}
+                onSend={() => finishVoice(true)}
+                onStop={() => finishVoice(false)}
+                transcribing={voice.transcribing}
+              />
+            ) : (
+              <>
+                <PromptInputTools className="shrink-0">
+                  <AddMenu answering={Boolean(panelId)} />
+                  <PermissionsMenu />
+                </PromptInputTools>
+                <div className="flex min-w-0 items-center gap-1">
+                  <ModelEffortMenu />
+                  {/* ⌘/ opens one picker, for the main chat on screen; side chats pick from their model menu. */}
+                  {active && !isSide && <ModelPicker />}
+                  {/* Without a speech-to-text model nothing records; the button opens Settings → Voice to choose one. */}
+                  {panelId && question.index > 0 && <PromptInputButton aria-label="Previous question" className={QUESTION_ICON}
+                    disabled={question.submitting} focusableWhenDisabled onClick={question.back} size="icon-sm" tooltip="Previous question">
+                    <ChevronLeftIcon className="size-[15px]" />
+                  </PromptInputButton>}
                   <PromptInputButton
-                    aria-label={submitLabel}
-                    className="size-7 rounded-full"
+                    aria-label={voice.available ? "Voice input" : "Voice input: choose a speech-to-text model in Settings"}
+                    className={cn("size-7 rounded-[8px] text-muted-foreground", !voice.available && "opacity-50")}
+                    disabled={Boolean(panelId && question.submitting)}
+                    focusableWhenDisabled
+                    onClick={voice.available ? voice.start : () => setSettingsSection("voice")}
                     size="icon-sm"
-                    tooltip={{ content: submitLabel, shortcut: "Enter" }}
-                    type="submit"
-                    variant="default"
+                    tooltip={voice.available ? "Voice input" : "Voice input · Choose a speech-to-text model in Settings → Voice"}
                   >
-                    {sendsNow ? <ArrowUpIcon className="size-4" /> : <ListPlusIcon className="size-4" />}
+                    <MicIcon className="size-4" />
                   </PromptInputButton>
-                ) : (
-                  <PromptInputSubmit className="size-7 rounded-full" onStop={stop} size="icon-sm" status={submitStatus}>
-                    {submitStatus ? undefined : <ArrowUpIcon className="size-4" />}
-                  </PromptInputSubmit>
-                )}
-              </div>
-            </>
-          )}
-        </PromptInputFooter>
-        {/* The submitter keeps the shortcut's action attached to the form event while files are prepared. */}
-        <button hidden ref={alternateSubmitRef} type="submit" />
-      </ComposerInput>}
+                  {!panelId && pendingApproval && !busy && hasMessage && <PromptInputSubmit className="size-7 rounded-full" onStop={stop} size="icon-sm" status="submitted" />}
+                  {panelId ? (
+                    <PromptInputButton className="h-7 min-w-14 rounded-full px-2 text-[12px] leading-[1.35] aria-disabled:opacity-50" disabled={!question.ready || question.submitting}
+                      focusableWhenDisabled size="sm" type="submit" variant="default">
+                      {question.index + 1 < question.count ? "Next" : "Submit"}
+                    </PromptInputButton>
+                  ) : waiting && hasMessage ? (
+                    <PromptInputButton
+                      aria-label={submitLabel}
+                      className="size-7 rounded-full"
+                      size="icon-sm"
+                      tooltip={{ content: submitLabel, shortcut: "Enter" }}
+                      type="submit"
+                      variant="default"
+                    >
+                      {sendsNow ? <ArrowUpIcon className="size-4" /> : <ListPlusIcon className="size-4" />}
+                    </PromptInputButton>
+                  ) : (
+                    <PromptInputSubmit className="size-7 rounded-full" onStop={stop} size="icon-sm" status={submitStatus}>
+                      {submitStatus ? undefined : <ArrowUpIcon className="size-4" />}
+                    </PromptInputSubmit>
+                  )}
+                </div>
+              </>
+            )}
+          </PromptInputFooter>
+          {/* The submitter keeps the shortcut's action attached to the form event while files are prepared. */}
+          <button hidden ref={alternateSubmitRef} type="submit" />
+        </ComposerInput>
+      </PromptInputScope>
       <div className="mt-1 flex h-7 items-center justify-between px-[5px]">
         {isSide ? (
           <span className="px-2 text-muted-foreground text-xs">Side chat · not saved</span>

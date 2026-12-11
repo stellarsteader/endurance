@@ -19,7 +19,7 @@ import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { APPROVAL_EXPIRED, CANNOT_RESUME, denialNote, denialReason, pendingApprovalOf } from "@/lib/approval-checkpoint";
-import { QUESTION_ANSWER_LENGTH, questionAnswers, questionPanelId, questionSet } from "@/lib/questions";
+import { isQuestionPart, QUESTION_ANSWER_LENGTH, questionAnswerText, questionPanelId, questionRecord, type QuestionPart } from "@/lib/questions";
 import { commandKeys, commandKeysApply } from "@/lib/command-key";
 import { isToolPart, legacySubagent, toolNameOf, type ToolPartLike } from "@/lib/derive";
 import { todoListId } from "@/lib/todos";
@@ -777,43 +777,35 @@ function EditFileRow({ part }: { part: ToolPartLike }) {
 /** Changed lines up to which an edit's diff shows open. */
 const SMALL_CHANGE = 20;
 
-function QuestionCard({ part, expired }: { part: ToolPartLike; expired: boolean }) {
+function QuestionRecord({ part, expired, live, inTrace = false }: { part: QuestionPart; expired: boolean; live: boolean; inTrace?: boolean }) {
   const { chat } = useSession();
-  const approval = "approval" in part ? part.approval : undefined;
+  const approval = part.approval;
   const asking = part.state === "approval-requested" && !expired && pendingApprovalOf(chat.messages)?.part.toolCallId === part.toolCallId;
-  if (asking && approval) return (
-    <button className="flex h-7 w-full items-center gap-2 rounded-[6px] px-1 text-left text-[13px] hover:bg-muted/50" type="button"
-      onClick={() => document.getElementById(questionPanelId(approval.id))?.focus()}>
-      <MessageCircleQuestionIcon className="size-[15px] text-muted-foreground" /> Waiting for your answer
+  const panelId = asking && approval ? questionPanelId(approval.id) : undefined;
+  const waitingLabel = <><MessageCircleQuestionIcon className="size-[15px] shrink-0" /><span className="truncate">Waiting for your answer</span></>;
+  const waitingRow = "flex h-7 w-fit max-w-full items-center gap-2 px-1 text-left text-[13px] leading-[1.4] text-muted-foreground";
+  if (panelId) return (
+    <button aria-controls={panelId} className={cn(waitingRow, "rounded-[6px] hover:bg-muted/50 hover:text-foreground")}
+      onClick={() => document.getElementById(panelId)?.focus()} type="button">
+      {waitingLabel}
     </button>
   );
-  const set = questionSet(part.input);
-  const output = part.state === "output-available" ? part.output as { answer?: string; answers?: unknown } | undefined : undefined;
-  const answers = questionAnswers(set, output?.answer !== undefined || approval?.approved === true, output?.answer ?? approval?.reason, output?.answers);
+  if (live && part.state === "input-available") return <div className={waitingRow}>{waitingLabel}</div>;
+  const rows = questionRecord(part);
   const status = part.errorText === CANNOT_RESUME ? "Cannot continue"
     : part.errorText === APPROVAL_EXPIRED || (expired && part.state === "approval-requested") ? "Expired"
-    : approval?.reason === "Stopped" ? "Stopped" : undefined;
+    : approval?.approved === false && approval.reason === "Stopped" ? "Stopped" : undefined;
+  const searchable = inTrace || part.state === "input-available" ? undefined : "";
   return (
-    <div className="space-y-1.5 px-1 py-1 text-[13px]" role="group" aria-label="Questions from the agent">
-      {status && <p className="text-xs text-muted-foreground">{status}</p>}
-      {part.errorText && <p className="text-xs text-destructive">{part.errorText}</p>}
-      {set.questions.map(({ question }, index) => {
-        const answer = answers[index];
-        return (
-          <div key={index}>
-            <p className="font-medium">{question}</p>
-            {answer ? (
-              <div className="text-muted-foreground">
-                {answer.labels.length > 0 && <p>{answer.labels.join(", ")}</p>}
-                {answer.text && <p className="whitespace-pre-wrap break-words">{answer.text}</p>}
-                {answer.files.map((file, position) => file.mediaType.startsWith("image/") ? (
-                  <SafeImage alt={file.filename ?? "Image"} className="mt-1 size-12 rounded-md object-cover" key={position} src={file.url} />
-                ) : <p key={position}>{file.filename ?? "Attachment"}</p>)}
-              </div>
-            ) : !status && <p className="text-muted-foreground">Skipped</p>}
-          </div>
-        );
-      })}
+    <div className="space-y-1 px-1 py-1 text-[13px] leading-[1.4]" role="group" aria-label="Questions from the agent">
+      {rows.map(({ question, answer }, index) => (
+        <div key={index}>
+          <p className="whitespace-pre-wrap break-words" data-find-text={searchable}>{question}</p>
+          {(answer || (answer === null && !status)) && <p className="whitespace-pre-wrap break-words text-muted-foreground" data-find-text={searchable}>{questionAnswerText(answer)}</p>}
+        </div>
+      ))}
+      {status && <p className="text-[12px] leading-[1.35] text-muted-foreground">{status}</p>}
+      {part.errorText && <p className="text-[12px] leading-[1.35] text-destructive">{part.errorText}</p>}
     </div>
   );
 }
@@ -926,7 +918,7 @@ function ToolBlock({ part, live, expired }: { part: ToolPartLike; live: boolean;
 
   if (name === "edit_file") return <EditFileRow part={part} />;
   if (isPlanCard(part)) return <PlanCard expired={expired} part={part} />;
-  if (name === "user_question") return <QuestionCard expired={expired} part={part} />;
+  if (isQuestionPart(part)) return <QuestionRecord expired={expired} live={live} part={part} />;
 
   const title = ("title" in part && (part.title as string | undefined)) || TOOL_TITLES[name] || name;
   const denied = part.state === "output-denied" || (part.state === "approval-responded" && approval?.approved === false);
@@ -1175,7 +1167,7 @@ function PacedResponse({ text, live, immediate, sources, mentions }: { mentions:
   const { shown, isAnimating, fade } = usePacedText(text, live, { immediate });
   return (
     <ReplyPathProvider value={{ mentions, prefix }}>
-      <MessageResponse components={replyMarkdownComponents} linkSafety={{ enabled: false }} animated={fade && streamdownTextFade} className="py-2" isAnimating={isAnimating}>
+      <MessageResponse components={replyMarkdownComponents} linkSafety={{ enabled: false }} animated={fade && streamdownTextFade} className="find-message-text py-2" isAnimating={isAnimating}>
         {linkCitations(markReplyPaths(shown, mentions, prefix), sources)}
       </MessageResponse>
     </ReplyPathProvider>
@@ -1193,6 +1185,7 @@ export function MessageParts({ message, streaming }: { message: AppUIMessage; st
   const sources = parts.filter((p): p is Extract<Part, { type: "source-url" }> => p.type === "source-url");
   const firstSource = parts.findIndex((p) => p.type === "source-url");
   const lastIndex = parts.length - 1;
+  const lastQuestion = parts.findLastIndex(isQuestionPart);
   const imageAt = new Map<number, number>();
   const images = parts.flatMap((p, i) => {
     if (p.type !== "file" || !p.mediaType.startsWith("image/")) return [];
@@ -1244,6 +1237,7 @@ export function MessageParts({ message, streaming }: { message: AppUIMessage; st
       if (data?.type === "data-subagent") return <SubagentTrace agents={[childFor(data.data)]} />;
       if (data?.type === "data-child-results") return <ChildResults archived={message.metadata?.copied} reports={data.data} />;
       const part = toolParts.get(id);
+      if (part && isQuestionPart(part)) return <QuestionRecord expired={expired} inTrace live={streaming} part={part} />;
       return part ? <ToolBlock expired={expired} live={streaming} part={part} /> : undefined;
     },
     asking: (id) => toolParts.get(id)?.state === "approval-requested" && !expired,
@@ -1253,8 +1247,6 @@ export function MessageParts({ message, streaming }: { message: AppUIMessage; st
       return part?.type === "dynamic-tool" && (part.toolName === "plan_approval" || part.toolName === "user_question" || part.toolName === "edit_file");
     },
   };
-  // The trace waits only while an approval in this reply can still be answered.
-  const asking = !expired && [...toolParts.values()].some((part) => part.state === "approval-requested");
   if (!parts.some(isShown)) return statusLine || notice || null;
 
   return (
@@ -1266,7 +1258,7 @@ export function MessageParts({ message, streaming }: { message: AppUIMessage; st
             return (
               <PacedResponse
                 mentions={mentions[i]}
-                immediate={immediate}
+                immediate={immediate || i < lastQuestion}
                 key={key}
                 live={streaming && (part.state === "streaming" || (part.state === undefined && i === lastIndex))}
                 sources={sources}
@@ -1295,7 +1287,7 @@ export function MessageParts({ message, streaming }: { message: AppUIMessage; st
             return i === firstSource ? <SourcesBlock key={key} sources={sources} /> : null;
           case "data-cot":
             return part.data.agent ? (
-              <AgentSteps asking={asking} cards={traceCards} data={superseded.size ? { ...part.data, steps: part.data.steps.filter((step) => !step.card || !superseded.has(step.card)) } : part.data} immediate={immediate} key={key} streaming={streaming} />
+              <AgentSteps asking={part.data.steps.some((step) => step.card && traceCards.asking(step.card))} cards={traceCards} data={superseded.size ? { ...part.data, steps: part.data.steps.filter((step) => !step.card || !superseded.has(step.card)) } : part.data} immediate={immediate} key={key} streaming={streaming} />
             ) : (
               <CotBlock data={part.data} key={key} streaming={streaming} />
             );

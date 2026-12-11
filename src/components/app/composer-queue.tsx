@@ -91,7 +91,7 @@ function TodoStrip({ todos }: { todos: TodosData }) {
 }
 
 /** Tray tucked under the composer: running to-dos plus messages waiting to send. */
-export function ComposerQueue() {
+export function ComposerQueue({ questionOpen = false }: { questionOpen?: boolean }) {
   const { queue, removeQueued, sendNow, moveQueued, busy, pendingApproval, todos } = useSession();
   const { setInput } = usePromptInputController().textInput;
   const list = todos.active;
@@ -105,7 +105,9 @@ export function ComposerQueue() {
       : "sending…";
 
   return (
-    <div className="mx-2 -mb-3 rounded-t-2xl border border-b-0 bg-muted/50 px-1.5 pt-1.5 pb-4 dark:bg-muted/30">
+    <div className={cn("mx-2 border bg-muted/50 dark:bg-muted/30", questionOpen
+      ? "mb-2 max-h-36 overflow-y-auto rounded-[12px] p-2"
+      : "-mb-3 rounded-t-2xl border-b-0 px-1.5 pt-1.5 pb-4")}>
       {list && <TodoStrip key={list.listId} todos={list} />}
       {list && queue.length > 0 && <div className="mx-2 my-1 h-px bg-border" />}
       {queue.length > 0 && (

@@ -20,6 +20,7 @@ import type { UIMessageStreamWriter } from "ai";
 import { request as makeRequest } from "./vendor/llm/llm";
 import { Message, type ContentPart, type LLMEvent } from "./vendor/llm/schema";
 import type { AppUIMessage, CompactionData } from "../lib/types";
+import { isQuestionPart, questionInTrace } from "../lib/questions";
 import { formatTodos, type TodoList } from "../lib/todos";
 import { countedMessageTokens } from "../lib/message-tokens";
 import { applyStored, estimateText, estimateTokens, textOf } from "../lib/token-estimate";
@@ -34,6 +35,7 @@ import { withBody } from "./output";
 import { tuned } from "./sampling";
 import { thinkingRequest } from "./thinking";
 import { appNote, quoteTags } from "./app-note";
+import { inlineQuestionHistory, noteChars } from "./earlier";
 
 export { applyStored, estimateTokens };
 
@@ -290,8 +292,16 @@ async function foldSummary(items: string[], previous: string, call: SummaryOptio
 
 /** A message as the summary reads it: its text, and the tools a reply used, which later requests no longer carry. */
 function conversationLine(message: AppUIMessage) {
-  const used = message.parts.flatMap((part) => (part.type === "dynamic-tool" ? [`[Used ${callLine(part.toolName, part.input)}]`] : []));
-  const text = [textOf(message), ...used].filter(Boolean).join("\n");
+  const used: string[] = [];
+  const text = message.parts.flatMap((part) => {
+    if (part.type === "text") return [part.text];
+    if (isQuestionPart(part) && !questionInTrace(message.parts, part.toolCallId)) {
+      const note = inlineQuestionHistory(part, noteChars(undefined));
+      return note ? [note] : [];
+    }
+    if (part.type === "dynamic-tool") used.push(`[Used ${callLine(part.toolName, part.input)}]`);
+    return [];
+  }).filter(Boolean).concat(used).join("\n");
   return `${message.role === "user" ? "User" : "Assistant"}: ${text}`;
 }
 

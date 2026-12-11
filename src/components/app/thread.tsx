@@ -12,7 +12,7 @@ import { Shimmer } from "@/components/ai-elements/shimmer";
 import { Suggestion, Suggestions } from "@/components/ai-elements/suggestion";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { canForkReply } from "@/lib/interrupted";
+import { canForkReply, waitingQuestionTurn } from "@/lib/interrupted";
 import { messageText } from "@/lib/derive";
 import { formatTokens, getModel } from "@/lib/models";
 import { readFailure, type FailureKind } from "@/lib/failure";
@@ -139,7 +139,7 @@ function UserMessage() {
         {images.length > 0 && <ImageGallery className="ml-auto" images={images} />}
         {others.length > 0 && <SentAttachments files={others} />}
         {text && (
-          <MessageContent className="rounded-[16px]! px-3.5! py-2!">
+          <MessageContent className="rounded-[16px]! px-3.5! py-2!" data-find-text="">
             <p className="whitespace-pre-wrap text-(length:--chat-font-size) leading-[1.6]">{renderUserText(text)}</p>
           </MessageContent>
         )}
@@ -276,12 +276,13 @@ function AssistantMessage() {
   const isLast = useAuiState((s) => s.message.isLast);
   if (!message) return null;
   const streaming = isLast && (chat.status === "streaming" || chat.status === "submitted");
+  const waiting = isLast && waitingQuestionTurn(message, streaming);
 
   return (
     <MessagePrimitive.Root>
       <Message className="max-w-full" data-message-id={message.id} from="assistant">
         <MessageParts message={message} streaming={streaming} />
-        {!streaming && <AssistantFooter isLast={isLast} message={message} />}
+        {!streaming && !waiting && <AssistantFooter isLast={isLast} message={message} />}
       </Message>
     </MessagePrimitive.Root>
   );
@@ -354,11 +355,12 @@ function ErrorNotice() {
 export function ThreadView({ empty, compact = false }: { empty?: ReactNode; compact?: boolean }) {
   const { chat } = useSession();
   const last = chat.messages.at(-1);
+  const waiting = last?.role === "assistant" && waitingQuestionTurn(last, chat.status === "streaming" || chat.status === "submitted");
 
   return (
     <Conversation className="min-h-0 flex-1">
       <ConversationContent
-        className={cn("mx-auto w-full max-w-(--chat-width) gap-6 pt-6 pb-10", compact ? "px-4" : "px-6")}
+        className={cn("mx-auto w-full max-w-(--chat-width) gap-6 pt-6", waiting ? "min-h-full justify-end pb-3" : "pb-10", compact ? "px-4" : "px-6")}
         scrollClassName="chat-scroll-fade"
       >
         {chat.messages.length === 0 ? (
@@ -382,7 +384,7 @@ export function ThreadView({ empty, compact = false }: { empty?: ReactNode; comp
           </Shimmer>
         )}
         <ErrorNotice />
-        <ConversationSpacer />
+        <ConversationSpacer suspended={waiting} />
       </ConversationContent>
       {/* Centred over the message column, above the composer, not on the pane's edge over the scrollbar. */}
       <ConversationScrollButton className="bottom-3" />

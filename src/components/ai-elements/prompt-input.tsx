@@ -249,33 +249,33 @@ export type PromptInputProviderProps = PropsWithChildren<{
  * Optional global provider that lifts PromptInput state outside of PromptInput.
  * If you don't use it, PromptInput stays fully self-managed.
  */
-export const PromptInputProvider = ({
-  initialInput: initialTextInput = "",
-  draftKey,
-  children,
-}: PromptInputProviderProps) => {
-  const [draft, setDraft] = useState<Draft>(
-    () => (draftKey ? draftFor(draftKey) : undefined) ?? { text: initialTextInput, files: [] }
-  );
-  const draftRef = useRef(draft);
+export function usePromptInputDraft(draftKey?: string, initialInput = "") {
+  const [startingText] = useState(initialInput);
+  const scope = useMemo(() => ({
+    initial: (draftKey ? draftFor(draftKey) : undefined) ?? { text: startingText, files: [] },
+  }), [draftKey, startingText]);
+  const [state, setState] = useState({ scope, draft: scope.initial });
+  const draftRef = useRef(scope.initial);
   const savedDraft = useRef<Draft | undefined>(undefined);
-  const mounted = useRef(false);
-  const { text: textInput, files: attachmentFiles } = draft;
+  const activeScope = useRef<typeof scope | undefined>(undefined);
+  const { text: textInput, files: attachmentFiles } = state.scope === scope ? state.draft : scope.initial;
 
   useLayoutEffect(() => {
-    mounted.current = true;
+    activeScope.current = scope;
+    draftRef.current = scope.initial;
     if (draftKey) {
-      keepDraft(draftKey, draftRef.current);
+      keepDraft(draftKey, scope.initial);
       savedDraft.current = draftFor(draftKey);
     }
     return () => {
-      mounted.current = false;
+      activeScope.current = undefined;
+      if (!draftKey) for (const file of draftRef.current.files) URL.revokeObjectURL(file.url);
     };
-  }, [draftKey]);
+  }, [draftKey, scope]);
 
   const updateDraft = useCallback(
     (update: (current: Draft) => Draft) => {
-      if (!mounted.current || (draftKey && draftFor(draftKey) !== savedDraft.current)) return;
+      if (activeScope.current !== scope || (draftKey && draftFor(draftKey) !== savedDraft.current)) return;
       const next = update(draftRef.current);
       if (next === draftRef.current) return;
       draftRef.current = next;
@@ -284,9 +284,9 @@ export const PromptInputProvider = ({
         keepDraft(draftKey, next);
         savedDraft.current = draftFor(draftKey);
       }
-      setDraft(next);
+      setState({ scope, draft: next });
     },
-    [draftKey]
+    [draftKey, scope]
   );
   const setTextInput = useCallback(
     (text: string) => updateDraft((current) => current.text === text ? current : { ...current, text }),
@@ -333,21 +333,6 @@ export const PromptInputProvider = ({
     [updateDraft]
   );
 
-  // Cleanup blob URLs on unmount to prevent memory leaks; a chat's draft keeps its own until it is sent or deleted.
-  useEffect(
-    () => () => {
-      if (draftKey) {
-        return;
-      }
-      for (const f of draftRef.current.files) {
-        if (f.url) {
-          URL.revokeObjectURL(f.url);
-        }
-      }
-    },
-    [draftKey]
-  );
-
   const openFileDialog = useCallback(() => {
     openRef.current?.();
   }, []);
@@ -372,7 +357,7 @@ export const PromptInputProvider = ({
     []
   );
 
-  const controller = useMemo<PromptInputControllerProps>(
+  return useMemo<PromptInputControllerProps>(
     () => ({
       __registerFileInput,
       attachments,
@@ -384,15 +369,22 @@ export const PromptInputProvider = ({
     }),
     [textInput, setTextInput, clearInput, attachments, __registerFileInput]
   );
+}
 
+export function PromptInputScope({ controller, children }: PropsWithChildren<{ controller: PromptInputControllerProps }>) {
   return (
     <PromptInputController.Provider value={controller}>
-      <ProviderAttachmentsContext.Provider value={attachments}>
+      <ProviderAttachmentsContext.Provider value={controller.attachments}>
         {children}
       </ProviderAttachmentsContext.Provider>
     </PromptInputController.Provider>
   );
-};
+}
+
+export function PromptInputProvider({ initialInput, draftKey, children }: PromptInputProviderProps) {
+  const controller = usePromptInputDraft(draftKey, initialInput);
+  return <PromptInputScope controller={controller}>{children}</PromptInputScope>;
+}
 
 // ============================================================================
 // Component Context & Hooks
@@ -893,6 +885,7 @@ export const PromptInput = ({
 
   const handleSubmit: FormEventHandler<HTMLFormElement> = useCallback(
     async (event) => {
+      if (event.defaultPrevented) return;
       event.preventDefault();
 
       const form = event.currentTarget;
@@ -912,7 +905,8 @@ export const PromptInput = ({
       try {
         // Convert blob URLs to data URLs asynchronously
         const convertedFiles: FileUIPart[] = await Promise.all(
-          files.map(async ({ id: _id, ...item }) => {
+          files.map(async ({ type, url, mediaType, filename }) => {
+            const item = { type, url, mediaType, filename };
             if (item.url?.startsWith("blob:") && !keepBlob?.(item)) {
               const dataUrl = await convertBlobUrlToDataUrl(item.url);
               // If conversion failed, keep the original blob URL
@@ -1025,7 +1019,7 @@ export const PromptInputTextarea = ({
       }
 
       if (e.key === "Enter") {
-        if (isComposing || e.nativeEvent.isComposing) {
+        if (isComposing || e.nativeEvent.isComposing || e.keyCode === 229) {
           return;
         }
         if (e.shiftKey) {
