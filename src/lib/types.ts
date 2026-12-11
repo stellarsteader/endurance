@@ -247,6 +247,7 @@ export type DataTypes = {
   cot: CotData;
   compaction: CompactionData;
   subagent: SubagentData;
+  "shell-noticed": { ids: string[] };
   "child-results": import("./children").ChildReport[];
   todos: TodosData;
   "todos-activity": TodoActivity;
@@ -313,6 +314,7 @@ export interface EditFileOutput {
 }
 
 export interface ShellOutput {
+  sessionId?: string;
   command: string;
   stdout: string;
   /** Null when the command was stopped; undefined while it runs. */

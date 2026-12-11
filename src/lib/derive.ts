@@ -1,3 +1,4 @@
+import type { ShellView, ShellStatus } from "./shell-session";
 import type {
   AppUIMessage,
   CommitData,
@@ -39,16 +40,17 @@ export interface WorkspaceData {
   commit?: CommitData;
   /** Each file the agent changed, all its changes in this chat as one diff. */
   edits: FileChanges[];
-  shell: { command: string; stdout?: string; exitCode?: number | null; running: boolean; denied?: boolean }[];
+  shell: { id?: string; callId?: string; status?: ShellStatus; command: string; stdout?: string; exitCode?: number | null; running: boolean; denied?: boolean }[];
   tests?: TestRunOutput;
   usage?: Usage;
   model?: string;
 }
 
-export function deriveWorkspace(messages: AppUIMessage[], live = false, todos = todoState(messages), children?: SubagentData[]): WorkspaceData {
+export function deriveWorkspace(messages: AppUIMessage[], live = false, todos = todoState(messages), children?: SubagentData[], sessions: ShellView[] = []): WorkspaceData {
   const subagents = new Map<string, SubagentData>();
   const edits = new Map<string, EditFileOutput[]>();
   const shell: WorkspaceData["shell"] = [];
+  const shellCalls = new Map(sessions.map((session) => [session.callId, session]));
   const rememberEdit = (edit: EditFileOutput) => edits.set(edit.path, [...(edits.get(edit.path) ?? []), edit]);
   const data: WorkspaceData = { subagents: [], edits: [], shell, todos: todos.active };
 
@@ -84,7 +86,14 @@ export function deriveWorkspace(messages: AppUIMessage[], live = false, todos = 
             if (name === "run_shell") {
               const input = part.input as { command?: string } | undefined;
               const out = part.state === "output-available" ? (part.output as ShellOutput) : undefined;
+              const recorded = shellCalls.get(part.toolCallId);
+              if (recorded) {
+                shellCalls.delete(part.toolCallId);
+                shell.push({ ...recorded, running: recorded.status === "running" });
+                break;
+              }
               shell.push({
+                callId: part.toolCallId,
                 command: input?.command ?? "",
                 stdout: out?.stdout,
                 exitCode: out?.exitCode,
@@ -110,6 +119,7 @@ export function deriveWorkspace(messages: AppUIMessage[], live = false, todos = 
     }
   });
 
+  for (const record of shellCalls.values()) shell.push({ ...record, running: record.status === "running" });
   for (const child of children ?? []) {
     subagents.set(child.id, child);
     for (const attempt of [...(child.past ?? []), child]) for (const edit of attempt.edits ?? []) rememberEdit(edit);

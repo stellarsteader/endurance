@@ -1,4 +1,5 @@
 import { childNote, type ChildStore } from "../lib/children";
+import type { ShellJournal } from "../lib/shell-session";
 import type { ApprovalStore } from "../lib/approval-checkpoint";
 import { modelServer } from "../model-server";
 import { createUIMessageStream, createUIMessageStreamResponse, type FinishReason } from "ai";
@@ -369,7 +370,7 @@ export function plainConversation(body: ChatRequest, history: ReturnType<typeof 
   return messages;
 }
 
-export async function chatResponse(request: Request, dismissedTodos?: string[], approvals?: ApprovalStore, children?: ChildStore) {
+export async function chatResponse(request: Request, dismissedTodos?: string[], approvals?: ApprovalStore, children?: ChildStore, shells?: ShellJournal) {
   const raw = await request.json() as ChatRequest;
   validate(raw);
   // Converting first reports unsupported history (old demo tool results, images for a text-only model) before streaming.
@@ -377,7 +378,7 @@ export async function chatResponse(request: Request, dismissedTodos?: string[], 
   // Attached documents and text too long to send whole are read by the agent, which can read them in pieces.
   if (hasAttachments(raw.messages) || hasLarge(raw.messages, (await measure(raw, "", [], false, { track: false })).budget)) {
     const { agentResponse } = await import("./agent");
-    return agentResponse(new Request(request.url, { method: "POST", body: JSON.stringify(raw), signal: request.signal }), dismissedTodos, approvals, children);
+    return agentResponse(new Request(request.url, { method: "POST", body: JSON.stringify(raw), signal: request.signal }), dismissedTodos, approvals, children, shells);
   }
   const started = Date.now();
   let finishReason: FinishReason = "stop";

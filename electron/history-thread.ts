@@ -1,3 +1,4 @@
+import type { ShellOperation } from "../src/lib/shell-session";
 import type { ChildOperation } from "../src/lib/children";
 /**
  * The history thread: owns the history database, the attachments folder and the data key, so encryption, the
@@ -68,6 +69,9 @@ const methods = {
   readAttachmentText: (id: string, version: string) => opened().folder.readText(id, version),
   writeAttachmentText: (id: string, version: string, text: string) => opened().folder.writeText(id, version, text),
 
+  shellRecords: (chatId: string) => opened().store.shellRecords(chatId),
+  changeShells: (chatId: string, operation: ShellOperation) => opened().store.changeShells(chatId, operation),
+  closeShells: () => opened().store.closeShells(),
   childRoutes: (chatId: string) => opened().store.childRoutes(chatId),
   readyChildren: () => opened().store.readyChildren(),
   childView: (chatId: string) => opened().store.childView(chatId),

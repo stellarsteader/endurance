@@ -1,3 +1,4 @@
+import type { ShellView } from "./shell-session";
 import type { ChildView } from "./children";
 import type { ApprovalNotificationAnswer } from "./approval-notification";
 import type { RuntimeId } from "./models";
@@ -168,6 +169,9 @@ export interface DesktopAPI {
   /** Removes a server with its saved key, headers and signed query. */
   removeConnection(id: string): Promise<void>;
   testConnection(id: string, test: ConnectionTest): Promise<RuntimeProbe>;
+  shellView(chatId: string, ephemeral?: boolean): Promise<ShellView[]>;
+  onShellUpdate(listener: (event: { chatId: string; record: ShellView }) => void): () => void;
+  stopShell(chatId: string, id: string): Promise<void>;
   childView(chatId: string, ephemeral?: boolean): Promise<ChildView>;
   readyChildChats(): Promise<string[]>;
   onChildChanged(listener: (event: { chatId: string; view: ChildView }) => void): () => void;

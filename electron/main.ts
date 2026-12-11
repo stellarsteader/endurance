@@ -1,5 +1,6 @@
+import { changeShellState, closeShellState, emptyShellState, mergeShellRecords, validShellControl, type ShellRecord, type ShellState, type ShellView } from "../src/lib/shell-session";
 import { childActive, childView, emptyChildren, inMemoryChildren, volatileChildren, type ChildOperation, type ChildRoute, type ChildView } from "../src/lib/children";
-import type { ChildWorkerRequest } from "./worker";
+import type { ChildWorkerRequest, ShellWorkerEvent } from "./worker";
 import { bindBrowserRun, browserMessage, closeBrowserRuns, endBrowserRun, registerBrowserIPC } from "./browser-ipc";
 import { browsersRunning, closeBrowsers, sendCloseActive, watchCloseActive } from "./browser-manager";
 import { app, BrowserWindow, ipcMain, Menu, MessageChannelMain, nativeImage, net, Notification, protocol, shell, utilityProcess } from "electron";
@@ -69,6 +70,43 @@ function clearChildChat(chatId: string) {
   worker?.postMessage({ type: "child:abort", id: chatId });
 }
 
+const localShells = new Map<string, ShellState>();
+const shellSnapshots = new Map<string, ShellView[]>();
+
+function publishShell(chatId: string, record: ShellView) {
+  const owner = childChats.get(chatId)?.owner;
+  const contents = owner && !owner.isDestroyed() ? owner : mainWindow?.webContents;
+  shellSnapshots.set(chatId, mergeShellRecords(shellSnapshots.get(chatId) ?? [], [record]));
+  if (contents && !contents.isDestroyed()) contents.send("shell:update", { chatId, record });
+}
+
+async function shellRecordsOf(chatId: string, ephemeral?: boolean) {
+  const stored = ephemeral || childChats.get(chatId)?.persistent === false
+    ? localShells.get(chatId)?.records ?? []
+    : await history("shellRecords", chatId);
+  return mergeShellRecords(stored, shellSnapshots.get(chatId) ?? []);
+}
+
+async function workerShellRequest(target: UtilityProcess, chatId: string, type: "shell:stop" | "shell:delete", body?: string) {
+  const { port1, port2 } = new MessageChannelMain();
+  try {
+    await new Promise<void>((resolve) => {
+      const exited = () => resolve();
+      target.once("exit", exited);
+      port1.once("message", () => { target.removeListener("exit", exited); resolve(); });
+      port1.start();
+      target.postMessage({ type, id: chatId, body }, [port2]);
+    });
+  } finally { port1.close(); }
+}
+
+async function clearChatShells(chatId: string) {
+  const target = worker;
+  if (target) await workerShellRequest(target, chatId, "shell:delete");
+  localShells.delete(chatId);
+  shellSnapshots.delete(chatId);
+}
+
 function childTarget(target: Partial<ChildRoute> | undefined) {
   if (!target || typeof target.connectionId !== "string" || typeof target.runtimeModelId !== "string") return;
   try {
@@ -115,8 +153,29 @@ function engine() {
   if (worker) return worker;
   // The worker keeps what it measures about runtimes (such as Ollama's parallel requests) in the app's data folder.
   const child = utilityProcess.fork(join(import.meta.dirname, "worker.js"), [], { serviceName: "Endurance local chat", stdio: "pipe", env: { ...process.env, ENDURANCE_STATE_DIR: app.getPath("userData") } });
-  child.on("message", (event: ChatEvent | CompactEvent | TitleEvent | AttachmentAsk | ChildWorkerRequest) => {
+  child.on("message", (event: ChatEvent | CompactEvent | TitleEvent | AttachmentAsk | ChildWorkerRequest | ShellWorkerEvent) => {
     // The worker asks for attached documents here: only this process holds the key that opens them.
+    if (event.type === "shell:update") {
+      if (childChats.has(event.chatId)) publishShell(event.chatId, event.record);
+      return;
+    }
+    if (event.type === "shell:change") {
+      void (async () => {
+        const chat = childChats.get(event.chatId);
+        if (!chat) throw new Error("This chat is closed.");
+        if (chat.persistent) return history("changeShells", event.chatId, event.operation);
+        const state = localShells.get(event.chatId) ?? emptyShellState();
+        localShells.set(event.chatId, state);
+        return changeShellState(state, event.operation);
+      })().then(
+        (record) => {
+          if (record && childChats.has(event.chatId)) publishShell(event.chatId, record);
+          child.postMessage({ type: "shell:answer", request: event.request, record });
+        },
+        (error: unknown) => child.postMessage({ type: "shell:answer", request: event.request, error: error instanceof Error ? error.message : "The shell session could not be saved." }),
+      ).catch(() => {});
+      return;
+    }
     if (event.type === "child:request") {
       void changeChildChat(event.chatId, event.operation).then(
         (result) => child.postMessage({ type: "child:answer", request: event.request, result }),
@@ -158,6 +217,12 @@ function engine() {
     }
     clients.clear();
     chatClients.clear();
+    void history("closeShells").then((entries) => {
+      for (const { chatId, records } of entries) for (const record of records) publishShell(chatId, record);
+    }).catch(() => {});
+    for (const [chatId, state] of localShells) for (const record of closeShellState(state)) publishShell(chatId, record);
+    for (const [chatId, records] of shellSnapshots) for (const record of records)
+      if (!record.id && record.status === "running") publishShell(chatId, { ...record, running: false, status: "closed", exitCode: null });
     for (const id of approvalPorts.keys()) closeApprovalPort(id);
     void history("interruptChildren").then((entries) => {
       for (const { chatId, view } of entries) publishChildren(chatId, view);
@@ -375,6 +440,7 @@ else {
           request.childModels = { explore: childTarget(models?.explore), work: childTarget(models?.work) };
           request.childRoutes = Object.fromEntries(Object.entries(routes).map(([id, route]) => [id, childTarget(route)]));
           request.childReady = view.unread || view.active;
+          request.shellHistory = (await shellRecordsOf(chatId, !persistent)).filter((record): record is ShellRecord => record.id !== undefined);
         }
         const checkpoint = decision && persistent ? await history("pendingApproval", persistent) : undefined;
         if (checkpoint) {
@@ -514,6 +580,15 @@ else {
       if (clients.get(id) !== event.sender) return;
       worker?.postMessage({ id, type: "cancel" }); recordCancel(id); clients.delete(id); closeApprovalPort(id); endBrowserRun(id);
     });
+    ipcMain.handle("shell:view", (event, chatId: string, ephemeral?: boolean) => {
+      trusted(event);
+      return shellRecordsOf(chatId, ephemeral);
+    });
+    ipcMain.handle("shell:stop", async (event, chatId: string, id: string) => {
+      trusted(event);
+      if (!validShellControl(id) || childChats.get(chatId)?.owner !== event.sender || !worker) return;
+      await workerShellRequest(worker, chatId, "shell:stop", id);
+    });
     ipcMain.handle("child:view", (event, chatId: string, ephemeral?: boolean) => {
       trusted(event);
       if (ephemeral && !childChats.has(chatId)) return childView(emptyChildren());
@@ -597,14 +672,15 @@ else {
     }, resolveConnection);
     registerWorkspaceIPC(trusted, () => resolveConnection("ollama")?.value);
     registerHistoryIPC(trusted, () => {
-      if (clients.size || compactions.size || [...inMemoryChildren.values()].some((state) => state.children.some(childActive)))
+      if (clients.size || compactions.size || [...shellSnapshots.values()].some((records) => records.some(({ status }) => status === "running")) || [...inMemoryChildren.values()].some((state) => state.children.some(childActive)))
         throw new Error("Stop active replies before changing the key.");
-    }, (id) => {
+    }, async (id) => {
       closeApprovalNotice(id);
       clearChildChat(id);
       const request = chatClients.get(id);
       if (request) { worker?.postMessage({ type: "cancel", id: request }); recordCancel(request); clients.delete(request); closeApprovalPort(request); endBrowserRun(request); }
       worker?.postMessage({ type: "stop-approval", id });
+      await clearChatShells(id);
     });
     registerAttachmentsIPC(trusted);
     registerFileUndoIPC(trusted, engine);
@@ -612,8 +688,9 @@ else {
     registerVoiceIPC(trusted, engine);
     registerExportIPC(trusted);
     registerTerminalIPC(trusted);
-    registerBrowserIPC(trusted, (id, owner) => {
+    registerBrowserIPC(trusted, async (id, owner) => {
       clearChildChat(id);
+      await clearChatShells(id);
       return deleteEphemeralBrowser(id, owner);
     });
     registerUpdatesIPC(trusted);

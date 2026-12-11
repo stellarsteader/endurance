@@ -1,3 +1,5 @@
+import { shellSessions } from "../src/harness/shell-sessions";
+import type { ShellJournal, ShellOperation, ShellRecord, ShellView } from "../src/lib/shell-session";
 import { abortChildAttempt, abortChildren } from "../src/harness/child-jobs";
 import type { ChildOperation, ChildResult, ChildStore } from "../src/lib/children";
 import type { ApprovalCheckpoint, ApprovalRequest, ApprovalStore } from "../src/lib/approval-checkpoint";
@@ -10,7 +12,7 @@ import { titleChat } from "../src/harness/title";
 import { agentResponse, discardVolatileApproval, dismissLiveTodos, editPendingPlan, usesAgent } from "../src/harness/agent";
 import { resumeResponse } from "../src/harness/resume";
 import { setVisibleChats } from "../src/harness/limit";
-import { stopAllShells } from "../src/harness/shell";
+import { stopAllShells, waitForShellCleanup } from "../src/harness/shell";
 import { setAttachmentFiles, type AttachmentAnswer, type AttachmentAsk } from "../src/harness/attachments";
 import type { ChatEvent, CompactEvent, TitleEvent } from "../src/lib/desktop";
 import { transcribeJob } from "../src/harness/transcribe";
@@ -79,9 +81,43 @@ export interface ChildWorkerRequest {
   operation: ChildOperation;
 }
 
-process.on("SIGTERM", () => { stopAllShells(); process.exit(0); });
+export type ShellWorkerEvent =
+  | { type: "shell:change"; chatId: string; request: number; operation: ShellOperation }
+  | { type: "shell:update"; chatId: string; record: ShellView };
+type ShellAnswer = { type: "shell:answer"; request: number; record?: ShellRecord; error?: string };
 
-process.parentPort.on("message", async ({ data, ports }: { ports: Electron.MessagePortMain[]; data: { id: string; type: string; body?: string; ids?: string[]; dismissedTodos?: string[] } | AttachmentAnswer | BrowserAnswer | { type: "child:answer"; request: number; result?: ChildResult; error?: string } }) => {
+const shellRequests = new Map<number, (answer: ShellAnswer) => void>();
+let shellSequence = 0;
+let shuttingDown = false;
+const shellJournal: ShellJournal = {
+  change: (chatId, operation) => shuttingDown ? Promise.resolve(undefined) : new Promise((resolve, reject) => {
+    const request = ++shellSequence;
+    shellRequests.set(request, (answer) => {
+      if (answer.error) reject(new Error(answer.error));
+      else resolve(answer.record);
+    });
+    process.parentPort.postMessage({ type: "shell:change", chatId, request, operation } satisfies ShellWorkerEvent);
+  }),
+  publish: (chatId, record) => { if (!shuttingDown) process.parentPort.postMessage({ type: "shell:update", chatId, record } satisfies ShellWorkerEvent); },
+};
+
+async function shutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  for (const controller of active.values()) controller.abort();
+  stopAllShells();
+  await waitForShellCleanup();
+  process.exit(0);
+}
+process.on("SIGTERM", () => void shutdown());
+
+process.parentPort.on("message", async ({ data, ports }: { ports: Electron.MessagePortMain[]; data: { id: string; type: string; body?: string; ids?: string[]; dismissedTodos?: string[] } | AttachmentAnswer | BrowserAnswer | { type: "child:answer"; request: number; result?: ChildResult; error?: string } | ShellAnswer }) => {
+  if (data.type === "shell:answer" && "request" in data) {
+    const answer = data as ShellAnswer;
+    shellRequests.get(answer.request)?.(answer);
+    shellRequests.delete(answer.request);
+    return;
+  }
   if (data.type === "child:answer" && "request" in data) {
     const answer = data as { request: number; result?: ChildResult; error?: string };
     childRequests.get(answer.request)?.(answer);
@@ -113,10 +149,17 @@ process.parentPort.on("message", async ({ data, ports }: { ports: Electron.Messa
   // These two carry no chat ID.
   if (data.type === "visible") { setVisibleChats((data as { ids?: string[] }).ids ?? []); return; }
   // The app is quitting: running commands are detached, so they are ended here before this process goes.
-  if (data.type === "shutdown") { stopAllShells(); process.exit(0); }
+  if (data.type === "shutdown") return shutdown();
+  if (shuttingDown) return;
   if (!("id" in data)) return;
   if (data.type === "dismiss-todos") { if (data.body) dismissLiveTodos(data.id, data.body); return; }
   if (data.type === "stop-approval") { await discardVolatileApproval(data.id); return; }
+  if (data.type === "shell:stop" || data.type === "shell:delete") {
+    if (data.type === "shell:delete") await shellSessions.delete(data.id);
+    else await shellSessions.stop({ chatId: data.id }, data.body);
+    ports[0]?.postMessage(true);
+    return;
+  }
   if (data.type === "child:abort") {
     if (data.body) abortChildAttempt(data.id, data.body);
     else abortChildren(data.id);
@@ -168,7 +211,7 @@ process.parentPort.on("message", async ({ data, ports }: { ports: Electron.Messa
       const approvals = ports[0] ? approvalStore(ports[0]) : undefined;
       const children = typeof body.id === "string" ? childStore : undefined;
       const respond = usesAgent(body) ? agentResponse : chatResponse;
-      const response = body.resume ? await resumeResponse(request) : await respond(request, data.dismissedTodos, approvals, children);
+      const response = body.resume ? await resumeResponse(request) : await respond(request, data.dismissedTodos, approvals, children, shellJournal);
       send({ id: data.id, type: "headers", status: response.status, headers: Object.fromEntries(response.headers) });
       const reader = response.body?.getReader();
       const decoder = new TextDecoder();

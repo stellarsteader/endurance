@@ -1,7 +1,7 @@
 import type { AppUIMessage } from "./types";
 import { isPlanCard, planOfCard, type PlanProposal } from "./plans";
 
-export const APPROVAL_KINDS = ["web_access", "fetch_access", "browser_access", "browser_sensitive", "plan_approval", "run_shell", "user_question"] as const;
+export const APPROVAL_KINDS = ["web_access", "fetch_access", "browser_access", "browser_sensitive", "plan_approval", "run_shell", "shell_input", "user_question"] as const;
 export type ApprovalKind = typeof APPROVAL_KINDS[number];
 type Part = AppUIMessage["parts"][number];
 type ApprovalPart = Extract<Part, { type: "dynamic-tool" }> & { toolName: ApprovalKind };

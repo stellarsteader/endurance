@@ -7,12 +7,13 @@
  *   files, git's settings and toolchains (closeHome); the person's own terminal keeps the home folder open;
  * - there is no network, name lookups included, unless the command asked for it and the person allowed it (needsApproval), whatever Internet
  *   Access says: web search being on must not let every command send what it read anywhere;
- * - a command runs for at most TIMEOUT_MS, then its whole process group is stopped.
+ * - a command keeps its sandbox and scratch directory until the process exits.
  * Windows has no sandbox, so every command asks first outside Full access (needsApproval).
  * Which commands ask first follows the chat's approval mode (needsApproval). Commands run in a login shell, so the
  * person's PATH (Homebrew, toolchains) applies as in their terminal.
  */
 import { spawn, spawnSync } from "node:child_process";
+import { StringDecoder } from "node:string_decoder";
 import { existsSync } from "node:fs";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
 import os from "node:os";
@@ -26,6 +27,7 @@ import type { Approval } from "../lib/types";
 import { within, type WorkspacePolicy } from "../lib/workspace-policy";
 
 export const TIMEOUT_MS = 120_000;
+const KILL_AFTER_MS = 2_000;
 /** Output kept for the chat; the model gets as much of its end as its room allows. */
 const KEEP = 1_000_000;
 
@@ -164,6 +166,7 @@ export interface SandboxPaths {
    * model may run. The person's terminal leaves it open, since they chose to run what they type.
    */
   closeHome?: boolean;
+  agentTty?: boolean;
 }
 
 /**
@@ -193,6 +196,7 @@ export function sandboxProfile(paths: SandboxPaths) {
     "(allow default)",
     "(deny file-write*)",
     writes,
+    paths.agentTty ? '(allow file-write-data (require-all (literal "/dev/tty") (vnode-type CHARACTER-DEVICE)))' : "",
     !paths.planning && paths.readOnly.length ? `(deny file-write* ${subpaths(paths.readOnly)})` : "",
     // Contents only: names and sizes stay visible, since tools walk parent folders (git finding its repository).
     paths.closeHome ? `(deny file-read-data ${subpaths([paths.home])})` : "",
@@ -289,8 +293,12 @@ const taskkill = () => path.join(process.env.SystemRoot ?? "C:\\Windows", "Syste
 
 /** Each running command's process group. Commands are detached, so without this they would outlive the chat process. */
 const groups = new Set<number>();
+let shuttingDown = false;
+const closing = new Set<Promise<ShellResult>>();
+export const waitForShellCleanup = () => Promise.allSettled(closing);
 /** Ends every running command at once, for when the chat process is about to end (an app quit). */
 export function stopAllShells() {
+  shuttingDown = true;
   for (const group of groups) {
     try {
       if (process.platform === "win32") spawnSync(taskkill(), ["/pid", String(group), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
@@ -308,12 +316,12 @@ interface CommandLaunch {
   env: NodeJS.ProcessEnv;
 }
 
-async function commandLaunch(options: RunOptions, tmp: string): Promise<CommandLaunch> {
+async function commandLaunch(options: RunOptions, tmp: string, terminal: boolean): Promise<CommandLaunch> {
   if (process.platform === "win32") {
     const env: NodeJS.ProcessEnv = personEnv(process.env);
     // Variable names are case-insensitive on Windows, so another spelling would be passed on too.
     for (const key of Object.keys(env)) if (/^(TEMP|TMP|TERM)$/i.test(key)) delete env[key];
-    return { file: powershell(), args: powershellArgs(options.command), env: { ...env, TEMP: tmp, TMP: tmp, TERM: "dumb", NO_COLOR: "1" } };
+    return { file: powershell(), args: powershellArgs(options.command), env: { ...env, TEMP: tmp, TMP: tmp, TERM: "dumb", NO_COLOR: "1", PAGER: "cat", GIT_PAGER: "cat" } };
   }
   const home = os.homedir();
   const access = await realAccess(options.policy);
@@ -332,6 +340,8 @@ async function commandLaunch(options: RunOptions, tmp: string): Promise<CommandL
     npm_config_cache: path.join(tmp, "npm"),
     PIP_CACHE_DIR: path.join(tmp, "pip"),
     NO_COLOR: "1",
+    PAGER: "cat",
+    GIT_PAGER: "cat",
     // Offline, package managers fail at once instead of retrying until the time limit (npm waited out two minutes).
     ...(options.network ? {} : { npm_config_fetch_retries: "0", PIP_RETRIES: "0" }),
   };
@@ -343,63 +353,145 @@ async function commandLaunch(options: RunOptions, tmp: string): Promise<CommandL
     return { file: bwrap, args: [...args, "--", linuxShell(), "-lc", options.command], env };
   }
   const { certificates } = await secretFiles(paths.projects, paths.blocked);
-  return { file: "/usr/bin/sandbox-exec", args: ["-p", sandboxProfile({ ...paths, certificates }), "/bin/zsh", "-lc", options.command], env };
+  return { file: "/usr/bin/sandbox-exec", args: ["-p", sandboxProfile({ ...paths, certificates, agentTty: terminal }), "/bin/zsh", "-lc", options.command], env };
+}
+
+export interface ShellProcess {
+  snapshot(): { output: string; characters: number };
+  done: Promise<ShellResult>;
+  write(input: string): Promise<void>;
+  stop(): void;
+}
+
+export async function launchShell(options: RunOptions, interactive = false): Promise<ShellProcess> {
+  options.signal.throwIfAborted();
+  if (shuttingDown) throw new Error("The app is closing.");
+  if (options.planning && !sandboxed()) throw new Error(PLANNING_SHELL_UNAVAILABLE);
+  const tmp = await realpath(await mkdtemp(path.join(os.tmpdir(), "endurance-shell-")));
+  const cleanup = async () => {
+    releasePlaceholders(tmp);
+    await rm(tmp, { recursive: true, force: true });
+  };
+  try {
+    const windows = process.platform === "win32";
+    const terminal = interactive && !windows;
+    const launch = await commandLaunch(options, tmp, terminal);
+    const pty = terminal ? await import("@lydell/node-pty") : undefined;
+    options.signal.throwIfAborted();
+    if (shuttingDown) throw new Error("The app is closing.");
+    let output = "";
+    let characters = 0;
+    let ended = false;
+    let stopping = false;
+    let procId: number | undefined;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+    let escalation: PromiseWithResolvers<void> | undefined;
+    const result = Promise.withResolvers<ShellResult>();
+    const done = result.promise.finally(cleanup);
+    const take = (data: string) => {
+      if (!data) return;
+      characters += data.length;
+      output = (output + data).slice(-KEEP);
+      options.onOutput?.(output);
+    };
+    const close = (exitCode: number | null, error?: Error) => {
+      if (ended) return;
+      ended = true;
+      const finish = () => {
+        clearTimeout(killTimer);
+        if (procId !== undefined) groups.delete(procId);
+        if (error) result.reject(error);
+        else result.resolve({ output, exitCode: stopping ? null : exitCode, timedOut: false });
+      };
+      if (!windows && escalation && procId !== undefined) {
+        try {
+          process.kill(-procId, 0);
+          void escalation.promise.then(finish);
+          return;
+        } catch {
+          // The group exited without needing SIGKILL.
+        }
+      }
+      finish();
+    };
+    let write: ShellProcess["write"];
+    let killWindows: (() => void) | undefined;
+    if (pty) {
+      // The same fallback size as the user's terminal. TERM remains dumb for command output.
+      const process = pty.spawn(launch.file, launch.args, { cwd: options.cwd, env: launch.env, name: "dumb", cols: 80, rows: 24 });
+      procId = process.pid;
+      process.onData((data) => take(data.replace(/\r\n/g, "\n")));
+      process.onExit(({ exitCode, signal }) => close(signal ? null : exitCode));
+      write = async (input) => { process.write(input); };
+    } else {
+      const child = spawn(launch.file, launch.args, { cwd: options.cwd, env: launch.env, detached: !windows, windowsHide: true,
+        stdio: [interactive ? "pipe" : "ignore", "pipe", "pipe"] });
+      procId = child.pid;
+      const stdout = new StringDecoder();
+      const stderr = new StringDecoder();
+      child.stdout?.on("data", (data) => take(stdout.write(data)));
+      child.stderr?.on("data", (data) => take(stderr.write(data)));
+      child.stdin?.on("error", () => {});
+      child.on("error", (error) => close(null, error));
+      child.on("close", (code) => {
+        take(stdout.end());
+        take(stderr.end());
+        close(code);
+      });
+      write = async (input) => {
+        if (!child.stdin?.writable) throw new Error("Standard input is closed.");
+        if (child.stdin.writableNeedDrain) throw new Error("Standard input is busy. Read output before trying again.");
+        child.stdin.write(input);
+      };
+      killWindows = () => { child.kill(); };
+    }
+    if (procId !== undefined) groups.add(procId);
+    closing.add(done);
+    void done.then(() => closing.delete(done), () => closing.delete(done));
+    const stop = () => {
+      if (ended || stopping || procId === undefined) return;
+      stopping = true;
+      const pid = procId;
+      if (windows) {
+        const kill = spawn(taskkill(), ["/pid", String(pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
+        kill.on("error", () => killWindows?.());
+        kill.on("exit", (code) => { if (code !== 0) killWindows?.(); });
+        return;
+      }
+      const signal = (name: NodeJS.Signals) => {
+        try { process.kill(-pid, name); } catch { /* Already gone. */ }
+      };
+      signal("SIGTERM");
+      escalation = Promise.withResolvers<void>();
+      killTimer = setTimeout(() => { signal("SIGKILL"); escalation?.resolve(); }, KILL_AFTER_MS);
+      killTimer.unref();
+    };
+    return {
+      snapshot: () => ({ output, characters }),
+      done,
+      write: async (input) => {
+        if (ended || stopping) throw new Error("The command is no longer running.");
+        await write(input);
+      },
+      stop,
+    };
+  } catch (error) {
+    await cleanup();
+    throw error;
+  }
 }
 
 export async function runShell(options: RunOptions): Promise<ShellResult> {
-  options.signal.throwIfAborted();
-  if (options.planning && !sandboxed()) throw new Error(PLANNING_SHELL_UNAVAILABLE);
-  const tmp = await realpath(await mkdtemp(path.join(os.tmpdir(), "endurance-shell-")));
-  const windows = process.platform === "win32";
-  let output = "";
+  const process = await launchShell(options);
   let timedOut = false;
+  const timer = setTimeout(() => { timedOut = true; process.stop(); }, options.timeoutMs ?? TIMEOUT_MS);
+  options.signal.addEventListener("abort", process.stop, { once: true });
+  if (options.signal.aborted) process.stop();
   try {
-    const launch = await commandLaunch(options, tmp);
-    options.signal.throwIfAborted();
-    return await new Promise<ShellResult>((resolve, reject) => {
-      // Detached on Windows would open a console window.
-      const child = spawn(launch.file, launch.args, { cwd: options.cwd, env: launch.env, detached: !windows, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
-      const group = child.pid;
-      if (group !== undefined) groups.add(group);
-      const stop = () => {
-        if (child.pid === undefined || child.exitCode !== null) return;
-        if (windows) {
-          spawn(taskkill(), ["/pid", String(child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" }).on("error", () => {});
-          return;
-        }
-        try {
-          process.kill(-child.pid, "SIGTERM");
-          setTimeout(() => child.exitCode === null && process.kill(-child.pid!, "SIGKILL"), 2000).unref();
-        } catch {
-          // Already gone.
-        }
-      };
-      const timer = setTimeout(() => {
-        timedOut = true;
-        stop();
-      }, options.timeoutMs ?? TIMEOUT_MS);
-      const abort = () => stop();
-      options.signal.addEventListener("abort", abort, { once: true });
-      const take = (chunk: Buffer) => {
-        output = (output + chunk.toString("utf8")).slice(-KEEP);
-        options.onOutput?.(output);
-      };
-      child.stdout.on("data", take);
-      child.stderr.on("data", take);
-      child.on("error", (error) => {
-        clearTimeout(timer);
-        reject(error);
-      });
-      child.on("close", (code) => {
-        clearTimeout(timer);
-        if (group !== undefined) groups.delete(group);
-        options.signal.removeEventListener("abort", abort);
-        resolve({ output, exitCode: code, timedOut });
-      });
-    });
+    return { ...await process.done, timedOut };
   } finally {
-    releasePlaceholders(tmp);
-    await rm(tmp, { recursive: true, force: true });
+    clearTimeout(timer);
+    options.signal.removeEventListener("abort", process.stop);
   }
 }
 

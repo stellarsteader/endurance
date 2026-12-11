@@ -1,3 +1,4 @@
+import { shellArgs } from "../lib/shell-session";
 import { browserEffect } from "../browser/commands";
 import { isBrowserTool, type BrowserTool } from "../browser/types";
 import { PLANNING_SHELL_UNAVAILABLE, sandboxed } from "./shell";
@@ -11,11 +12,15 @@ const effects: Record<Exclude<ToolName, BrowserTool>, Effect> = {
   web_search: "read", web_fetch: "read", read_document: "read", search_document: "read", use_skill: "read",
   edit: "act", write: "act", delete: "act",
   update_todos: "chat", propose_plan: "chat", ask_user: "chat", stop_child: "chat",
-  run_shell: "shell", delegate_task: "delegate",
+  run_shell: "shell", shell_session: "read", delegate_task: "delegate",
 };
 
 export function toolEffect(name: string, input?: unknown): Effect {
   if (isBrowserTool(name)) return browserEffect(name, input);
+  if (name === "shell_session") {
+    const args = shellArgs(input);
+    return args?.stop ? "chat" : args?.input ? "act" : "read";
+  }
   return Object.hasOwn(effects, name) ? effects[name as keyof typeof effects] : "act";
 }
 

@@ -1,5 +1,6 @@
 "use client";
 
+import { mergeShellRecords, type ShellView } from "@/lib/shell-session";
 import type { ChildView } from "@/lib/children";
 
 import { abilitiesOf } from "@/model-server/abilities";
@@ -438,6 +439,24 @@ function useSessionCore({
     return () => { received = true; remove(); };
   }, [ephemeral, thread.id, thread.temporary]);
 
+  const [shells, setShells] = useState<ShellView[]>([]);
+  useEffect(() => {
+    const desktop = window.endurance;
+    if (!desktop) return;
+    let disposed = false;
+    const remove = desktop.onShellUpdate(({ chatId, record }) => {
+      if (chatId === thread.id) setShells((current) => mergeShellRecords(current, [record]));
+    });
+    void desktop.shellView(thread.id, ephemeral || thread.temporary).then((records) => {
+      if (!disposed) setShells((current) => mergeShellRecords(records, current));
+    }).catch(() => {});
+    return () => { disposed = true; remove(); };
+  }, [ephemeral, thread.id, thread.temporary]);
+  const stopShell = useCallback(async (id: string) => {
+    try { await window.endurance?.stopShell(thread.id, id); }
+    catch { toast.error("Could not stop the command."); }
+  }, [thread.id]);
+
   const stopChildren = useCallback(async (id?: string) => {
     const request = chat.messages.findLast((message) => message.role === "user")?.id ?? "";
     try {
@@ -559,6 +578,8 @@ function useSessionCore({
       busy,
       pendingApproval,
       children: childState?.children,
+      shells,
+      stopShell,
       stopChildren,
       childrenActive: childState?.active ?? false,
       todos: todoState(chat.messages),
@@ -584,7 +605,7 @@ function useSessionCore({
       planFirst,
       choose,
     }),
-    [thread, chat, busy, pendingApproval, childState, stopChildren, queue, enqueue, removeQueued, sendNow, moveQueued, send, compact, workspaceTab, openWorkspace, focus, agentId, openAgent, openSideChat, ephemeral, active, waitStatus, model, effort, approval, planFirst, choose]
+    [thread, chat, busy, pendingApproval, childState, stopChildren, shells, stopShell, queue, enqueue, removeQueued, sendNow, moveQueued, send, compact, workspaceTab, openWorkspace, focus, agentId, openAgent, openSideChat, ephemeral, active, waitStatus, model, effort, approval, planFirst, choose]
   );
 
   return { value, runtime };

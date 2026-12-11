@@ -21,8 +21,8 @@ import { LEAST_TODOS, MOST_TODOS, TODO_STATES } from "../lib/todos";
 import type { AppUIMessage, CotKind } from "../lib/types";
 import { MAX_PLAN_STEPS, PLAN_DETAIL_LENGTH, PLAN_TITLE_LENGTH } from "../lib/plans";
 
-export type ToolName = BrowserTool | "list_files" | "search_files" | "read_files" | "edit" | "write" | "delete" | "run_shell" | "web_search" | "web_fetch" | "read_document" | "search_document" | "update_todos" | "propose_plan" | "ask_user" | "use_skill" | "delegate_task" | "stop_child";
-export const TOOL_NAMES: readonly ToolName[] = ["list_files", "search_files", "read_files", "edit", "write", "delete", "run_shell", "web_search", "web_fetch", "read_document", "search_document", "update_todos", "propose_plan", "ask_user", "use_skill", "delegate_task", "stop_child", ...BROWSER_TOOLS];
+export type ToolName = BrowserTool | "list_files" | "search_files" | "read_files" | "edit" | "write" | "delete" | "run_shell" | "shell_session" | "web_search" | "web_fetch" | "read_document" | "search_document" | "update_todos" | "propose_plan" | "ask_user" | "use_skill" | "delegate_task" | "stop_child";
+export const TOOL_NAMES: readonly ToolName[] = ["list_files", "search_files", "read_files", "edit", "write", "delete", "run_shell", "shell_session", "web_search", "web_fetch", "read_document", "search_document", "update_todos", "propose_plan", "ask_user", "use_skill", "delegate_task", "stop_child", ...BROWSER_TOOLS];
 export const isTool = (value: unknown): value is ToolName => TOOL_NAMES.includes(value as ToolName);
 /** Subagents one delegate_task call may start. */
 export const MAX_SUBAGENTS = 3;
@@ -73,7 +73,7 @@ const SPECS: Record<ToolName, { description: string; parameters: object }> = {
   },
   run_shell: sandboxed()
     ? {
-        description: `Run a shell command (${shellName()}) in a project folder, for builds, tests, git and checks. For reading, finding, changing or deleting files, the file tools work better: they follow each folder's access, and the user can undo their changes, which is not possible for a command's changes. It runs sandboxed: it writes only in Read & write folders, cannot open secrets or No access folders, has no network unless you set network, and stops after 2 minutes. Commands may need the user's approval.`,
+        description: `Run a sandboxed ${shellName()} command in a project folder. Prefer flags that avoid prompts. A slow command returns a handle and keeps running. Use shell_session to read output or answer a prompt. Commands may need approval.`,
         parameters: object(
           {
             command: text("The command."),
@@ -84,10 +84,17 @@ const SPECS: Record<ToolName, { description: string; parameters: object }> = {
         ),
       }
     : {
-        description:
-          "Run a PowerShell command in a project folder, for builds, tests, git and checks. For reading, finding, changing or deleting files, the file tools work better: they follow each folder's access, and the user can undo their changes, which is not possible for a command's changes. There is no sandbox on Windows: a command can read and change anything the user's account can and reach the internet, so the user is asked first unless they gave full access. It stops after 2 minutes.",
+        description: "Run a PowerShell command in a project folder without a sandbox. Prefer flags that avoid prompts. A slow command returns a handle and keeps running. Use shell_session to read output or send input. Commands may need approval.",
         parameters: object({ command: text("The command."), cwd: text("Folder to run in, as listed; the first project folder when left out.") }, ["command"]),
       },
+  shell_session: {
+    description: "Read new output from a shell handle, send input, or stop it. Include the trailing newline if the command expects Enter. Sending input may need approval.",
+    parameters: object({
+      id: text("The shell handle."),
+      input: text("Text to send to standard input."),
+      stop: { type: "boolean", description: "True to stop the command." },
+    }, ["id"]),
+  },
   web_search: {
     description: `Search the internet. Results are numbered sources with titles and short excerpts; read a page in full with web_fetch. For recent topics include the year (${new Date().getFullYear()}).`,
     parameters: object(
@@ -361,6 +368,7 @@ const TRACE: Record<Exclude<ToolName, BrowserTool>, { kind: CotKind; verbs: read
   edit: { kind: "write", verbs: ["Editing", "Edited", "edit"] },
   write: { kind: "write", verbs: ["Writing", "Wrote", "write"] },
   delete: { kind: "write", verbs: ["Deleting", "Deleted", "delete"] },
+  shell_session: { kind: "verify", verbs: ["Reading output from", "Read output from", "read output from"] },
   run_shell: { kind: "verify", verbs: ["Running", "Ran", "run"] },
   web_search: { kind: "web", verbs: ["Searching the web for", "Searched the web for", "search the web for"] },
   web_fetch: { kind: "page", verbs: ["Reading", "Read", "read"] },
@@ -380,6 +388,7 @@ function subject(name: ToolName, args: Args) {
   if (name === "web_search") return `“${args.query ?? ""}”`;
   if (name === "web_fetch") return args.url?.replace(/^https?:\/\//, "").slice(0, 80) || "a page";
   if (name === "use_skill") return args.skill || "a skill";
+  if (name === "shell_session") return args.id || "a shell session";
   if (name === "run_shell") return `\`${(args.command ?? "").replace(/\s+/g, " ").slice(0, 80)}\``;
   if (name === "update_todos") return "the to-do list";
   if (name === "propose_plan") return args.title ? `a plan: ${args.title}` : "a plan";

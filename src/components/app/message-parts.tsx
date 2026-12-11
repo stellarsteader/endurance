@@ -953,14 +953,15 @@ function shellDetail(ran: ShellOutput | undefined, asking: boolean, unknown: boo
  * nobody can answer any more shows as expired (`expired`).
  */
 function ToolBlock({ part, live, expired }: { part: ToolPartLike; live: boolean; expired: boolean }) {
-  const { chat, model, thread } = useSession();
+  const { chat, model, thread, shells } = useSession();
   // A chat whose model runs elsewhere already leaves the local machine; the card must not promise otherwise.
   const location = model.location;
   const elsewhere = location === "private" || location === "public";
   const name = toolNameOf(part);
   const approval = "approval" in part ? part.approval : undefined;
   const asking = part.state === "approval-requested" && !expired && pendingApprovalOf(chat.messages)?.part.toolCallId === part.toolCallId;
-  const [open, setOpen] = useState(asking || part.state === "output-error");
+  const [open, setOpen] = useState(asking || part.state === "output-error" ||
+    (name === "shell_session" && typeof (part.input as { input?: unknown } | undefined)?.input === "string"));
   // A card that starts asking for approval opens; adjusted while rendering rather than in an effect.
   const [wasAsking, setWasAsking] = useState(asking);
   if (asking !== wasAsking) {
@@ -974,7 +975,8 @@ function ToolBlock({ part, live, expired }: { part: ToolPartLike; live: boolean;
 
   const title = ("title" in part && (part.title as string | undefined)) || TOOL_TITLES[name] || name;
   const denied = part.state === "output-denied" || (part.state === "approval-responded" && approval?.approved === false);
-  const unknown = !live && outcomeUnknown(part);
+  const session = name === "run_shell" ? shells.find(({ callId }) => callId === part.toolCallId) : undefined;
+  const unknown = !live && !session && outcomeUnknown(part);
   const running = live && (part.state === "input-streaming" || part.state === "input-available" || (name === "run_shell" && part.state === "output-available" && Boolean((part.output as ShellOutput | undefined)?.running)));
 
   const web = name === "web_access";
@@ -1011,15 +1013,43 @@ function ToolBlock({ part, live, expired }: { part: ToolPartLike; live: boolean;
     );
   }
 
+  const shellStep = name === "shell_session" || name === "shell_input" ? (part.input as {
+    id?: string; input?: string; stop?: boolean; command?: string; prompt?: string;
+  } | undefined) : undefined;
+  const shellStepOutput = shellStep ? part.output as { status?: string; stdout?: string } | undefined : undefined;
+  if (shellStep) {
+    const input = shellStep.input;
+    return (
+      <TraceRow
+        detail={part.errorText || (asking ? "Needs approval" : denied ? "Denied" : shellStepOutput?.status)}
+        icon={<TerminalSquareIcon />}
+        label={input !== undefined ? asking ? "Send input" : denied || part.errorText ? "Input" : "Sent input" : shellStep.stop ? "Stopped command" : "Read output"}
+        onToggle={() => setOpen((value) => !value)}
+        open={open}
+      >
+        {shellStep.command && <QuietPre>{shellStep.command}</QuietPre>}
+        {shellStep.prompt && <QuietPre>{shellStep.prompt}</QuietPre>}
+        {input !== undefined && <QuietPre>{JSON.stringify(input)}</QuietPre>}
+        {shellStepOutput?.stdout && <QuietPre>{shellStepOutput.stdout}</QuietPre>}
+        {asking && (
+          <div className="flex gap-2 py-1">
+            <Button className="h-7 rounded-[6px] text-[12px]" onClick={() => respond(false)} size="sm" variant="outline">Deny</Button>
+            <Button className="h-7 rounded-[6px] text-[12px]" onClick={() => respond(true)} size="sm">Send</Button>
+          </div>
+        )}
+      </TraceRow>
+    );
+  }
+
   const shell = name === "run_shell" ? (part.input as { command?: string; cwd?: string; folderName?: string; network?: boolean; untrusted?: string[] } | undefined) : undefined;
   // Parts of the command that came from a file or page the agent read (harness/untrusted), asked about in every mode.
   const untrusted = Array.isArray(shell?.untrusted) ? shell.untrusted.filter((item): item is string => typeof item === "string") : [];
   const command = shell?.command;
   const canRemember = keys.length > 0 && !shell?.network && !untrusted.length && (!thread.projectId || Boolean(shell?.folderName));
-  const ran = name === "run_shell" && part.state === "output-available" ? (part.output as ShellOutput) : undefined;
+  const ran = session ?? (name === "run_shell" && part.state === "output-available" ? (part.output as ShellOutput) : undefined);
   const readText = name === "read_file" ? textOf(part.output, "content") : null;
   const searchFiles = name === "grep" ? filesOf(part.output) : null;
-  const stdout = name === "run_shell" && part.state === "output-available" ? textOf(part.output, "stdout") : null;
+  const stdout = ran?.stdout;
   const expandable = Boolean(asking || readText || searchFiles || stdout || part.errorText);
 
   let icon = <TerminalSquareIcon />;
@@ -1049,7 +1079,8 @@ function ToolBlock({ part, live, expired }: { part: ToolPartLike; live: boolean;
     : denied
     ? "Denied"
     : shell
-      ? shellDetail(ran, asking, unknown, lapsed)
+      ? session?.status === "closed" ? "Ended when the app closed" : ran?.running && (session?.id || ran.sessionId) ? "Still running"
+        : session?.id && session.status === "exited" ? `Exit ${session.exitCode}` : shellDetail(ran, asking, unknown, lapsed)
       : (web || site) && part.state === "output-available"
         ? "Allowed"
         : (web || site || sensitive) && asking
@@ -1084,9 +1115,9 @@ function ToolBlock({ part, live, expired }: { part: ToolPartLike; live: boolean;
                 ? "This sends search terms and page addresses to the internet. Turn Internet Access off to stop web requests from this chat."
                 : "This sends search terms and page addresses to the internet. Turn Internet Access off to keep the chat local."
             ) : platform === "win32" ? (
-              `Runs in ${shell?.cwd ?? "the project"} without a sandbox. It can change any file your account can and use the internet. It stops after 2 minutes.`
+              `Runs in ${shell?.cwd ?? "the project"} without a sandbox. It can change any file your account can and use the internet. It can keep running after the reply ends.`
             ) : (
-              `Runs in ${shell?.cwd ?? "the project"}. It can change files only in Read & write folders${shell?.network ? "" : " and has no internet"}, and stops after 2 minutes.`
+              `Runs in ${shell?.cwd ?? "the project"}. It can change files only in Read & write folders${shell?.network ? "" : " and has no internet"}. It can keep running after the reply ends.`
             )}
           </p>
           {site?.url && <QuietPre>{site.url}</QuietPre>}

@@ -30,7 +30,9 @@ const waitsOnApproval = (message: AppUIMessage) => message.parts.some((part) => 
 export function outcomeUnknown(part: AppUIMessage["parts"][number]) {
   if (!isToolPart(part)) return false;
   if (part.state === "input-streaming" || part.state === "input-available") return true;
-  return toolNameOf(part) === "run_shell" && part.state === "output-available" && Boolean((part.output as ShellOutput | undefined)?.running);
+  if (toolNameOf(part) !== "run_shell" || part.state !== "output-available") return false;
+  const output = part.output as ShellOutput | undefined;
+  return Boolean(output?.running && !output.sessionId);
 }
 
 function unknownSteps(message: AppUIMessage) {

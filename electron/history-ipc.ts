@@ -72,7 +72,7 @@ function send<K extends keyof HistoryMethods>(method: K, ...args: Parameters<His
 
 let opening: Promise<void> | undefined;
 let opened = false;
-let recoveredChildren = false;
+let recoveredWork = false;
 function open() {
   opening ??= start().catch((error: unknown) => {
     opening = undefined;
@@ -96,7 +96,11 @@ async function start() {
     throw new VaultLocked();
   }
   await acknowledgeBrowserCleanup(removed);
-  if (!recoveredChildren) { await send("interruptChildren"); recoveredChildren = true; }
+  if (!recoveredWork) {
+    await send("interruptChildren");
+    await send("closeShells");
+    recoveredWork = true;
+  }
   opened = true;
 }
 
@@ -244,7 +248,7 @@ export function recordCancel(id: string) {
   recordEvent({ id, type: "error", message: "Cancelled" });
 }
 
-export function registerHistoryIPC(trusted: (event: IpcMainInvokeEvent | IpcMainEvent) => void, idle: () => void, deletedChat: (id: string) => void) {
+export function registerHistoryIPC(trusted: (event: IpcMainInvokeEvent | IpcMainEvent) => void, idle: () => void, deletedChat: (id: string) => void | Promise<void>) {
   ipcMain.handle("history:sessions", (event) => {
     trusted(event);
     return history("listSessions");
@@ -263,7 +267,7 @@ export function registerHistoryIPC(trusted: (event: IpcMainInvokeEvent | IpcMain
   ipcMain.handle("history:delete-session", async (event, id: string, browserIds: unknown) => {
     trusted(event);
     const ids = browserCleanupIds(browserIds);
-    for (const chatId of new Set([id, ...ids])) deletedChat(chatId);
+    await Promise.all([...new Set([id, ...ids])].map(deletedChat));
     await history("deleteSession", id, ids);
     await acknowledgeBrowserCleanup(await removeBrowserProfiles(ids, event.sender));
   });
@@ -277,7 +281,7 @@ export function registerHistoryIPC(trusted: (event: IpcMainInvokeEvent | IpcMain
       throw new Error("Stop running chats first.");
     }
     const { browserIds: deleted, ...result } = await send("deleteAllChats", browserIds);
-    for (const id of deleted) deletedChat(id);
+    await Promise.all(deleted.map(deletedChat));
     await acknowledgeBrowserCleanup(await removeBrowserProfiles(deleted, event.sender));
     return result;
   });

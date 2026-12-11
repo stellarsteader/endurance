@@ -1,3 +1,6 @@
+import { mergeShellRecords, shellArgs, shellStatus, type ShellJournal, type ShellRecord } from "../lib/shell-session";
+import type { ShellOutput } from "../lib/types";
+import { memoryShellJournal, shellSessions, SHELL_UPDATE_MS, SHOWN_OUTPUT, type ShellRead, type ShellSessions } from "./shell-sessions";
 import { childNote, childReport, publicChild, reportText, volatileChildren, type Child, type ChildDraft, type ChildReport, type ChildRoute, type ChildStore, type ChildTarget } from "../lib/children";
 import { launchChild, stopChildren, withinPath } from "./child-jobs";
 /**
@@ -35,7 +38,7 @@ import { thinkingRequest } from "./thinking";
 import { learnOutput, measure, modelProfile, nextCompactionPlan, recheckWindow, windowFromError, withLiveWindow } from "./profile/models";
 import { findSkill, readSkill, skillBudget, skillCatalog } from "./skills";
 import { AccessDenied, Workspace } from "./workspace-tools";
-import { needsApproval, PLANNING_SHELL_READ_ONLY, refusedHomePaths, runShell, sandboxed, shellAvailable, TIMEOUT_MS, triedNetwork } from "./shell";
+import { needsApproval, PLANNING_SHELL_READ_ONLY, refusedHomePaths, sandboxed, shellAvailable, triedNetwork } from "./shell";
 import { planningRefusal, toolEffect } from "./plan-policy";
 import os from "node:os";
 import { MAX_KEY, commandKeys } from "../lib/command-key";
@@ -74,6 +77,7 @@ import { runtimeHasModel } from "./runtime";
 
 export interface AgentRequest extends ChatRequest {
   browserAvailable?: boolean;
+  shellHistory?: ShellRecord[];
   workspace?: WorkspacePolicy;
   skills?: { name: string; description: string; content: string }[];
   projectName?: string;
@@ -269,17 +273,19 @@ interface Abilities {
   plan?: boolean;
   /** Shell commands, sandboxed to the project's folders (./shell). */
   shell?: boolean;
+  shellSessions?: boolean;
   /** Reading and searching only, as an explore subagent: no file changes and no shell. */
   readOnly?: boolean;
 }
 const toolsFor = (abilities: Abilities, coordinator: boolean): ToolName[] => [
   ...(abilities.files ? ((abilities.readOnly ? ["list_files", "search_files", "read_files"] : ["list_files", "search_files", "read_files", "edit", "write", "delete"]) as ToolName[]) : []),
   ...(abilities.shell ? (["run_shell"] as ToolName[]) : []),
+  ...(abilities.shell || abilities.shellSessions ? (["shell_session"] as ToolName[]) : []),
   ...(abilities.web ? (["web_search", "web_fetch"] as ToolName[]) : []),
   ...(coordinator && abilities.web && abilities.browser ? BROWSER_TOOLS.filter((name) => name !== "browser_take_screenshot" || abilities.browserVision) : []),
   // Offered with the shell and the files too, whose long output or long PDF becomes a document mid-run: the tool list
   // stays the same through the run, so the runtime's cached prompt holds when the first one appears.
-  ...(abilities.documents || abilities.shell || abilities.files ? (["read_document", "search_document"] as ToolName[]) : []),
+  ...(abilities.documents || abilities.shell || abilities.shellSessions || abilities.files ? (["read_document", "search_document"] as ToolName[]) : []),
   ...(coordinator && (abilities.changes || abilities.todos || abilities.plan) ? (["update_todos"] as ToolName[]) : []),
   ...(coordinator && (abilities.changes || abilities.plan) ? (["propose_plan"] as ToolName[]) : []),
   ...(coordinator && abilities.skills ? (["use_skill"] as ToolName[]) : []),
@@ -373,6 +379,8 @@ interface Run {
   todoNote?: string;
   /** The turn whose text answer was followed by where the approved plan stands (planLeftOpen). */
   planNoted?: number;
+  shellOwner?: string;
+  shellNoticed?: Set<string>;
   /** For a work subagent given paths: the only files and folders it may change. */
   limitTo?: string[];
   failures: number;
@@ -576,6 +584,8 @@ interface Env {
    * run's earlier steps. Changes the run's history; false when there was nothing left to summarize.
    */
   compact?: (run: Run, plan: Awaited<ReturnType<typeof measure>>) => Promise<boolean>;
+  shellJournal: ShellJournal;
+  shellSessions: ShellSessions;
   beforeCall?: () => Promise<void>;
   acceptChildren?: () => void;
   checkpointChild?: () => Promise<void>;
@@ -637,10 +647,6 @@ function questionOutcome(decision: Decision | undefined): Outcome {
   return { text: "The user skipped the question. Go on with your best judgment and say briefly what you assumed." };
 }
 
-/** Output the chat keeps of a command, and how often it shows more while the command runs. */
-const SHOWN_OUTPUT = 100_000;
-const SHELL_UPDATE_MS = 200;
-
 /** Where a command runs, as the approval card and the sandbox need it; throws AccessDenied for a folder without access. */
 async function shellTarget(env: Env, args: Args) {
   const { workspace } = env;
@@ -701,7 +707,7 @@ async function shellCall(run: Run, env: Env, call: StreamedToolCall, args: Args,
     env.writer.write({ type: "tool-input-available", toolCallId, toolName: "run_shell", input: { command, cwd: label, network }, dynamic: true });
     env.view.card?.(toolCallId, wording("run_shell", args).done);
   }
-  const show = (output: string, done?: { exitCode: number | null; timedOut?: boolean }) =>
+  const show = (output: string, done?: Partial<ShellOutput>) =>
     env.writer.write({
       type: "tool-output-available",
       toolCallId,
@@ -716,9 +722,10 @@ async function shellCall(run: Run, env: Env, call: StreamedToolCall, args: Args,
   const tracked = env.coordinator ? undefined : writeScope ?? env.workspace.policy.folders.filter(({ access }) => access === "write").map(({ path }) => path);
   const before = tracked ? await env.workspace.shellFileStamps(tracked, env.signal) : undefined;
   let shown = 0;
-  let result;
+  let read: ShellRead;
+  let wrote: string[] | undefined;
   try {
-    result = await runShell({
+    read = await env.shellSessions.start({ chatId: run.chatId, owner: run.shellOwner, callId: toolCallId, policyKey: shellPolicy(env), cwd }, {
       command,
       cwd,
       policy: env.workspace.policy,
@@ -731,6 +738,14 @@ async function shellCall(run: Run, env: Env, call: StreamedToolCall, args: Args,
         shown = Date.now();
         show(output);
       },
+    }, env.shellJournal, async () => {
+      if (!tracked || !before) return;
+      const after = await env.workspace.shellFileStamps(tracked);
+      wrote = [...new Set([...before.keys(), ...after.keys()])].filter((file) => before.get(file) !== after.get(file)).map((file) => env.workspace.label(file));
+      if (wrote.length) {
+        run.written.push(...wrote);
+        await env.checkpointChild?.();
+      }
     });
   } catch (error) {
     if (env.signal.aborted) throw error;
@@ -738,39 +753,115 @@ async function shellCall(run: Run, env: Env, call: StreamedToolCall, args: Args,
     show(message, { exitCode: null });
     return { text: `Failed: ${message}`, failed: message.slice(0, 120) };
   }
-  show(result.output, { exitCode: result.exitCode, timedOut: result.timedOut });
-  // A failing command is a result like any other; only what kept it from running counts as a failure.
-  const status = result.timedOut ? `stopped after ${TIMEOUT_MS / 60_000} minutes` : result.exitCode === null ? "stopped" : `exit code ${result.exitCode}`;
+  const { record, result } = read;
+  show(read.full, record ? { sessionId: record.id, running: record.status === "running", exitCode: record.exitCode } : { exitCode: result!.exitCode });
+  if (record && result) noticeShell(run, env, record.id);
+  const status = record ? `${record.id} ${shellStatus(record)}` : result!.exitCode === null ? "stopped" : `exit code ${result!.exitCode}`;
   const header = `$ ${command}\n(${status}${cwd === env.workspace.policy.folders[0]?.path ? "" : `, in ${label}`})\n`;
-  // What the sandbox refused, said plainly, so the model does not take it for a missing file or a broken network.
-  const refused = refusedHomePaths(result.output, os.homedir()).filter((file) => !run.planning || !rootOf(env.workspace.policy, file));
-  const notes = [
-    run.planning && result.exitCode !== 0 ? PLANNING_SHELL_READ_ONLY : "",
-    writeScope && result.exitCode !== 0 ? (writeScope.length
+  const notes = shellDiagnostics(run, env, read, { planning: run.planning, network, writeScope });
+  return { text: shellPreview(run, env, read, command, header, room, notes), wrote: env.coordinator ? wrote : undefined };
+}
+
+const shellPolicy = (env: Env) => JSON.stringify([env.body.projectId, env.workspace.policy]);
+const COMMAND_ENDED = "The command is no longer running.";
+
+function noticeShell(run: Run, env: Env, id: string) {
+  run.shellNoticed?.add(id);
+  if (env.coordinator) env.writer.write({ type: "data-shell-noticed", id, data: { ids: [id] } });
+}
+
+function shellDiagnostics(run: Run, env: Env, read: ShellRead, scope: { planning?: boolean; network: boolean; writeScope?: string[] }) {
+  const { planning, network, writeScope } = scope;
+  const failed = !!read.result && read.result.exitCode !== 0;
+  const refused = refusedHomePaths(read.output, os.homedir()).filter((file) => !run.planning || !rootOf(env.workspace.policy, file));
+  return [
+    planning && failed ? PLANNING_SHELL_READ_ONLY : "",
+    writeScope && failed ? (writeScope.length
       ? `The sandbox allows writes only to ${writeScope.map((root) => env.workspace.label(root)).join(", ")} and its temporary directory.`
       : "The sandbox allows writes only to its temporary directory. The assignment's paths are no longer writable.") : "",
     refused.length ? `The sandbox does not let commands read these, outside the project in the home folder: ${refused.join(", ")}. Ask the user if the work needs them.` : "",
-    sandboxed() && !network && result.exitCode !== 0 && triedNetwork(result.output) ? "This command ran without network. To reach the internet, call run_shell again with network set to true; the user approves it on a card. Internet Access does not affect commands." : "",
+    sandboxed() && !network && failed && triedNetwork(read.output) ? "This command ran without network. To reach the internet, call run_shell again with network set to true; the user approves it on a card. Internet Access does not affect commands." : "",
   ].filter(Boolean);
-  // At most one document piece of output, however much room is free: a recursive listing or a verbose install
-  // costs a few thousand tokens, not half the window. Codex (10 KB) and Claude Code (30,000 characters) cap what the
-  // model sees of a command in the same range; the card still shows all of it.
+}
+
+function shellPreview(run: Run, env: Env, read: ShellRead, command: string, header: string, room: number, notes: string[] = []) {
+  if (read.dropped) notes.push("Older output no longer fits in the retained buffer.");
   const limit = Math.min(charsFor(room, run.ratio), charsFor(pieceTokens(env.body.contextWindow), run.ratio));
   let keep = Math.max(200, limit - header.length - 80 - notes.join(" ").length);
-  // What is left out stays readable, as OpenCode and Claude Code keep long output in a file the model can search.
-  if (result.output.length > keep) {
-    const document = makeDocument(`D${run.documents.length + 1}`, `The output of \`${command.length > 60 ? `${command.slice(0, 60)}…` : command}\``, result.output, env.body.contextWindow, true);
-    run.documents.push(document);
+  if (read.output.length > keep || (read.record && read.full.length > read.output.length)) {
+    const name = read.record ? `Output of shell ${read.record.id}` : `The output of \`${command.length > 60 ? `${command.slice(0, 60)}…` : command}\``;
+    const existing = read.record ? run.documents.findIndex((document) => document.name === name) : -1;
+    const id = run.documents[existing]?.id ?? `D${run.documents.length + 1}`;
+    const document = makeDocument(id, name, read.full, env.body.contextWindow, true);
+    if (existing < 0) run.documents.push(document);
+    else run.documents[existing] = document;
     env.abilities.documents = true;
-    const note = `The output is ${document.lines} lines, about ${document.tokens} tokens, so only its start and end are shown. All of it is document ${document.id} in ${document.pieces.length} pieces: find something in it with search_document, or read pieces with read_document.`;
+    const note = read.record
+      ? `The retained output is document ${id}. Read it with read_document.`
+      : `The output is ${document.lines} lines, about ${document.tokens} tokens, so only its start and end are shown. All of it is document ${id} in ${document.pieces.length} pieces: find something in it with search_document, or read pieces with read_document.`;
     notes.push(note);
     keep = Math.max(200, keep - note.length);
   }
-  const after = tracked ? await env.workspace.shellFileStamps(tracked) : undefined;
-  const wrote = before && after
-    ? [...new Set([...before.keys(), ...after.keys()])].filter((file) => before.get(file) !== after.get(file)).map((file) => env.workspace.label(file))
-    : undefined;
-  return { text: header + (headAndTail(result.output, keep) || "(no output)") + (notes.length ? `\n\n${notes.join("\n")}` : ""), wrote };
+  return header + (headAndTail(read.output, keep) || (read.record ? "(no new output)" : "(no output)")) + (notes.length ? `\n\n${notes.join("\n")}` : "");
+}
+
+const shellRecords = (run: Run, env: Env) => mergeShellRecords(
+  (env.body.shellHistory ?? []).filter((record) => record.owner === run.shellOwner),
+  env.shellSessions.records(run.chatId, run.shellOwner),
+);
+
+async function inputAllowed(task: NonNullable<ReturnType<typeof shellSessions.find>>, env: Env) {
+  if (!env.abilities.shell || shellPolicy(env) !== task.policyKey) return false;
+  try { return (await env.workspace.shellDirectory(task.cwd)).cwd === task.cwd; } catch { return false; }
+}
+
+async function manageShell(run: Run, env: Env, call: StreamedToolCall, room: number): Promise<Outcome> {
+  const args = shellArgs(call.input);
+  if (!args) return { text: "Use a shell handle. Supply at most one of input and stop.", failed: "Invalid shell session" };
+  const { id, input, stop } = args;
+  const decision = run.decisions.get(call.id);
+  if (decision && !decision.approved) return { text: "The user denied sending input.", blocked: "Denied" };
+  const fail = (text: string) => {
+    if (decision) env.writer.write({ type: "tool-output-error", toolCallId: decision.toolCallId, errorText: text, dynamic: true });
+    return { text, failed: text };
+  };
+  const task = env.shellSessions.find(run.chatId, id, run.shellOwner);
+  const saved = task ? undefined : shellRecords(run, env).find((record) => record.id === id);
+  if (!task && !saved && !decision) return fail(`Unknown shell session ${id}.`);
+  if (input !== undefined) {
+    const exitCode = task?.result?.exitCode ?? saved?.exitCode;
+    const ended = exitCode == null ? COMMAND_ENDED : `${COMMAND_ENDED} ${id} exited with code ${exitCode}.`;
+    if (!task || task.result) return fail(ended);
+    if (!await inputAllowed(task, env)) return fail("The command's folder or access changed. Input was not sent.");
+    if ((env.body.approval ?? "ask") === "ask" && !decision) return fail("Sending input needs the user's approval.");
+  }
+  const toolCallId = decision?.toolCallId ?? `shell-session-${crypto.randomUUID()}`;
+  if (!decision && env.coordinator) {
+    env.writer.write({ type: "tool-input-available", toolCallId, toolName: "shell_session", input: args, dynamic: true });
+    env.view.card?.(toolCallId, stop ? "Stopped command" : input !== undefined ? "Sent input" : "Read output");
+  }
+  if (!task) {
+    if (!saved) return fail(COMMAND_ENDED);
+    noticeShell(run, env, id);
+    const status = `${id} ${shellStatus(saved)}.`;
+    if (env.coordinator) env.writer.write({ type: "tool-output-available", toolCallId, output: { status }, dynamic: true });
+    return { text: status };
+  }
+  let read;
+  try {
+    read = await env.shellSessions.manage(task, env.signal, input, stop);
+  } catch (error) {
+    if (env.signal.aborted) throw error;
+    const text = error instanceof Error ? error.message : "The shell session could not be read.";
+    if (env.coordinator) env.writer.write({ type: "tool-output-error", toolCallId, errorText: text, dynamic: true });
+    return { text, failed: text };
+  }
+  const record = read.record!;
+  if (record.status !== "running") noticeShell(run, env, id);
+  const status = `${id} ${shellStatus(record)}.`;
+  const text = shellPreview(run, env, read, record.command, `${status}\n`, room, shellDiagnostics(run, env, read, task.sandbox));
+  if (env.coordinator) env.writer.write({ type: "tool-output-available", toolCallId, output: { status, stdout: read.output.slice(-SHOWN_OUTPUT) }, dynamic: true });
+  return { text };
 }
 
 /**
@@ -845,7 +936,7 @@ async function runCall(run: Run, env: Env, call: StreamedToolCall, room: number)
     return problem;
   }
   const signature = signatureOf(name, args);
-  const earlier = name === "delegate_task" || name === "stop_child" ? undefined : run.seen.get(signature);
+  const earlier = name === "delegate_task" || name === "stop_child" || name === "shell_session" ? undefined : run.seen.get(signature);
   // The same call again, while its result is still in the conversation, is answered from that result.
   if (earlier && name !== "write" && name !== "edit" && name !== "run_shell" && name !== "update_todos" && name !== "propose_plan" && !clearedResult(run, earlier)) {
     run.failures++;
@@ -882,10 +973,11 @@ async function runCall(run: Run, env: Env, call: StreamedToolCall, room: number)
   }
   // The to-do list, the main agent's commands and anything answered on a card show as their own rows or cards.
   const answered = (name === "propose_plan" || name === "ask_user") && run.decisions.has(call.id);
-  const trace = name === "update_todos" || (name === "run_shell" && env.coordinator) || answered ? { done: () => {} } : env.view.toolStart(name, args);
+  const trace = name === "update_todos" || ((name === "run_shell" || name === "shell_session") && env.coordinator) || answered ? { done: () => {} } : env.view.toolStart(name, args);
   const outcome =
     name === "run_shell"
       ? await shellCall(run, env, call, args, room)
+      : name === "shell_session" ? await manageShell(run, env, call, room)
       : name === "use_skill" || name === "delegate_task" || name === "stop_child" || name === "propose_plan" || name === "ask_user" || name === "update_todos"
       ? await env.special!(call, name, args, room)
       : await runTool(
@@ -1262,6 +1354,13 @@ async function runCalls(run: Run, env: Env, calls: StreamedToolCall[]) {
       }
     }
     // A command the approval mode does not let through asks first; one with nowhere to run is refused by runCall.
+    if (name === "shell_session" && (env.body.approval ?? "ask") === "ask" && !run.decisions.has(call.id) && env.ask) {
+      const args = shellArgs(call.input);
+      const task = args?.input !== undefined ? env.shellSessions.find(run.chatId, args.id, run.shellOwner) : undefined;
+      if (args && task?.record && !task.result && await inputAllowed(task, env) &&
+          env.ask(calls.slice(index), { kind: "shell_input", input: { id: args.id, command: task.record.command,
+            prompt: task.process?.snapshot().output.slice(-charsFor(pieceTokens(env.body.contextWindow), run.ratio)), input: args.input } })) return false;
+    }
     if (name === "run_shell" && !run.decisions.has(call.id) && env.ask) {
       const args = argsOf(call.input);
       const target = missing(name, args) ? undefined : await askableTarget(env, args);
@@ -1760,6 +1859,8 @@ async function runSubagent(parent: Run, env: Env, agent: Child, assignment: Assi
   const originalRatio = await measure(env.body, system, [], !thinkingOff(env.body), { track: false, signal: env.signal });
   const run: Run = {
     ...parent,
+    shellOwner: agent.attempt,
+    shellNoticed: undefined,
     callShape: undefined,
     usage: own,
     system,
@@ -1888,6 +1989,7 @@ async function runSubagent(parent: Run, env: Env, agent: Child, assignment: Assi
     agent.status = "error";
     agent.failure = error instanceof Error ? error.message : "The subagent failed.";
   } finally {
+    await env.shellSessions.stop({ chatId: run.chatId, owner: agent.attempt });
     invalidateContext(contextId);
   }
   agent.progress = 100;
@@ -1915,7 +2017,7 @@ function childRoute(body: ChatRequest | ChildTarget): ChildRoute {
     reasoningSupported, visionSupported, contextWindow, contextLimit, replyReserve, compactionStart, compaction };
 }
 
-export async function agentResponse(request: Request, dismissedTodos?: string[], approvals: ApprovalStore = inMemoryApprovals, children: ChildStore = volatileChildren) {
+export async function agentResponse(request: Request, dismissedTodos?: string[], approvals: ApprovalStore = inMemoryApprovals, children: ChildStore = volatileChildren, shellJournal: ShellJournal = memoryShellJournal, sessions: ShellSessions = shellSessions) {
   const raw = (await request.json()) as AgentRequest;
   const autoId = raw.childContinuation;
   if (autoId && raw.messages.at(-1)?.id === autoId && raw.messages.at(-1)?.role === "assistant" && !raw.messages.at(-1)?.parts.length)
@@ -1923,6 +2025,7 @@ export async function agentResponse(request: Request, dismissedTodos?: string[],
   const response = approvalResponse(raw.messages ?? []);
   if (!response) validate(raw);
   const workspace = new Workspace(sanitizePolicy(raw.workspace));
+  const noticed = new Set((raw.messages ?? []).flatMap((message) => message.parts.flatMap((part) => part.type === "data-shell-noticed" ? part.data.ids : [])));
   const abilities: Abilities = {
     files: !workspace.empty,
     web: Boolean(raw.webSearch),
@@ -1932,6 +2035,7 @@ export async function agentResponse(request: Request, dismissedTodos?: string[],
     plan: Boolean(raw.planFirst),
     changes: workspace.policy.folders.some((folder) => folder.access === "write"),
     shell: shellAvailable() && workspace.policy.folders.some((folder) => folder.access !== "none"),
+    shellSessions: Boolean(raw.shellHistory?.length || sessions.records(raw.id ?? "").length),
   };
   const asked = requestText(raw.messages);
   const chatId = typeof raw.id === "string" ? raw.id : "";
@@ -2172,7 +2276,7 @@ export async function agentResponse(request: Request, dismissedTodos?: string[],
           if (resumed.kind === "user_question")
             writer.write({ type: "tool-output-available", toolCallId: answer.toolCallId, output: answer.approved ? { answer: answer.reason ?? "" } : { skipped: true }, dynamic: true });
           else if (!answer.approved) writer.write({ type: "tool-output-denied", toolCallId: answer.toolCallId });
-          else if (resumed.kind !== "run_shell" && resumed.kind !== "plan_approval")
+          else if (resumed.kind !== "run_shell" && resumed.kind !== "shell_input" && resumed.kind !== "plan_approval")
             writer.write({ type: "tool-output-available", toolCallId: answer.toolCallId, output: { allowed: true }, dynamic: true });
         }
       }
@@ -2315,6 +2419,9 @@ export async function agentResponse(request: Request, dismissedTodos?: string[],
           publish();
         },
       };
+      let shellNote: string | undefined;
+      let pendingShellNotices: string[] = [];
+      run.shellNoticed = noticed;
       let nextApproval: ApprovalCheckpoint | undefined;
       const env: Env = {
         body,
@@ -2329,6 +2436,8 @@ export async function agentResponse(request: Request, dismissedTodos?: string[],
         signal: request.signal,
         abilities,
         coordinator: true,
+        shellJournal,
+        shellSessions: sessions,
         maxTurns: MAX_TURNS,
         view,
         compact: async (run, { budget, compaction, ratio }) => {
@@ -2382,6 +2491,18 @@ export async function agentResponse(request: Request, dismissedTodos?: string[],
         },
         beforeCall: async () => {
           request.signal.throwIfAborted();
+          const records = shellRecords(run, env);
+          const live = records.filter(({ status }) => status === "running");
+          const ended = records.filter(({ id, status }) => status !== "running" && !noticed.has(id));
+          if (live.length && !shellNote) {
+            shellNote = appNote(quoteTags(`Running commands:\n${live.map(({ id, command }) => `${id}: ${command}`).join("\n")}`));
+            run.history.push(Message.user(shellNote));
+          }
+          const next = ended.filter(({ id }) => !pendingShellNotices.includes(id));
+          if (next.length) {
+            run.history.push(Message.user(appNote(quoteTags(next.map((record) => `${record.id} ${shellStatus(record)}: ${record.command}`).join("\n")))));
+            pendingShellNotices.push(...next.map(({ id }) => id));
+          }
           const result = await children(chatId, { op: "deliver", reply: messageId, seen: seenReports, issued: [...issuedReports] });
           if (!("reports" in result)) return;
           const note = result.live.length ? appNote(quoteTags(`Subagents still working: ${result.live.map(({ id, name }) => `${id} ${name}`).join(", ")}. Results arrive on their own.`)) : undefined;
@@ -2399,6 +2520,8 @@ export async function agentResponse(request: Request, dismissedTodos?: string[],
           emitReports.push(...result.reports);
         },
         acceptChildren: () => {
+          for (const id of pendingShellNotices) noticeShell(run, env, id);
+          pendingShellNotices = [];
           if (!emitReports.length) return;
           writer.write({ type: "data-child-results", id: emitReports[0].attempt, data: emitReports });
           placeData("data-child-results", emitReports[0].attempt);
@@ -2490,6 +2613,7 @@ export async function agentResponse(request: Request, dismissedTodos?: string[],
           // Every card that asks sits where it asked in the trace, so what the run does after the answer comes below
           // it, in the order it happened; a command's card later shows its output there too.
           if (kind === "run_shell") view.card?.(toolCallId, wording("run_shell", args).done);
+          else if (kind === "shell_input") view.card?.(toolCallId, "Send input");
           else if (kind === "plan_approval") view.card?.(toolCallId, "Plan", "think");
           else if (kind === "user_question") view.card?.(toolCallId, wording("ask_user", args).done, "think");
           else view.card?.(toolCallId, purpose, "web");
@@ -2575,7 +2699,8 @@ export async function agentResponse(request: Request, dismissedTodos?: string[],
 export const usesAgent = (body: Partial<AgentRequest>) =>
   Boolean(
     approvalResponse(body.messages ?? []) || body.runtime &&
-      (body.childContinuation || body.childReady || body.planFirst || body.webSearch ||
+      (body.childContinuation || body.childReady || body.shellHistory?.some(({ id, status, owner }) => !owner && (status === "running" ||
+        !body.messages?.some((message) => message.parts.some((part) => part.type === "data-shell-noticed" && part.data.ids.includes(id))))) || body.planFirst || body.webSearch ||
       (body.workspace?.folders?.length ?? 0) > 0 ||
       (body.skills?.length ?? 0) > 0 ||
       hasAttachments(body.messages ?? []))

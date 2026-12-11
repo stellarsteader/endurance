@@ -248,14 +248,28 @@ function TerminalTab({ ws }: { ws: WorkspaceData }) {
 }
 
 function AgentLog({ ws }: { ws: WorkspaceData }) {
+  const { stopShell } = useSession();
   const [cleared, setCleared] = useState(0);
   const entries = ws.shell.slice(cleared);
-  const running = entries.some((e) => e.running);
+  const running = ws.shell.some((e) => e.running);
+  const live = ws.shell.filter((e) => e.running && e.callId);
   const output = entries
-    .map((e) => `\x1b[36m❯\x1b[0m ${e.command}\n${e.stdout ?? (e.running ? "" : `\x1b[2m(${e.denied ? "denied" : "waiting for approval"})\x1b[0m`)}${e.exitCode ? `\n\x1b[2m(exit ${e.exitCode})\x1b[0m` : ""}`)
+    .map((e) => `\x1b[36m❯\x1b[0m ${e.command}\n${e.stdout ?? (e.running ? "" : `\x1b[2m(${e.denied ? "denied" : "waiting for approval"})\x1b[0m`)}${e.status === "closed" ? "\nEnded when the app closed." : e.status === "stopped" ? "\nStopped." : (e.exitCode || (e.id && e.exitCode === 0)) ? `\n\x1b[2m(exit ${e.exitCode})\x1b[0m` : ""}`)
     .join("\n\n");
   return (
     <div className="flex h-full min-h-0 flex-col">
+      {live.length > 0 && (
+        <div className="shrink-0 border-b px-2 py-1">
+          {live.map((entry) => (
+            <div className="flex min-w-0 items-center gap-2 px-1 py-1" key={entry.callId}>
+              <span className="size-1.5 shrink-0 rounded-full bg-amber-500" />
+              <span className="flex-1 truncate font-mono text-[12px]">{entry.command}</span>
+              <span className="text-[12px] text-muted-foreground">{entry.id ? "Still running" : "Running"}</span>
+              <Button aria-label="Stop command" className="h-6 px-2 text-[12px]" onClick={() => void stopShell(entry.id ?? entry.callId!)} size="sm" variant="ghost">Stop</Button>
+            </div>
+          ))}
+        </div>
+      )}
       <Terminal
         className="min-h-0 flex-1 rounded-none border-0"
         isStreaming={running}
@@ -292,8 +306,8 @@ const TABS: { id: WorkspaceTab; label: string; icon: typeof BotIcon }[] = [
 ];
 
 export function WorkspaceTabList() {
-  const { chat, busy, todos, children } = useSession();
-  const ws = useMemo(() => deriveWorkspace(chat.messages, busy, todos, children), [chat.messages, busy, todos, children]);
+  const { chat, busy, todos, children, shells } = useSession();
+  const ws = useMemo(() => deriveWorkspace(chat.messages, busy, todos, children, shells), [chat.messages, busy, todos, children, shells]);
   const badge: Partial<Record<WorkspaceTab, ReactNode>> = {
     agents: ws.subagents.some((a) => a.status === "running") ? (
       <span className="size-1.5 animate-pulse rounded-full bg-sky-500" />
@@ -318,8 +332,8 @@ export function WorkspaceTabList() {
 }
 
 export function WorkspacePanel({ browserChatId }: { browserChatId: string }) {
-  const { agentId, chat, busy, todos, children } = useSession();
-  const ws = useMemo(() => deriveWorkspace(chat.messages, busy, todos, children), [chat.messages, busy, todos, children]);
+  const { agentId, chat, busy, todos, children, shells } = useSession();
+  const ws = useMemo(() => deriveWorkspace(chat.messages, busy, todos, children, shells), [chat.messages, busy, todos, children, shells]);
 
   return (
     <div className="h-full bg-muted/20">

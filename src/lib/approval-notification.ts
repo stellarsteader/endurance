@@ -29,7 +29,7 @@ export interface ApprovalNotificationAnswer {
 }
 
 export function approvalNotification(checkpoint: ApprovalCheckpoint | undefined, fallback: string, actionable: boolean) {
-  if (!checkpoint || checkpoint.kind === "plan_approval" || checkpoint.kind === "user_question")
+  if (!checkpoint || checkpoint.kind === "plan_approval" || checkpoint.kind === "user_question" || checkpoint.kind === "shell_input")
     return { title: TITLE, body: fallback, actions: [] };
   const input = (checkpoint.input ?? {}) as { query?: string; purpose?: string; url?: string; host?: string; action?: string; untrusted?: string[] };
   const command = checkpoint.kind === "run_shell";

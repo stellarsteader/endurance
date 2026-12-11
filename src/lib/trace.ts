@@ -136,7 +136,7 @@ export function reasoningHeading(text: string) {
 
 /** Parts that draw something. Agent traces without steps draw nothing; the status line covers them. */
 export function isShown(part: Part) {
-  if (part.type === "step-start" || part.type === "data-suggestions") return false;
+  if (part.type === "step-start" || part.type === "data-suggestions" || part.type === "data-shell-noticed") return false;
   if (part.type === "text" || part.type === "reasoning") return Boolean(part.text);
   if (part.type === "data-cot" && part.data.agent) return part.data.steps.length > 0;
   return true;
