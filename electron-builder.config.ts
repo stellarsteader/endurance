@@ -34,6 +34,7 @@ const config: Configuration = {
   // installers and app-update.yml into the app; release.yml uploads them to the tag's GitHub Release.
   publish: { provider: "github", owner, repo },
   extraResources: [
+    { from: "node_modules/pretendard/dist/LICENSE.txt", to: "licenses/Pretendard-OFL.txt" },
     { from: "LICENSE", to: "licenses/LICENSE" },
     { from: "src/harness/vendor/LICENSE", to: "licenses/endurance-core-LICENSE" },
   ],

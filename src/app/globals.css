@@ -8,8 +8,8 @@
 @custom-variant dark (&:is(.dark *));
 
 :root {
-  --font-geist-sans: "Geist Variable", sans-serif;
-  --font-geist-mono: "Geist Mono Variable", monospace;
+  --font-geist-sans: "Geist Variable", "Pretendard Variable", "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans CJK KR", "Noto Sans KR", sans-serif;
+  --font-geist-mono: "Geist Mono Variable", "Pretendard Variable", "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans CJK KR", "Noto Sans KR", monospace;
   --text-xs: 0.71875rem;
   --text-xs--line-height: 1rem;
   --text-sm: 0.8125rem;
@@ -17,6 +17,7 @@
   --text-base: 0.875rem;
   --text-base--line-height: 1.375rem;
   --code-font-size: 12px;
+  --chat-font-size: 15px;
   --chat-width: 840px;
   --settings-row-inset: 12px;
   --settings-text-title: calc(var(--text-sm) * 17 / 13);
@@ -263,6 +264,20 @@ html[data-reordering] * { cursor: grabbing !important; }
 html[data-reordering] [data-highlighted] { background-color: transparent !important; }
 html[data-reordering] [data-reorder-row]:not([data-current]):hover { background-color: transparent !important; }
 html[data-reordering] [data-row-actions] { opacity: 0 !important; pointer-events: none !important; }
+
+.reply-reading {
+  --text-sm: calc(var(--chat-font-size) * 13 / 15);
+  --text-xs: calc(var(--chat-font-size) * 11 / 15);
+}
+
+.reply-reading .text-\[10px\] { font-size: calc(var(--chat-font-size) * 10 / 15); }
+.reply-reading .text-\[11px\] { font-size: calc(var(--chat-font-size) * 11 / 15); }
+.reply-reading .text-\[11\.5px\] { font-size: calc(var(--chat-font-size) * 11.5 / 15); }
+.reply-reading .text-\[12px\] { font-size: calc(var(--chat-font-size) * 12 / 15); }
+.reply-reading .text-\[12\.5px\] { font-size: calc(var(--chat-font-size) * 12.5 / 15); }
+.reply-reading .text-\[13px\] { font-size: calc(var(--chat-font-size) * 13 / 15); }
+.reply-reading .chat-text :is(th, td) { font-size: calc(var(--chat-font-size) * 13 / 15); line-height: calc(var(--chat-font-size) * 20 / 15); }
+.reply-reading .chat-text [data-streamdown="inline-code"] { font-size: calc(var(--code-font-size) * (var(--chat-font-size) / 15px)); line-height: calc(var(--chat-font-size) * 20 / 15); }
 
 /* Chat text (DESIGN.md): the spacing of markdown in replies, thoughts, the library and summaries. It replaces the
    library's spacing and heading sizes; blocks are 12px apart, a list after a paragraph 8px, list items 4px, and a

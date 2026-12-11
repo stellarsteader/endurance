@@ -3,13 +3,13 @@
 Type, color, radius, and density for Endurance.
 The values are CSS variables in `src/app/globals.css`.
 
-Reading text is 15px, headings in replies included. Page titles use it at medium weight. Settings page titles are 17px at the default UI font size.
+Chat Font Size sets reading text (15px by default, with a proportional 1.6 line height), headings in replies included. Page titles use it at medium weight. Settings page titles are 17px at the default UI font size.
 
 ## Type
 
 | Role | Size | Line height | Use |
 | --- | --- | --- | --- |
-| Reading | 15px | 1.6 | Chat body, user messages, text being typed. Page titles use this size at medium weight. |
+| Reading | 15px default | 1.6 | Chat body, user messages, text being typed. Page titles use this size at medium weight. |
 | UI | 13px | 1.4 | Session titles, settings navigation, menu items, window title |
 | Control | 12px | 1.35 | Model name on the composer, effort on a button, menu-row detail, settings section labels, workspace tabs, pills |
 | Meta | 11px | 1.3 | Group labels |
@@ -20,7 +20,7 @@ Line height measures the text. Row height is separate, and the line box is cente
 
 Use the sizes in the table.
 
-UI text is Geist. Code is Geist Mono.
+UI text is Geist. Code is Geist Mono. Both use Pretendard Variable for Korean glyphs.
 
 ## Weight
 

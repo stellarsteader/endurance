@@ -137,6 +137,7 @@ export type WorkspaceTab = "agents" | "tasks" | "changes" | "terminal" | "browse
 
 export interface AppearanceSettings {
   uiFontSize: number;
+  chatFontSize: number;
   codeFontSize: number;
   toolCallDensity: number;
   chatWidth: number;
@@ -170,6 +171,7 @@ export const DEFAULT_GENERAL: GeneralSettings = {
 
 export const DEFAULT_APPEARANCE: AppearanceSettings = {
   uiFontSize: 13,
+  chatFontSize: 15,
   codeFontSize: 12,
   toolCallDensity: 72,
   chatWidth: 840,
@@ -492,6 +494,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     root.style.setProperty("--text-sm", `${ui}px`);
     root.style.setProperty("--text-xs", `${Math.max(10, ui - 2)}px`);
     root.style.setProperty("--text-base", `${ui + 1}px`);
+    root.style.setProperty("--chat-font-size", `${appearance.chatFontSize}px`);
     root.style.setProperty("--code-font-size", `${appearance.codeFontSize}px`);
     root.style.setProperty("--chat-width", `${appearance.chatWidth}px`);
     root.dataset.toolDensity = toolCallDensityMode(appearance.toolCallDensity);

@@ -557,7 +557,7 @@ function QuestionStep({ question, panelId, index, count, selected, select, back,
         ))}
         <ComposerInput onSubmit={() => { if (ready && !submitting) advance(); else throw new Error("No answer"); }}>
           <AttachmentChips imageWarning={!vision} />
-          <PromptInputTextarea aria-label="Your answer" className="min-h-12 px-3.5 pt-3 text-[15px] md:text-[15px]"
+          <PromptInputTextarea aria-label="Your answer" className="min-h-12 px-3.5 pt-3 text-(length:--chat-font-size) leading-[1.6] md:text-(length:--chat-font-size)"
             id={panelId} maxLength={QUESTION_ANSWER_LENGTH} onKeyDown={onKeyDown} placeholder="Your answer…" ref={box} />
         </ComposerInput>
       </fieldset>
@@ -877,7 +877,7 @@ export function Composer() {
       {asked ? <QuestionPanel key={asked} approvalId={asked} /> : <ComposerInput onSubmit={handleSubmit}>
         <AttachmentChips />
         <PromptInputTextarea
-          className="min-h-12 px-3.5 pt-3 text-[15px] leading-[1.6] md:text-[15px]"
+          className="min-h-12 px-3.5 pt-3 text-(length:--chat-font-size) leading-[1.6] md:text-(length:--chat-font-size)"
           onKeyDown={handleKeyDown}
           placeholder={
             voice.active

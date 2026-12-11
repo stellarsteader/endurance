@@ -140,7 +140,7 @@ function UserMessage() {
         {others.length > 0 && <SentAttachments files={others} />}
         {text && (
           <MessageContent className="rounded-[16px]! px-3.5! py-2!">
-            <p className="whitespace-pre-wrap text-[15px] leading-[1.6]">{renderUserText(text)}</p>
+            <p className="whitespace-pre-wrap text-(length:--chat-font-size) leading-[1.6]">{renderUserText(text)}</p>
           </MessageContent>
         )}
         <div className="ml-auto flex items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100">
@@ -164,7 +164,7 @@ function EditComposer() {
     <ComposerPrimitive.Root className="ml-auto flex w-full max-w-[85%] flex-col gap-2 rounded-[16px] border bg-muted/40 p-3">
       <ComposerPrimitive.Input
         autoFocus
-        className="min-h-16 w-full resize-none bg-transparent text-[15px] leading-[1.6] outline-none"
+        className="min-h-16 w-full resize-none bg-transparent text-(length:--chat-font-size) leading-[1.6] outline-none"
       />
       <div className="flex items-center justify-between">
         <span className="text-muted-foreground text-xs">Editing creates a new branch — the original stays available.</span>

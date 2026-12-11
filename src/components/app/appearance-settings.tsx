@@ -107,6 +107,7 @@ export function AppearanceSettings() {
   const current = THEMES.find((item) => item.id === theme) ?? THEMES[1];
   const themeDirty = (theme ?? DEFAULT_THEME) !== DEFAULT_THEME;
   const typeDirty =
+    appearance.chatFontSize !== DEFAULT_APPEARANCE.chatFontSize ||
     appearance.uiFontSize !== DEFAULT_APPEARANCE.uiFontSize ||
     appearance.codeFontSize !== DEFAULT_APPEARANCE.codeFontSize;
   const toolDensity = toolCallDensityMode(appearance.toolCallDensity);
@@ -156,6 +157,7 @@ export function AppearanceSettings() {
         action={
           <ResetButton
             onClick={() => setAppearance({
+              chatFontSize: DEFAULT_APPEARANCE.chatFontSize,
               uiFontSize: DEFAULT_APPEARANCE.uiFontSize,
               codeFontSize: DEFAULT_APPEARANCE.codeFontSize,
             })}
@@ -172,6 +174,9 @@ export function AppearanceSettings() {
               onChange={(uiFontSize) => setAppearance({ uiFontSize })}
               value={appearance.uiFontSize}
             />
+          </SettingsRow>
+          <SettingsRow hint="Font size for conversations" label="Chat Font Size">
+            <Stepper min={13} max={20} value={appearance.chatFontSize} onChange={(chatFontSize) => setAppearance({ chatFontSize })} />
           </SettingsRow>
           <SettingsRow hint="Font size for code" label="Code Font Size">
             <Stepper

@@ -1247,7 +1247,7 @@ export function MessageParts({ message, streaming }: { message: AppUIMessage; st
   if (!parts.some(isShown)) return statusLine || notice || null;
 
   return (
-    <div className="flex flex-col gap-1 text-[15px] leading-[1.6]">
+    <div className="reply-reading flex flex-col gap-1 text-(length:--chat-font-size) leading-[1.6]">
       {parts.map((part, i) => {
         const key = `${message.id}-${i}`;
         switch (part.type) {
