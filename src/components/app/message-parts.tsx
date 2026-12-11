@@ -20,7 +20,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { APPROVAL_EXPIRED, CANNOT_RESUME, pendingApprovalOf } from "@/lib/approval-checkpoint";
 import { commandKeys, commandKeysApply } from "@/lib/command-key";
-import { isToolPart, settleSubagent, toolNameOf, type ToolPartLike } from "@/lib/derive";
+import { isToolPart, legacySubagent, toolNameOf, type ToolPartLike } from "@/lib/derive";
 import { todoListId } from "@/lib/todos";
 import { approvedPlan, isPlanCard, supersededPlanCards, todosMatchPlan } from "@/lib/plans";
 import { PlanCard } from "./plan-card";
@@ -92,7 +92,7 @@ import {
   visibleElapsed,
   type TraceState,
 } from "@/lib/trace";
-import { SubagentTrace, useNow } from "./subagents";
+import { ChildResults, SubagentTrace, useNow } from "./subagents";
 
 type Part = AppUIMessage["parts"][number];
 
@@ -1194,9 +1194,7 @@ function PacedThought({ text, live, immediate, className, initiallyCaughtUp }: {
 export function MessageParts({ message, streaming }: { message: AppUIMessage; streaming: boolean }) {
   const parts = message.parts;
   const sources = parts.filter((p): p is Extract<Part, { type: "source-url" }> => p.type === "source-url");
-  const subagents = parts.flatMap((p) => (p.type === "data-subagent" ? [settleSubagent(p.data, streaming)] : []));
   const firstSource = parts.findIndex((p) => p.type === "source-url");
-  const firstAgent = parts.findIndex((p) => p.type === "data-subagent");
   const lastIndex = parts.length - 1;
   const imageAt = new Map<number, number>();
   const images = parts.flatMap((p, i) => {
@@ -1206,7 +1204,14 @@ export function MessageParts({ message, streaming }: { message: AppUIMessage; st
   });
   const { open: openImage, viewer } = useImageViewer(images);
 
-  const { waitStatus, todos } = useSession();
+  const { waitStatus, todos, children } = useSession();
+  const childFor = (data: Extract<Part, { type: "data-subagent" }>["data"]) => {
+    if (!data.attempt) return legacySubagent(data, message.id, streaming);
+    const child = children?.find(({ id }) => id === data.id);
+    if (child?.attempt === data.attempt) return child;
+    const previous = child?.past?.find(({ attempt }) => attempt === data.attempt);
+    return previous ? { ...data, ...previous } : data;
+  };
   const drawTodos = (part: Extract<Part, { type: "data-todos" }>, key?: string) => {
     const id = todoListId(part, message.id);
     const reason = todos.lastUpdate.get(id) === message.id ? todos.closed.get(id) : undefined;
@@ -1226,19 +1231,21 @@ export function MessageParts({ message, streaming }: { message: AppUIMessage; st
     const at = card.indexOf(":");
     const type = card.slice(0, at);
     const id = card.slice(at + 1);
-    return type === "data-todos" || type === "data-compaction" ? parts.findLast((part) => part.type === type && part.id === id) : undefined;
+    return ["data-todos", "data-compaction", "data-subagent", "data-child-results"].includes(type) ? parts.findLast((part) => part.type === type && "id" in part && part.id === id) : undefined;
   };
   const placed = new Set(
     parts.flatMap((part) =>
       part.type === "data-cot" && part.data.agent ? part.data.steps.flatMap((step) => (step.card && (toolParts.has(step.card) || dataPart(step.card)) ? [step.card] : [])) : []
     )
   );
-  const placedData = (part: Part) => (part.type === "data-todos" || part.type === "data-compaction") && placed.has(`${part.type}:${part.id}`);
+  const placedData = (part: Part) => ["data-todos", "data-compaction", "data-subagent", "data-child-results"].includes(part.type) && "id" in part && placed.has(`${part.type}:${part.id}`);
   const traceCards: TraceCards = {
     draw: (id) => {
       const data = dataPart(id);
       if (data?.type === "data-todos") return drawTodos(data);
       if (data?.type === "data-compaction") return <CompactionRow data={data.data} />;
+      if (data?.type === "data-subagent") return <SubagentTrace agents={[childFor(data.data)]} />;
+      if (data?.type === "data-child-results") return <ChildResults reports={data.data} />;
       const part = toolParts.get(id);
       return part ? <ToolBlock expired={expired} live={streaming} part={part} /> : undefined;
     },
@@ -1310,7 +1317,9 @@ export function MessageParts({ message, streaming }: { message: AppUIMessage; st
               />
             );
           case "data-subagent":
-            return i === firstAgent ? <SubagentTrace agents={subagents} key={key} /> : null;
+            return placedData(part) ? null : <SubagentTrace agents={[childFor(part.data)]} key={key} />;
+          case "data-child-results":
+            return placedData(part) ? null : <ChildResults key={key} reports={part.data} />;
           case "data-todos":
             return !placedData(part) && i === parts.findLastIndex((other) => other.type === "data-todos" && other.id === part.id)
               ? drawTodos(part, key) : null;

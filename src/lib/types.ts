@@ -33,7 +33,7 @@ export interface ChatSettings {
 }
 
 export interface Usage {
-  /** Totals across every model call in the turn, subagents included. */
+  /** Totals across the reply’s model calls, including its summaries. */
   input: number;
   output: number;
   reasoning: number;
@@ -157,18 +157,15 @@ export interface CotData {
   steps: CotStep[];
 }
 
-/**
- * The worker writes "queued", "running", "done" and "error". It never writes "stopped": the app shows a subagent
- * as stopped when it is still queued or running in a reply that is no longer streaming, because the reply was
- * stopped, the worker restarted or the app closed (settleSubagent in lib/derive).
- */
-export type SubagentStatus = "queued" | "running" | "done" | "error" | "stopped";
+export type SubagentStatus = "queued" | "running" | "done" | "error" | "stopped" | "interrupted";
 
 export interface SubagentData {
   id: string;
   name: string;
   role: string;
   task: string;
+  past?: Pick<SubagentData, "attempt" | "task" | "logs" | "result" | "failure" | "written" | "edits" | "status" | "startedAt" | "finishedAt">[];
+  attempt?: string;
   model: string;
   status: SubagentStatus;
   progress: number;
@@ -179,6 +176,9 @@ export interface SubagentData {
   startedAt?: number;
   finishedAt?: number;
   result?: string;
+  failure?: string;
+  written?: string[];
+  edits?: EditFileOutput[];
 }
 
 export interface TodoItem {
@@ -247,6 +247,7 @@ export type DataTypes = {
   cot: CotData;
   compaction: CompactionData;
   subagent: SubagentData;
+  "child-results": import("./children").ChildReport[];
   todos: TodosData;
   "todos-activity": TodoActivity;
   "todos-closed": TodoClosure;
@@ -292,6 +293,7 @@ export interface LoopData {
 export type AppUIMessage = UIMessage<ChatMeta, DataTypes>;
 
 export interface EditFileOutput {
+  time?: number;
   path: string;
   additions: number;
   deletions: number;

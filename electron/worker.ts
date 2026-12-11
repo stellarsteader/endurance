@@ -1,3 +1,5 @@
+import { abortChildAttempt, abortChildren } from "../src/harness/child-jobs";
+import type { ChildOperation, ChildResult, ChildStore } from "../src/lib/children";
 import type { ApprovalCheckpoint, ApprovalRequest, ApprovalStore } from "../src/lib/approval-checkpoint";
 import { contextModelKey, learnedCalibration, resetCalibration, type ContextTarget } from "../src/harness/context-memory";
 import { clearContextAnchors, invalidateContext } from "../src/harness/context-projection";
@@ -60,9 +62,32 @@ function approvalStore(port: Electron.MessagePortMain): ApprovalStore {
   };
 }
 
+const childRequests = new Map<number, (answer: { result?: ChildResult; error?: string }) => void>();
+let childSequence = 0;
+const childStore: ChildStore = (chatId, operation) => new Promise((resolve, reject) => {
+  const request = ++childSequence;
+  childRequests.set(request, (answer) => {
+    if (answer.result) resolve(answer.result);
+    else reject(new Error(answer.error ?? "The subagent state could not be saved."));
+  });
+  process.parentPort.postMessage({ type: "child:request", chatId, request, operation });
+});
+export interface ChildWorkerRequest {
+  type: "child:request";
+  chatId: string;
+  request: number;
+  operation: ChildOperation;
+}
+
 process.on("SIGTERM", () => { stopAllShells(); process.exit(0); });
 
-process.parentPort.on("message", async ({ data, ports }: { ports: Electron.MessagePortMain[]; data: { id: string; type: string; body?: string; ids?: string[]; dismissedTodos?: string[] } | AttachmentAnswer | BrowserAnswer }) => {
+process.parentPort.on("message", async ({ data, ports }: { ports: Electron.MessagePortMain[]; data: { id: string; type: string; body?: string; ids?: string[]; dismissedTodos?: string[] } | AttachmentAnswer | BrowserAnswer | { type: "child:answer"; request: number; result?: ChildResult; error?: string } }) => {
+  if (data.type === "child:answer" && "request" in data) {
+    const answer = data as { request: number; result?: ChildResult; error?: string };
+    childRequests.get(answer.request)?.(answer);
+    childRequests.delete(answer.request);
+    return;
+  }
   if (data.type === "browser:answer") { browser.answer(data as BrowserAnswer); return; }
   if (data.type === "attachment") { const answer = data as AttachmentAnswer; asked.get(answer.request)?.(answer); asked.delete(answer.request); return; }
   if (fileUndo.handle(data)) return;
@@ -92,6 +117,11 @@ process.parentPort.on("message", async ({ data, ports }: { ports: Electron.Messa
   if (!("id" in data)) return;
   if (data.type === "dismiss-todos") { if (data.body) dismissLiveTodos(data.id, data.body); return; }
   if (data.type === "stop-approval") { await discardVolatileApproval(data.id); return; }
+  if (data.type === "child:abort") {
+    if (data.body) abortChildAttempt(data.id, data.body);
+    else abortChildren(data.id);
+    return;
+  }
   if (data.type === "cancel") { active.get(data.id)?.abort(); return; }
   // Voice input: the recording goes to the chosen speech-to-text model (src/harness/transcribe).
   if (data.type === "transcribe" && !active.has(data.id)) {
@@ -135,7 +165,10 @@ process.parentPort.on("message", async ({ data, ports }: { ports: Electron.Messa
       const request = new Request("http://localhost/api/chat", { method: "POST", body: JSON.stringify(body), signal: controller.signal });
       // A chat with no model from a connected runtime is refused by validate(), with what to do.
       // An interrupted text reply goes on in place (src/harness/resume); everything else answers anew.
-      const response = body.resume ? await resumeResponse(request) : usesAgent(body) ? await agentResponse(request, data.dismissedTodos, ports[0] ? approvalStore(ports[0]) : undefined) : await chatResponse(request, data.dismissedTodos);
+      const approvals = ports[0] ? approvalStore(ports[0]) : undefined;
+      const children = typeof body.id === "string" ? childStore : undefined;
+      const respond = usesAgent(body) ? agentResponse : chatResponse;
+      const response = body.resume ? await resumeResponse(request) : await respond(request, data.dismissedTodos, approvals, children);
       send({ id: data.id, type: "headers", status: response.status, headers: Object.fromEntries(response.headers) });
       const reader = response.body?.getReader();
       const decoder = new TextDecoder();

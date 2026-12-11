@@ -74,6 +74,7 @@ export function earlierState(messages: AppUIMessage[]) {
   let latest: { plan: PlanRevision; legacy: boolean; interrupted: boolean } | undefined;
   for (const message of messages)
     for (const part of message.parts) {
+      if (part.type === "data-child-results") changed.push(...part.data.flatMap(({ written }) => written));
       if (message.role !== "assistant") continue;
       if (part.type === "data-plan-completed") completed.add(planKey(part.data));
       if (part.type !== "dynamic-tool") continue;

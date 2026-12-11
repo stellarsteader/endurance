@@ -2,6 +2,7 @@
 
 import { Shimmer } from "@/components/ai-elements/shimmer";
 import { Button } from "@/components/ui/button";
+import { childActive, type ChildReport } from "@/lib/children";
 import { deriveWorkspace } from "@/lib/derive";
 import { getModel } from "@/lib/models";
 import { formatElapsed } from "@/lib/trace";
@@ -25,7 +26,7 @@ export function SubagentStatusIcon({ status, className }: { status: SubagentData
   if (status === "done") return <CheckCircle2Icon className={cn("size-4 text-emerald-500", className)} />;
   if (status === "error") return <CircleXIcon className={cn("size-4 text-red-500", className)} />;
   if (status === "running") return <LoaderCircleIcon className={cn("size-4 animate-spin text-sky-500", className)} />;
-  if (status === "stopped") return <CircleStopIcon className={cn("size-4 text-muted-foreground", className)} />;
+  if (status === "stopped" || status === "interrupted") return <CircleStopIcon className={cn("size-4 text-muted-foreground", className)} />;
   return <CircleDashedIcon className={cn("size-4 text-muted-foreground", className)} />;
 }
 
@@ -51,10 +52,13 @@ function AgentMark({ status }: { status: SubagentData["status"] }) {
   );
 }
 
-/** An explore subagent only reads and searches (harness/agent runSubagent); a worker may change files and has no mark. */
-function ReadOnlyMark({ agent }: { agent: SubagentData }) {
-  if (agent.role !== "explore") return null;
-  return <span className="shrink-0 rounded-[4px] border px-1 text-[11px] leading-[1.45] text-muted-foreground">Read only</span>;
+function StopChild({ agent }: { agent: SubagentData }) {
+  const { stopChildren } = useSession();
+  if (!agent.attempt || !childActive(agent)) return null;
+  return (
+    <Button aria-label={`Stop ${agent.name}`} className="h-6 shrink-0 px-2 text-[12px] opacity-0 group-focus-within:opacity-100 group-hover:opacity-100"
+      onClick={() => void stopChildren(agent.id)} size="sm" type="button" variant="ghost">Stop</Button>
+  );
 }
 
 function AgentRow({ agent }: { agent: SubagentData }) {
@@ -62,21 +66,16 @@ function AgentRow({ agent }: { agent: SubagentData }) {
   const now = useNow(agent.status === "running");
   const elapsed = elapsedOf(agent, now);
   return (
-    <button
-      className={cn(
-        "flex w-full items-center gap-3 rounded-[6px] px-2 py-2 text-left hover:bg-muted/60",
-        agentId === agent.id && "bg-muted"
-      )}
-      onClick={() => openAgent(agent.id)}
-      type="button"
-    >
-      <AgentMark status={agent.status} />
-      <span className="min-w-0 flex-1 truncate font-medium text-[15px] leading-[1.6]">{agent.name}</span>
-      <ReadOnlyMark agent={agent} />
-      {elapsed !== undefined && (
-        <span className="shrink-0 text-[13px] leading-[1.4] text-muted-foreground tabular-nums">{formatElapsed(elapsed)}</span>
-      )}
-    </button>
+    <div className={cn("group flex items-center rounded-[6px] hover:bg-muted/60", agentId === agent.id && "bg-muted")}>
+      <button className="flex min-w-0 flex-1 items-center gap-3 rounded-[6px] px-2 py-2 text-left" onClick={() => openAgent(agent.id)} type="button">
+        <AgentMark status={agent.status} />
+        <span className="min-w-0 flex-1 truncate font-medium text-[15px] leading-[1.6]">{agent.name}</span>
+        {elapsed !== undefined && (
+          <span className="shrink-0 text-[13px] leading-[1.4] text-muted-foreground tabular-nums">{formatElapsed(elapsed)}</span>
+        )}
+      </button>
+      <StopChild agent={agent} />
+    </div>
   );
 }
 
@@ -98,8 +97,8 @@ function AgentGroup({ label, agents, empty }: { label: string; agents: SubagentD
 }
 
 export function AgentList({ agents }: { agents: SubagentData[] }) {
-  const active = agents.filter((agent) => agent.status === "running" || agent.status === "queued");
-  const done = agents.filter((agent) => agent.status === "done" || agent.status === "error" || agent.status === "stopped");
+  const active = agents.filter(childActive);
+  const done = agents.filter((agent) => !childActive(agent));
   return (
     <div className="flex flex-col gap-6">
       <AgentGroup agents={active} empty="No active agents" label={`Active · ${active.length}`} />
@@ -115,32 +114,45 @@ export function SubagentTrace({ agents }: { agents: SubagentData[] }) {
     <div className="not-prose">
       {agents.map((agent) => {
         const line =
-          agent.status === "running" ? agent.currentStep : agent.status === "queued" ? "Waiting" : agent.status === "stopped" ? "Stopped" : agent.result;
+          agent.status === "running" ? agent.currentStep : agent.status === "queued" ? "Waiting" : agent.status === "stopped" ? "Stopped" : agent.status === "interrupted" ? "Interrupted" : agent.failure ?? agent.result;
         const elapsed = elapsedOf(agent, now);
         return (
-          <button
-            className="flex h-7 w-full items-center gap-2 rounded-[6px] px-1 text-left hover:bg-muted/50"
-            key={agent.id}
-            onClick={() => openAgent(agent.id)}
-            type="button"
-          >
-            <SubagentStatusIcon className="size-[15px]" status={agent.status} />
-            <span className="shrink-0 text-[13px] leading-[1.4]">{agent.name}</span>
-            <ReadOnlyMark agent={agent} />
-            <span className="min-w-0 flex-1 truncate text-[13px] leading-[1.4] text-muted-foreground">{line}</span>
-            {elapsed !== undefined && (
-              <span className="shrink-0 text-[12px] leading-[1.35] text-muted-foreground tabular-nums">{formatElapsed(elapsed)}</span>
-            )}
-          </button>
+          <div className="group flex items-center rounded-[6px] hover:bg-muted/50" key={agent.attempt ?? agent.id}>
+            <button className="flex h-7 min-w-0 flex-1 items-center gap-2 rounded-[6px] px-1 text-left" onClick={() => openAgent(agent.id)} type="button">
+              <SubagentStatusIcon className="size-[15px] shrink-0" status={agent.status} />
+              <span className="shrink-0 text-[13px] leading-[1.4]">{agent.name}</span>
+              <span className="min-w-0 flex-1 truncate text-[13px] leading-[1.4] text-muted-foreground">{line}</span>
+              {elapsed !== undefined && (
+                <span className="shrink-0 text-[12px] leading-[1.35] text-muted-foreground tabular-nums">{formatElapsed(elapsed)}</span>
+              )}
+            </button>
+            <StopChild agent={agent} />
+          </div>
         );
       })}
     </div>
   );
 }
 
+export function ChildResults({ reports }: { reports: ChildReport[] }) {
+  const { openAgent } = useSession();
+  return (
+    <div className="not-prose space-y-2 px-1 text-[13px] leading-[1.4]">
+      {reports.map((report) => (
+        <details key={report.attempt}>
+          <summary className="cursor-pointer">{report.name} · {report.byUser ? "Stopped by you" : report.status === "done" ? "Completed" : report.status === "error" ? "Failed" : report.status === "interrupted" ? "Interrupted" : "Stopped"}</summary>
+          <p className="whitespace-pre-wrap py-2 text-muted-foreground">{[report.failure, report.result].filter(Boolean).join("\n") || "No report."}</p>
+          {report.written.length > 0 && <p className="pb-2 text-muted-foreground">Files written: {report.written.join(", ")}</p>}
+          <Button className="h-6 px-2 text-[12px]" onClick={() => openAgent(report.id)} size="sm" type="button" variant="ghost">Open agent</Button>
+        </details>
+      ))}
+    </div>
+  );
+}
+
 export function AgentThread() {
-  const { agentId, openAgent, chat, thread, busy } = useSession();
-  const agents = useMemo(() => deriveWorkspace(chat.messages, busy).subagents, [chat.messages, busy]);
+  const { agentId, openAgent, chat, thread, busy, todos, children } = useSession();
+  const agents = useMemo(() => deriveWorkspace(chat.messages, busy, todos, children).subagents, [chat.messages, busy, todos, children]);
   const agent = agents.find((item) => item.id === agentId);
   const now = useNow(agent?.status === "running");
 
@@ -164,7 +176,16 @@ export function AgentThread() {
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto">
         <div className="flex w-full flex-col gap-6 px-4 pt-6 pb-8">
-          {agent ? <AgentTranscript agent={agent} now={now} /> : <p className="text-[15px] leading-[1.6] text-muted-foreground">This agent is not in {thread.title}.</p>}
+          {agent ? <>
+            {agent.past?.map((attempt, index) => (
+              <div className={cn("space-y-4", index > 0 && "border-t pt-4")} key={attempt.attempt}>
+                <AgentTranscript agent={{ ...agent, ...attempt }} now={now} />
+              </div>
+            ))}
+            <div className={cn("space-y-4", Boolean(agent.past?.length) && "border-t pt-4")}>
+              <AgentTranscript agent={agent} key={agent.attempt} now={now} />
+            </div>
+          </> : <p className="text-[15px] leading-[1.6] text-muted-foreground">This agent is not in {thread.title}.</p>}
         </div>
       </div>
     </div>
@@ -201,7 +222,9 @@ function AgentTranscript({ agent, now }: { agent: SubagentData; now: number }) {
         </div>
       )}
       {agent.status === "queued" && <p className="text-[15px] leading-[1.6] text-muted-foreground">Waiting to start.</p>}
+      {agent.failure && <p className="text-[15px] leading-[1.6] text-muted-foreground">{agent.failure}</p>}
       {agent.result && <p className="whitespace-pre-wrap text-[15px] leading-[1.6]">{agent.result}</p>}
+      {Boolean(agent.written?.length) && <p className="text-[13px] leading-[1.4] text-muted-foreground">Files written: {agent.written?.join(", ")}</p>}
       {when && <p className="text-[13px] leading-[1.4] text-muted-foreground">{when}</p>}
     </>
   );

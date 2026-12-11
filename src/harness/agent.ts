@@ -1,3 +1,5 @@
+import { childNote, childReport, publicChild, reportText, volatileChildren, type Child, type ChildDraft, type ChildReport, type ChildRoute, type ChildStore, type ChildTarget } from "../lib/children";
+import { launchChild, stopChildren, withinPath } from "./child-jobs";
 /**
  * Project agent for local models: one conversation and one loop. Each call sends the conversation, what this
  * request has done so far and the tools; the model answers with tool calls, which run and come back as results
@@ -47,7 +49,7 @@ import { tuned } from "./sampling";
 import { Stopped } from "./loop-guard";
 import { thinkingCall } from "./reasoning";
 import { streamReply } from "./reply";
-import { chatWaits, concurrency, currentCall, runAs } from "./limit";
+import { chatWaits, currentCall, runAs, withSlot } from "./limit";
 import { shouldCompact } from "../lib/compaction-settings";
 import { continueAnswer } from "./continuation";
 import { documentize, makeDocument, pieceTokens, type Document } from "./documents";
@@ -55,7 +57,7 @@ import { hasAttachments, readAttachments } from "./attachments";
 import { endpoint } from "./runtime";
 import { brokenArguments, markupStart, recoverCalls, singleCallTemplate, unsupportedTools } from "./tool-support";
 import { CompactionRequired, describeFailure, requireContextFit } from "./failure";
-import { argsOf, definitions, isTool, kindOf, MAX_QUESTIONS, MAX_SUBAGENTS, missing, planOf, questionOf, runTool, toolGuide, wording, type Args, type Outcome, type Source, type ToolName } from "./tools";
+import { argsOf, assignmentInput, definitions, isTool, kindOf, MAX_QUESTIONS, missing, planOf, questionOf, runTool, toolGuide, validChildId, wording, type Args, type Outcome, type Source, type ToolName } from "./tools";
 import { formatTodos, LEAST_TODOS, updateTodos, type TodoList } from "../lib/todos";
 import { editPlanRevision, planApprovalId, planContent, planKey, proposeRevision, todosMatchPlan, type PlanEdit, type PlanProposal, type PlanReference, type PlanRevision } from "../lib/plans";
 import { recordTodoActivity, todoRelevanceNote } from "./todo-activity";
@@ -64,7 +66,7 @@ import { fitInstructions } from "./instructions";
 import { FILE_CONTENT_NOTE, fromWeb, retrievedOnAnotherSite, untrustedIn, untrustedParts } from "./untrusted";
 import { type SystemParts } from "./breakdown";
 import { firstAccessibleRoot, rootOf, sanitizePolicy, type WorkspacePolicy } from "../lib/workspace-policy";
-import type { AppUIMessage, CotData, CotKind, CotPhase, CotStep, SubagentData, Usage } from "../lib/types";
+import type { AppUIMessage, CotData, CotKind, CotPhase, CotStep, EditFileOutput, SubagentData, Usage } from "../lib/types";
 
 import { keysAt, type CommandGrant } from "../lib/permissions";
 import { APPROVAL_EXPIRED, CANNOT_RESUME, approvalResponse, isApprovalPart, sameApproval, type ApprovalCheckpoint, type ApprovalKind, type ApprovalStore, type ApprovedShellTarget } from "../lib/approval-checkpoint";
@@ -77,6 +79,10 @@ export interface AgentRequest extends ChatRequest {
   projectName?: string;
   projectId?: string;
   approvalUnavailable?: boolean;
+  childContinuation?: string;
+  childReady?: boolean;
+  childModels?: Partial<Record<"explore" | "work", ChildTarget>>;
+  childRoutes?: Record<string, ChildTarget>;
   /**
    * What the person chose Always allow for in this chat and has not removed, read from the chat's cards by the
    * renderer (lib/permissions): command keys, and going online. Kept with the chat, so it holds after a restart.
@@ -277,7 +283,7 @@ const toolsFor = (abilities: Abilities, coordinator: boolean): ToolName[] => [
   ...(coordinator && (abilities.changes || abilities.todos || abilities.plan) ? (["update_todos"] as ToolName[]) : []),
   ...(coordinator && (abilities.changes || abilities.plan) ? (["propose_plan"] as ToolName[]) : []),
   ...(coordinator && abilities.skills ? (["use_skill"] as ToolName[]) : []),
-  ...(coordinator ? (["ask_user", "delegate_task"] as ToolName[]) : []),
+  ...(coordinator ? (["ask_user", "delegate_task", "stop_child"] as ToolName[]) : []),
 ];
 
 /**
@@ -344,7 +350,6 @@ interface Run {
   seen: Map<string, string>;
   written: string[];
   sources: Source[];
-  subagents: SubagentData[];
   skills: string[];
   /** Text in the conversation too long to send whole, in pieces the tools read. */
   documents: Document[];
@@ -571,7 +576,11 @@ interface Env {
    * run's earlier steps. Changes the run's history; false when there was nothing left to summarize.
    */
   compact?: (run: Run, plan: Awaited<ReturnType<typeof measure>>) => Promise<boolean>;
-  /** Runs delegate_task and use_skill, which need the coordinator's state. */
+  beforeCall?: () => Promise<void>;
+  acceptChildren?: () => void;
+  checkpointChild?: () => Promise<void>;
+  partialChild?: (delta: string) => void;
+  startChildOutput?: () => void;
   special?: (call: StreamedToolCall, name: ToolName, args: Args, room: number) => Promise<Outcome>;
   /**
    * For a call that needs approval first (going online, a plan, a shell command): shows the card, pauses the run
@@ -700,6 +709,12 @@ async function shellCall(run: Run, env: Env, call: StreamedToolCall, args: Args,
       dynamic: true,
       ...(done ? {} : { preliminary: true }),
     });
+  const writeScope = sandboxed() && run.limitTo?.length
+    ? (await Promise.all(run.limitTo.map((file) => env.workspace.childPath(file, "write").catch(() => undefined))))
+       .filter((file, index): file is string => file !== undefined && file === run.limitTo?.[index])
+    : undefined;
+  const tracked = env.coordinator ? undefined : writeScope ?? env.workspace.policy.folders.filter(({ access }) => access === "write").map(({ path }) => path);
+  const before = tracked ? await env.workspace.shellFileStamps(tracked, env.signal) : undefined;
   let shown = 0;
   let result;
   try {
@@ -709,6 +724,7 @@ async function shellCall(run: Run, env: Env, call: StreamedToolCall, args: Args,
       policy: env.workspace.policy,
       network,
       planning: run.planning,
+      writeScope,
       signal: env.signal,
       onOutput: (output) => {
         if (Date.now() - shown < SHELL_UPDATE_MS) return;
@@ -730,6 +746,9 @@ async function shellCall(run: Run, env: Env, call: StreamedToolCall, args: Args,
   const refused = refusedHomePaths(result.output, os.homedir()).filter((file) => !run.planning || !rootOf(env.workspace.policy, file));
   const notes = [
     run.planning && result.exitCode !== 0 ? PLANNING_SHELL_READ_ONLY : "",
+    writeScope && result.exitCode !== 0 ? (writeScope.length
+      ? `The sandbox allows writes only to ${writeScope.map((root) => env.workspace.label(root)).join(", ")} and its temporary directory.`
+      : "The sandbox allows writes only to its temporary directory. The assignment's paths are no longer writable.") : "",
     refused.length ? `The sandbox does not let commands read these, outside the project in the home folder: ${refused.join(", ")}. Ask the user if the work needs them.` : "",
     sandboxed() && !network && result.exitCode !== 0 && triedNetwork(result.output) ? "This command ran without network. To reach the internet, call run_shell again with network set to true; the user approves it on a card. Internet Access does not affect commands." : "",
   ].filter(Boolean);
@@ -747,7 +766,11 @@ async function shellCall(run: Run, env: Env, call: StreamedToolCall, args: Args,
     notes.push(note);
     keep = Math.max(200, keep - note.length);
   }
-  return { text: header + (headAndTail(result.output, keep) || "(no output)") + (notes.length ? `\n\n${notes.join("\n")}` : "") };
+  const after = tracked ? await env.workspace.shellFileStamps(tracked) : undefined;
+  const wrote = before && after
+    ? [...new Set([...before.keys(), ...after.keys()])].filter((file) => before.get(file) !== after.get(file)).map((file) => env.workspace.label(file))
+    : undefined;
+  return { text: header + (headAndTail(result.output, keep) || "(no output)") + (notes.length ? `\n\n${notes.join("\n")}` : ""), wrote };
 }
 
 /**
@@ -782,19 +805,14 @@ export function headAndTail(output: string, keep: number) {
   return `${output.slice(0, head)}\n… ${tail - head} characters left out …\n${output.slice(tail)}`;
 }
 
-/**
- * A work subagent given paths changes only those, so two working at once cannot write the same file: Codex tells its
- * coordinator to give each worker separate files, and Claude Code gives each a worktree. Its shell is left as it is,
- * sandboxed to the project like the main agent's.
- */
-function scopeGate(run: Run, env: Env, name: ToolName, args: Args) {
-  if (!run.limitTo?.length || (name !== "edit" && name !== "write" && name !== "delete")) return undefined;
+async function scopeGate(run: Run, env: Env, name: ToolName, args: Args) {
+  if (!run.limitTo?.length || (name !== "edit" && name !== "write" && name !== "delete")) return;
   const targets = name === "delete" ? args.paths ?? [] : [args.path ?? ""];
-  const outside = targets.filter((file) => {
-    const resolved = resolvedOr(env.workspace, file);
-    return !resolved || !run.limitTo!.some((root) => resolved === root || resolved.startsWith(`${root}/`));
-  });
-  return outside.length ? `Not run: this assignment may change only ${run.limitTo.map((root) => env.workspace.label(root)).join(", ")}. Report the change ${outside.join(", ")} needs instead.` : undefined;
+  for (const file of targets) {
+    const resolved = await env.workspace.childPath(file, "write").catch(() => undefined);
+    if (!resolved || !run.limitTo.some((root) => withinPath(root, resolved)))
+      return `Not run: this assignment may change only ${run.limitTo.map((root) => env.workspace.label(root)).join(", ")}.`;
+  }
 }
 
 /** What the model is told on the message it answers while Plan first holds changes back. */
@@ -827,7 +845,7 @@ async function runCall(run: Run, env: Env, call: StreamedToolCall, room: number)
     return problem;
   }
   const signature = signatureOf(name, args);
-  const earlier = run.seen.get(signature);
+  const earlier = name === "delegate_task" || name === "stop_child" ? undefined : run.seen.get(signature);
   // The same call again, while its result is still in the conversation, is answered from that result.
   if (earlier && name !== "write" && name !== "edit" && name !== "run_shell" && name !== "update_todos" && name !== "propose_plan" && !clearedResult(run, earlier)) {
     run.failures++;
@@ -857,7 +875,7 @@ async function runCall(run: Run, env: Env, call: StreamedToolCall, room: number)
     }
     if (target) run.shown.set(call.id, [target]);
   }
-  const outside = scopeGate(run, env, name, args);
+  const outside = await scopeGate(run, env, name, args);
   if (outside) {
     run.failures++;
     return outside;
@@ -868,7 +886,7 @@ async function runCall(run: Run, env: Env, call: StreamedToolCall, room: number)
   const outcome =
     name === "run_shell"
       ? await shellCall(run, env, call, args, room)
-      : name === "use_skill" || name === "delegate_task" || name === "propose_plan" || name === "ask_user" || name === "update_todos"
+      : name === "use_skill" || name === "delegate_task" || name === "stop_child" || name === "propose_plan" || name === "ask_user" || name === "update_todos"
       ? await env.special!(call, name, args, room)
       : await runTool(
           {
@@ -985,6 +1003,9 @@ async function drive(run: Run, env: Env, pending: StreamedToolCall[] = [], notic
   if (pending.length && !(await runCalls(run, env, pending))) return { kind: "paused" };
   if (notice) run.history.push(Message.user(appNote(notice)));
   while (true) {
+    signal.throwIfAborted();
+    await env.checkpointChild?.();
+    await env.beforeCall?.();
     const final = run.turn >= env.maxTurns || run.failures >= FAILURES || !names.length;
     const thinks = !run.thinkingOff && !thinkingOff(body) && Boolean(body.reasoningSupported);
     // The same system prompt on every call of the run, the last one included, so the runtime keeps it cached.
@@ -1194,8 +1215,15 @@ async function runCalls(run: Run, env: Env, calls: StreamedToolCall[]) {
   const beforeTodos = run.todos;
   let ranCommand = false;
   for (let index = 0; index < calls.length; index++) {
+    env.signal.throwIfAborted();
     const call = calls[index];
     const name = isTool(call.name) ? call.name : undefined;
+    const parsed = env.coordinator && name === "delegate_task" ? assignmentInput(call.input) : undefined;
+    if (parsed && "error" in parsed) {
+      run.history.push(resultMessage(run, call, parsed.error));
+      run.failures++;
+      continue;
+    }
     const refusal = planningRefusal(run.planning, call.name, call.input);
     if (refusal) {
       if (name) env.view.blocked?.(wording(name, argsOf(call.input)).failed, "Plan first");
@@ -1269,6 +1297,7 @@ async function runCalls(run: Run, env: Env, calls: StreamedToolCall[]) {
         env.writer.write({ type: "tool-output-error", toolCallId: decision.toolCallId, errorText: result, dynamic: true });
       if (item.name === "run_shell" && !/^(Not run|Denied|Failed)/.test(texts[position])) ranCommand = true;
     });
+    await env.checkpointChild?.();
     index += group.length - 1;
   }
   // The to-do list is the model's to keep, and a model busy with the work forgets it. It is told where the list stands
@@ -1417,6 +1446,7 @@ async function nativeTurn(
   const input = makeRequest(withBody({
     ...LLMRequest.input(plan.projection.input), ...(sent.generation ? { generation: sent.generation } : {}),
   }, sent.body));
+  env.startChildOutput?.();
   let reasoning = "";
   let text = "";
   // Text up to here went to the screen. When tools were offered, tool-call markup a runtime left in the text
@@ -1437,7 +1467,7 @@ async function nativeTurn(
       caps: output.caps,
       maxTokens: output.maxTokens,
       onAssistantOutput: trackTodoOutput(run, env),
-      onResponse: () => acceptTodoReminder(run, env),
+      onResponse: () => { acceptTodoReminder(run, env); env.acceptChildren?.(); },
       onUsage: (usage, call) => {
         addUsage(run.usage, usage, call);
         learnOutput(body, thinks, usage?.outputTokens);
@@ -1448,6 +1478,7 @@ async function nativeTurn(
           env.view.reasoning(delta);
         } else {
           text += delta;
+          env.partialChild?.(delta);
           const held = tools ? markupStart(text.slice(shown)) : -1;
           show(held < 0 ? text.length : shown + held);
         }
@@ -1504,7 +1535,7 @@ async function nativeTurn(
         show(text.length);
       },
       onAssistantOutput: trackTodoOutput(run, env),
-      onResponse: () => acceptTodoReminder(run, env),
+      onResponse: () => { acceptTodoReminder(run, env); env.acceptChildren?.(); },
       // A continued answer's last call counts only the part it wrote, so the reply's own count is not known.
       onUsage: (usage, call) => {
         addUsage(run.usage, usage, call);
@@ -1585,7 +1616,7 @@ async function jsonTurn(run: Run, env: Env, system: string): Promise<"answer" | 
     signal: env.signal,
     onReasoning: env.view.reasoning,
     onAssistantOutput: trackTodoOutput(run, env),
-    onResponse: () => acceptTodoReminder(run, env),
+    onResponse: () => { acceptTodoReminder(run, env); env.acceptChildren?.(); },
     prepareMessages: () => todoPrompt(run, env),
     writer: env.coordinator ? env.writer : undefined,
     fit: async (draft, thinks) => {
@@ -1621,6 +1652,7 @@ async function jsonTurn(run: Run, env: Env, system: string): Promise<"answer" | 
  * prompt, asked for plain text by a last user message rather than a changed prompt.
  */
 async function answerAfterJson(run: Run, env: Env, system: string): Promise<LoopEnd> {
+  await env.beforeCall?.();
   const closing = Message.user(WRITE_ANSWER);
   if (!env.view.text) {
     // A subagent's report is its last call's text; nothing streams to the reply.
@@ -1643,7 +1675,7 @@ async function answerAfterJson(run: Run, env: Env, system: string): Promise<Loop
     signal: env.signal,
     onUsage: (usage, call) => addUsage(run.usage, usage, call),
     onAssistantOutput: trackTodoOutput(run, env),
-    onResponse: () => acceptTodoReminder(run, env),
+    onResponse: () => { acceptTodoReminder(run, env); env.acceptChildren?.(); },
     contextParts: run.parts, contextFrom: run.from, contextSummary: run.summary,
     makeRoom: (_, plan) => roomToContinue(run, env, system, plan, closing),
     onRefit: (fit) => continuationRefit(run, env, fit),
@@ -1668,31 +1700,13 @@ async function loadSkill(run: Run, body: AgentRequest, name: string | undefined,
   }
 }
 
-/** Whether two sets of resolved paths share a file: the same path, or one inside the other. */
-const overlaps = (one: string[], other: string[]) =>
-  one.some((a) => other.some((b) => a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`)));
-
-/** Runs `work` over the items, at most `width` at a time, and returns the results in the items' order. */
-async function inTurns<T, R>(items: T[], width: number, work: (item: T) => Promise<R>): Promise<R[]> {
-  const results: R[] = new Array(items.length);
-  let next = 0;
-  const lane = async () => {
-    while (next < items.length) {
-      const index = next++;
-      results[index] = await work(items[index]);
-    }
-  };
-  await Promise.all(Array.from({ length: Math.max(1, Math.min(width, items.length)) }, lane));
-  return results;
-}
-
 /** A subagent: the same loop in its own conversation, reporting back once. */
 /**
  * What a subagent is: the same words for every one, so siblings share one system prompt and the runtime's cache of it
  * (Codex keeps its forks' prefix for the same reason). Its name, limits and report length go in its assignment.
  */
 const SUBAGENT_ROLE =
-  "You are a subagent working for Endurance on one bounded assignment, given in the user's message. When it is done, reply with your report: what you found or made, with sources or file paths, and anything missing or uncertain.";
+  "You are a subagent working for Endurance on one bounded assignment, given in the latest user message. Report what you found or made, with sources or file paths and anything missing or uncertain.";
 
 /** Characters per word a report is held to, past the words it was asked for. */
 const REPORT_CHARS_PER_WORD = 8;
@@ -1715,7 +1729,7 @@ interface Assignment {
   limitTo?: string[];
 }
 
-async function runSubagent(parent: Run, env: Env, agent: SubagentData, assignment: Assignment, context: string, words: number, update: (agent: SubagentData) => void) {
+async function runSubagent(parent: Run, env: Env, agent: Child, assignment: Assignment, context: string, words: number, store: ChildStore) {
   const explore = assignment.kind === "explore";
   const abilities: Abilities = {
     files: env.abilities.files,
@@ -1727,6 +1741,7 @@ async function runSubagent(parent: Run, env: Env, agent: SubagentData, assignmen
     // An explore subagent has none.
     shell: !explore && !parent.planning && env.abilities.shell && (sandboxed() ? env.body.approval !== "ask" || Boolean(alwaysShell.get(parent.chatId)?.length) : env.body.approval === "full"),
   };
+  const native = await nativeTools(env.body);
   const system = [
     SUBAGENT_ROLE,
     APP_NOTE_GUIDE,
@@ -1736,43 +1751,81 @@ async function runSubagent(parent: Run, env: Env, agent: SubagentData, assignmen
     abilities.files || abilities.documents ? FILE_CONTENT_NOTE : "",
     abilities.web ? webNote() : "",
     HONESTY,
-    parent.native ? BATCHING : "",
+    native ? BATCHING : "",
     todayNote(),
   ]
     .filter(Boolean)
     .join("\n\n");
   const own: Usage = { input: 0, output: 0, reasoning: 0, cached: 0 };
+  const originalRatio = await measure(env.body, system, [], !thinkingOff(env.body), { track: false, signal: env.signal });
   const run: Run = {
     ...parent,
     callShape: undefined,
     usage: own,
     system,
     from: 0,
-    history: [Message.user(assignmentText(agent, assignment, env.workspace, words))],
+    parts: undefined,
+    summary: undefined,
+    browserWork: undefined,
+    browserSeen: undefined,
+    reads: new Map(),
+    shown: new Map(),
+    sources: [],
+    todos: undefined,
+    approvedPlan: undefined,
+    proposedPlan: undefined,
+    conversationMessages: undefined,
+    history: [...agent.transcript.map(Message.make), Message.user(assignmentText(agent, assignment, env.workspace, words))],
     limitTo: assignment.limitTo,
     labels: new Map(),
     seen: new Map(),
     written: [],
-    subagents: [],
     skills: [],
-    documents: parent.documents,
+    documents: [...parent.documents],
     decisions: new Map(),
     compactions: 0,
     conversationCompacted: true,
     failures: 0,
     turn: 0,
-    native: parent.native,
-    thinkingOff: parent.thinkingOff,
+    native,
+    thinkingOff: false,
+    ratio: originalRatio.ratio,
+    documentBudget: originalRatio.budget,
     cleared: 0,
+  };
+  let sending: Promise<void> | undefined;
+  let dirty = false;
+  const update = () => {
+    dirty = true;
+    if (!sending) sending = (async () => {
+      while (dirty) {
+        dirty = false;
+        const written = [...new Set([...run.written, ...(agent.edits ?? []).map(({ path }) => path)])];
+        const snapshot = structuredClone({ ...agent, transcript: run.history, written });
+        await store(run.chatId, { op: "progress", child: snapshot });
+      }
+    })().finally(() => { sending = undefined; });
+    void sending.catch(() => {});
+    return sending;
   };
   agent.status = "running";
   agent.startedAt = Date.now();
-  update(agent);
+  await update();
+  const childWriter: UIMessageStreamWriter<AppUIMessage> = {
+    write(part) {
+      if (part.type !== "tool-output-available" || !part.toolCallId.startsWith("edit-")) return;
+      const edit = part.output as EditFileOutput;
+      agent.edits = [...(agent.edits ?? []), edit];
+      void update();
+    },
+    merge() {},
+    onError: undefined,
+  };
   const view: View = {
     reasoning: () => {
       if (agent.currentStep === "Thinking") return;
       agent.currentStep = "Thinking";
-      update(agent);
+      void update();
     },
     thoughtDone: () => {},
     toolStart: (name, args) => {
@@ -1781,17 +1834,17 @@ async function runSubagent(parent: Run, env: Env, agent: SubagentData, assignmen
       agent.logs = [...agent.logs, label.active];
       agent.toolCalls++;
       agent.progress = Math.min(90, Math.round((run.turn / MAX_SUBAGENT_TURNS) * 100));
-      update(agent);
+      void update();
       return {
         done: (outcome) => {
           if (outcome.blocked) agent.logs = [...agent.logs, outcome.blocked];
-          update(agent);
+          void update();
         },
       };
     },
     note: () => {},
   };
-  let partial = false;
+  let output = "";
   const contextId = Symbol();
   try {
     // A subagent's calls wait behind the chats' own (see ./limit). Its card says which model Ollama makes it
@@ -1801,17 +1854,39 @@ async function runSubagent(parent: Run, env: Env, agent: SubagentData, assignmen
       if (model && agent.currentStep?.startsWith("Waiting for ")) agent.currentStep = `Waiting for ${model} to finish`;
       else if (model) [before, agent.currentStep] = [agent.currentStep, `Waiting for ${model} to finish`];
       else agent.currentStep = before;
-      update(agent);
+      void update();
     };
-    const end = await runAs({ chat: currentCall()?.chat, kind: "subagent", contextId, wait, swapped: currentCall()?.swapped }, () => drive(run, { ...env, abilities, coordinator: false, maxTurns: MAX_SUBAGENT_TURNS, view, compact: undefined, special: undefined, ask: undefined }));
+    const end = await runAs({ chat: run.chatId, kind: "subagent", contextId, wait, swapped: currentCall()?.swapped }, () => drive(run, {
+      ...env, abilities, writer: childWriter, coordinator: false, maxTurns: MAX_SUBAGENT_TURNS, view, special: undefined, ask: undefined,
+      beforeCall: undefined, acceptChildren: undefined,
+      checkpointChild: update,
+      startChildOutput: () => { output = ""; },
+      partialChild: (delta) => {
+        output += delta;
+        if (output.trim()) agent.result = fitReport(output, words);
+        void update();
+      },
+      compact: async (run, { budget, ratio }) => {
+        const history = await compactSteps({
+          body: env.body, signal: env.signal, budget, ratio, history: run.history, from: 0, written: run.written,
+          thinks: !thinkingOff(env.body) && Boolean(env.body.reasoningSupported),
+          state: "", onUsage: (reported, info) => addSideUsage(own, reported, info),
+        });
+        if (!history) return false;
+        run.history = history;
+        await update();
+        return true;
+      },
+    }));
     agent.result = fitReport((end.kind === "paused" ? "" : end.text).trim() || "Finished without a report.", words);
     agent.status = "done";
     // Made to answer at its step limit or after repeated failures, it may not have finished the assignment.
-    partial = run.turn >= MAX_SUBAGENT_TURNS || run.failures >= FAILURES;
+    agent.partial = run.turn >= MAX_SUBAGENT_TURNS || run.failures >= FAILURES;
+    if (end.kind !== "paused" && end.text.trim()) run.history.push(Message.assistant(end.text));
   } catch (error) {
     if (env.signal.aborted) throw error;
     agent.status = "error";
-    agent.result = error instanceof Error ? error.message : "The subagent failed.";
+    agent.failure = error instanceof Error ? error.message : "The subagent failed.";
   } finally {
     invalidateContext(contextId);
   }
@@ -1819,12 +1894,7 @@ async function runSubagent(parent: Run, env: Env, agent: SubagentData, assignmen
   agent.currentStep = undefined;
   agent.finishedAt = Date.now();
   agent.tokens = own.input + own.output;
-  update(agent);
-  for (const key of ["input", "output", "reasoning", "cached"] as const) parent.usage[key] += own[key];
-  parent.usage.calls = (parent.usage.calls ?? 0) + (own.calls ?? 0);
-  // Its writing time joins the parent's with its tokens, so the turn's speed stays tokens over time.
-  if (own.decodeMs) parent.usage.decodeMs = (parent.usage.decodeMs ?? 0) + own.decodeMs;
-  return { agent, written: run.written, partial };
+  await update();
 }
 
 /** The assignment as the subagent receives it: who it is, what it may change, the task, and how long to report. */
@@ -1838,8 +1908,18 @@ function assignmentText(agent: SubagentData, assignment: Assignment, workspace: 
   return [`You are ${agent.name}. ${scope}`.trim(), `Assignment:\n${agent.task}`, `Keep your report within about ${words} words.`].join("\n\n");
 }
 
-export async function agentResponse(request: Request, dismissedTodos?: string[], approvals: ApprovalStore = inMemoryApprovals) {
+function childRoute(body: ChatRequest | ChildTarget): ChildRoute {
+  const { model, runtime, runtimeModelId, modelName, connectionId, location, host, thinking, thinkingSwitch, sampling, effort,
+    reasoningSupported, visionSupported, contextWindow, contextLimit, replyReserve, compactionStart, compaction } = body;
+  return { model, runtime, runtimeModelId, modelName, connectionId, location, host, thinking, thinkingSwitch, sampling, effort,
+    reasoningSupported, visionSupported, contextWindow, contextLimit, replyReserve, compactionStart, compaction };
+}
+
+export async function agentResponse(request: Request, dismissedTodos?: string[], approvals: ApprovalStore = inMemoryApprovals, children: ChildStore = volatileChildren) {
   const raw = (await request.json()) as AgentRequest;
+  const autoId = raw.childContinuation;
+  if (autoId && raw.messages.at(-1)?.id === autoId && raw.messages.at(-1)?.role === "assistant" && !raw.messages.at(-1)?.parts.length)
+    raw.messages = raw.messages.slice(0, -1);
   const response = approvalResponse(raw.messages ?? []);
   if (!response) validate(raw);
   const workspace = new Workspace(sanitizePolicy(raw.workspace));
@@ -1855,8 +1935,19 @@ export async function agentResponse(request: Request, dismissedTodos?: string[],
   };
   const asked = requestText(raw.messages);
   const chatId = typeof raw.id === "string" ? raw.id : "";
-  const messageId = response?.messageId ?? crypto.randomUUID();
+  const messageId = response?.messageId ?? autoId ?? crypto.randomUUID();
   const waiting = response ? await approvals.read(chatId) : undefined;
+  const requestId = raw.messages.findLast((message) => message.role === "user")?.id ?? messageId;
+  const seenReports = raw.messages.flatMap((message) => message.parts.flatMap((part) =>
+    part.type === "data-child-results" ? part.data.map(({ attempt }) => attempt) : []));
+  const issuedReports = new Set<string>();
+  let emitReports: ChildReport[] = [];
+  let liveChildrenNote: string | undefined;
+  const startChildren = new Set<() => void>();
+  const releaseChildren = () => {
+    for (const release of startChildren) release();
+    startChildren.clear();
+  };
   if (!response && approvals === inMemoryApprovals) await approvals.discard(chatId);
   if (response && waiting && (!sameApproval(waiting, { ...response, chatId }) || waiting.kind !== response.kind ||
       (waiting.plan && (!response.plan || JSON.stringify(planContent(response.plan)) !== JSON.stringify(planContent(waiting.plan)) ||
@@ -1898,7 +1989,7 @@ export async function agentResponse(request: Request, dismissedTodos?: string[],
     originalMessages: raw.messages,
     onError: (error) => describeFailure(error, raw.compaction?.auto),
     execute: ({ writer }) =>
-      runAs({ chat: chatId, kind: "chat", ...chatWaits((part) => writer.write(part)) }, async () => {
+      runAs({ chat: chatId, kind: "chat", entered: releaseChildren, ...chatWaits((part) => writer.write(part)) }, async () => {
       liveTodoDismissals.set(chatId, liveDismissals);
       const savedReply = resumed ? raw.messages.at(-1) : undefined;
       const started = savedReply?.metadata?.createdAt ?? Date.now();
@@ -2020,8 +2111,7 @@ export async function agentResponse(request: Request, dismissedTodos?: string[],
           seen: new Map(),
           written: [],
           sources: [],
-          subagents: [],
-          skills: named.map(({ name }) => name),
+                skills: named.map(({ name }) => name),
           documents,
           documentBase: documents.length,
           documentBudget,
@@ -2057,7 +2147,6 @@ export async function agentResponse(request: Request, dismissedTodos?: string[],
         run.shown = new Map(checkpoint.shown);
         run.skills = checkpoint.skills;
         run.documents.push(...checkpoint.documents);
-        run.subagents = savedReply?.parts.flatMap((part) => part.type === "data-subagent" ? [part.data] : []) ?? [];
         run.written = savedReply ? earlierState([savedReply]).changed : [];
         run.sources = savedReply?.parts.flatMap((part) => part.type === "source-url" ? [{ n: Number(part.sourceId.replace(/^source-/, "")), url: part.url, title: part.title ?? part.url }] : []) ?? [];
         const { cleared, compactions, conversationCompacted, failures, planApprovedHere, planNoted, proposedPlan, questions,
@@ -2107,11 +2196,11 @@ export async function agentResponse(request: Request, dismissedTodos?: string[],
        * A summary made during the run, or the to-do list where it was first written, as a step of the trace: drawn
        * after the trace, they sat below steps that came after them. The list is drawn once and shows its latest state.
        */
-      const placeData = (type: "data-todos" | "data-compaction", id: string) => {
+      const placeData = (type: "data-todos" | "data-compaction" | "data-subagent" | "data-child-results", id: string) => {
         const card = `${type}:${id}`;
         if (cot.steps.some((step) => step.card === card)) return;
         const at = Date.now();
-        const label = type === "data-todos" ? "To-dos" : "Summarized earlier turns";
+        const label = { "data-todos": "To-dos", "data-compaction": "Summarized earlier turns", "data-subagent": "Subagent started", "data-child-results": "Subagent results" }[type];
         cot.steps.push({ id: `step-${cot.steps.length}`, kind: "think", label, doneLabel: label, status: "complete", startedAt: at, finishedAt: at, card });
         publish();
       };
@@ -2291,6 +2380,30 @@ export async function agentResponse(request: Request, dismissedTodos?: string[],
           publish();
           return true;
         },
+        beforeCall: async () => {
+          request.signal.throwIfAborted();
+          const result = await children(chatId, { op: "deliver", reply: messageId, seen: seenReports, issued: [...issuedReports] });
+          if (!("reports" in result)) return;
+          const note = result.live.length ? appNote(quoteTags(`Subagents still working: ${result.live.map(({ id, name }) => `${id} ${name}`).join(", ")}. Results arrive on their own.`)) : undefined;
+          if (note !== liveChildrenNote) {
+            run.history = withoutNote(run.history, liveChildrenNote);
+            if (note) run.history.push(Message.user(note));
+            liveChildrenNote = note;
+          }
+          if (!result.reports.length) return;
+          for (const report of result.reports) {
+            issuedReports.add(report.attempt);
+            run.written.push(...report.written);
+          }
+          run.history.push(Message.user(appNote(quoteTags(childNote(result.reports)))));
+          emitReports.push(...result.reports);
+        },
+        acceptChildren: () => {
+          if (!emitReports.length) return;
+          writer.write({ type: "data-child-results", id: emitReports[0].attempt, data: emitReports });
+          placeData("data-child-results", emitReports[0].attempt);
+          emitReports = [];
+        },
         special: async (call, name, args, room) => {
           if (name === "use_skill") return loadSkill(run, body, args.skill, room);
           if (name === "update_todos") return writeTodos(call.input);
@@ -2314,59 +2427,55 @@ export async function agentResponse(request: Request, dismissedTodos?: string[],
             return planOutcome(decision, todos);
           }
           if (name === "ask_user") return questionOutcome(run.decisions.get(call.id));
-          // At most MAX_SUBAGENTS a call, and the model is told which it left out, so it can give them out again
-          // once these report. A request may delegate again: its own step limit bounds how often, as no frontier
-          // harness caps a request's subagents in all (a cap of three stopped a second round in the app).
-          const given = (args.assignments ?? []).filter((item) => item.task?.trim());
-          const assignments = given.slice(0, MAX_SUBAGENTS);
-          const left = given.slice(MAX_SUBAGENTS).map((item) => item.name || "an unnamed assignment");
-          const created = assignments.map((item, index): SubagentData => ({
-            id: `subagent-${run.subagents.length + index + 1}`,
-            // Models often name subagents like identifiers; show them as words.
-            name: (item.name || `Subagent ${run.subagents.length + index + 1}`).replace(/[_-]+/g, " ").trim().slice(0, 40),
-            role: item.kind ?? "work",
-            task: [item.task!.trim(), item.paths?.length ? `Paths: ${item.paths.join(", ")}` : ""].filter(Boolean).join("\n"),
-            model: body.model,
-            status: "queued",
-            progress: 0,
-            logs: [],
-            tokens: 0,
-            toolCalls: 0,
-          }));
-          run.subagents.push(...created);
-          const show = (agent: SubagentData) => writer.write({ type: "data-subagent", id: agent.id, data: { ...agent, logs: [...agent.logs] } });
-          created.forEach(show);
-          const context = abilities.files ? (await workspace.outline(outlineChars(body.contextWindow))).text : "";
-          // The reports come back together as this call's result, so each gets an equal share of its room.
-          const words = Math.max(60, Math.floor((room / Math.max(1, created.length)) * 0.6));
-          // A model that serves one request at a time runs them one after another, each to its end, so the runtime
-          // keeps that conversation cached; one that serves more runs as many at once (see limit.concurrency). One
-          // subagent waits beside nothing, so it needs no measuring.
-          const plans = assignments.map((item): Assignment => ({
-            kind: item.kind ?? "work",
-            limitTo: item.kind === "explore" ? undefined : (item.paths ?? []).flatMap((file) => resolvedOr(workspace, file) ?? []),
-          }));
-          // Work assignments that may write the same file run one after another: two writers at once would undo each
-          // other. Separate paths keep them apart; one with no paths may write anywhere. Without a Read & write folder
-          // none can write.
-          const writers = abilities.changes ? plans.filter((plan) => plan.kind === "work") : [];
-          const apart = writers.every((plan, index) => plan.limitTo?.length && writers.slice(index + 1).every((other) => !overlaps(plan.limitTo!, other.limitTo ?? [])));
-          const width = created.length > 1 && (writers.length < 2 || apart) ? await concurrency({ connection: body.connection, runtime: body.runtime, model: body.runtimeModelId }) : 1;
-          const results = await inTurns(
-            created.map((agent, index) => ({ agent, plan: plans[index] })),
-            width,
-            ({ agent, plan }) => runSubagent(run, env, agent, plan, context, words, show)
-          );
-          for (const result of results) run.written.push(...result.written);
-          return {
-            text: results
-              .map(({ agent, written, partial }) => {
-                const state = partial ? `${agent.status}, stopped at its step limit, so the report may be incomplete` : agent.status;
-                return `${agent.name} (${state}): ${agent.result}${written.length ? `\nFiles written: ${written.join(", ")}` : ""}`;
-              })
-              .join("\n\n")
-              .concat(left.length ? `\n\nNot run: one call runs at most ${MAX_SUBAGENTS} assignments, so ${left.join(", ")} did not start. Call delegate_task again if they are still needed.` : ""),
-          };
+          if (name === "stop_child") {
+            if (!args.id || !validChildId(args.id)) return { text: "Send a child id to stop.", failed: "Invalid child id" };
+            const result = await stopChildren(children, chatId, { op: "stop", id: args.id, byUser: false, request: requestId });
+            const child = "children" in result ? result.children?.[0] : undefined;
+            return child ? { text: reportText(childReport(child, child.stoppedOn !== undefined)) }
+              : { text: `Unknown subagent ${args.id}.`, failed: "Unknown subagent" };
+          }
+          const parsed = assignmentInput(call.input);
+          if ("error" in parsed) return { text: parsed.error, failed: "Invalid assignments" };
+          const drafts: ChildDraft[] = [];
+          for (const item of parsed.assignments) {
+            if ("id" in item) { drafts.push(item); continue; }
+            try {
+              const paths = item.paths?.length
+                ? await Promise.all(item.paths.map((file) => workspace.childPath(file, item.kind === "work" ? "write" : "read"))) : undefined;
+              drafts.push({ ...item, paths, route: childRoute(raw.childModels?.[item.kind] ?? raw) });
+            } catch (error) {
+              return { text: `Not run: ${error instanceof Error ? error.message : "An assignment path is unavailable."}`, failed: "Invalid assignment path" };
+            }
+          }
+          request.signal.throwIfAborted();
+          const result = await children(chatId, { op: "start", drafts, request: requestId, planning: run.planning });
+          if (!("children" in result) || !result.children) return { text: "error" in result ? result.error : "The assignments could not start.", failed: "Assignments did not start" };
+          // Queued children enter the scheduler after the parent claims its next slot or ends the reply.
+          const afterParent = new Promise<void>((resolve) => startChildren.add(resolve));
+          const words = Math.max(60, Math.floor((room / result.children.length) * 0.6));
+          for (const child of result.children) {
+            writer.write({ type: "data-subagent", id: child.attempt, data: publicChild(child) });
+            placeData("data-subagent", child.attempt);
+            const target = [raw.childRoutes?.[child.id], raw.childModels?.[child.role], raw].find((route) =>
+              route && route.model === child.route.model && route.connectionId === child.route.connectionId && route.runtimeModelId === child.route.runtimeModelId) ?? raw;
+            const planning = run.planning;
+            const web = run.web;
+            launchChild(chatId, child, children, afterParent, async (signal) => {
+              const workspace = new Workspace(sanitizePolicy(raw.workspace));
+              const selected = raw.childRoutes?.[child.id] === target &&
+                !(await runtimeHasModel(target.runtime, target.connection, target.runtimeModelId)) ? raw : target;
+              const body = await runAs({ chat: chatId, kind: "subagent" }, () => withSlot({
+                runtime: selected.runtime, connection: selected.connection, model: selected.runtimeModelId,
+              }, signal, () => withLiveWindow({ ...raw, ...selected, summaryModel: undefined })));
+              child.model = body.model;
+              signal.throwIfAborted();
+              await runSubagent({ ...run, planning, web }, {
+                ...env, body, workspace, signal,
+              }, child, { kind: child.role, limitTo: child.role === "work" ? child.paths : undefined },
+              abilities.files ? (await workspace.outline(outlineChars(body.contextWindow))).text : "", words, children);
+            });
+          }
+          return { text: `${result.children.map(({ id, name, status }) => `${id} ${name}: ${status}`).join("\n")}\nResults arrive on their own. Do not poll. If you have no other useful work, end your reply while they run.` };
         },
         ask: (calls, request) => {
           // Ask, then end this reply; the answer resumes the run from this call.
@@ -2455,6 +2564,7 @@ export async function agentResponse(request: Request, dismissedTodos?: string[],
       if (compaction.reserve !== undefined) usage.reserve = compaction.reserve;
       writer.write({ type: "finish", finishReason, messageMetadata: { model: body.model, durationMs: Date.now() - started, usage, compaction } });
     }).finally(() => {
+      releaseChildren();
       if (liveTodoDismissals.get(chatId) === liveDismissals) liveTodoDismissals.delete(chatId);
     }),
   });
@@ -2465,7 +2575,7 @@ export async function agentResponse(request: Request, dismissedTodos?: string[],
 export const usesAgent = (body: Partial<AgentRequest>) =>
   Boolean(
     approvalResponse(body.messages ?? []) || body.runtime &&
-      (body.planFirst || body.webSearch ||
+      (body.childContinuation || body.childReady || body.planFirst || body.webSearch ||
       (body.workspace?.folders?.length ?? 0) > 0 ||
       (body.skills?.length ?? 0) > 0 ||
       hasAttachments(body.messages ?? []))

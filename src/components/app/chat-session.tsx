@@ -1,5 +1,7 @@
 "use client";
 
+import type { ChildView } from "@/lib/children";
+
 import { abilitiesOf } from "@/model-server/abilities";
 import { PromptInputProvider } from "@/components/ai-elements/prompt-input";
 import { Button } from "@/components/ui/button";
@@ -21,7 +23,7 @@ import { chatFetch, ipcMessage } from "@/lib/desktop";
 import { readFailure } from "@/lib/failure";
 import { getModel, MODELS, type ModelInfo } from "@/lib/models";
 import { defaultEffort, effectiveCapabilities, modelPreferences, runtimeContext } from "@/features/model-settings/preferences";
-import { readingModelFor, summaryModel, titleModel } from "@/features/model-settings/feature-models";
+import { childModel, readingModelFor, summaryModel, titleModel } from "@/features/model-settings/feature-models";
 import { useChat } from "@ai-sdk/react";
 import { useAISDKRuntime } from "@assistant-ui/react-ai-sdk";
 import { AssistantRuntimeProvider } from "@assistant-ui/react";
@@ -110,9 +112,20 @@ function currentRuntime(run: ChatRun, project?: { id: string; name: string }) {
   if (!model.runtime) return {};
   const chosen = summaryModel();
   const { auto, start, instructions } = currentGeneral.value.compaction;
+  const childRuntime = (kind: "explore" | "work") => {
+    const chosen = childModel(kind);
+    if (!chosen) return;
+    return {
+      ...modelRuntime(chosen), model: chosen.id,
+      thinking: modelPreferences(chosen).thinking !== false,
+      effort: resolveEffort(thinkingControl(chosen), defaultEffort(chosen)),
+      compaction: { auto, start, instructions },
+    };
+  };
   return {
     ...modelRuntime(model),
     compaction: { auto, start, instructions },
+    childModels: { explore: childRuntime("explore"), work: childRuntime("work") },
     summaryModel: chosen && {
       ...modelRuntime(chosen),
       model: chosen.id,
@@ -408,6 +421,32 @@ function useSessionCore({
       compacting.current = false;
     }
   }, [busy, pendingApproval, chat, thread.id, project, model.runtime, model.id, effort, approval, planFirst]);
+  const [childState, setChildState] = useState<ChildView>();
+  const sendingUser = useRef(false);
+  useEffect(() => {
+    const desktop = window.endurance;
+    if (!desktop) return;
+    let received = false;
+    const remove = desktop.onChildChanged(({ chatId, view }) => {
+      if (chatId !== thread.id) return;
+      received = true;
+      setChildState(view);
+    });
+    void desktop.childView(thread.id, ephemeral || thread.temporary).then((view) => {
+      if (!received) setChildState(view);
+    }).catch(() => {});
+    return () => { received = true; remove(); };
+  }, [ephemeral, thread.id, thread.temporary]);
+
+  const stopChildren = useCallback(async (id?: string) => {
+    const request = chat.messages.findLast((message) => message.role === "user")?.id ?? "";
+    try {
+      await window.endurance?.stopChildren(thread.id, request, id);
+    } catch {
+      toast.error("Could not stop the subagent.");
+    }
+  }, [chat.messages, thread.id]);
+
   const [queue, setQueue] = useState<QueuedMessage[]>([]);
 
   const send = useCallback<SessionValue["send"]>(
@@ -415,10 +454,11 @@ function useSessionCore({
       waitForSendAfterCompaction.current = false;
       // A chat keeps the mode it sends in: a later change of the default reaches only new chats.
       if (!choice?.approval) choose({ approval });
-      chat.sendMessage(
+      sendingUser.current = true;
+      void chat.sendMessage(
         { text: message.text, files: message.files },
         overrides ? { body: overrides } : undefined
-      );
+      ).finally(() => { sendingUser.current = false; });
     },
     [chat, choice?.approval, approval, choose]
   );
@@ -462,12 +502,23 @@ function useSessionCore({
     if ((pendingApproval || chat.status === "error") && !next.steer) return;
     // eslint-disable-next-line react-hooks/set-state-in-effect
     setQueue(rest);
-    if (!pendingApproval) return void chat.sendMessage({ text: next.text, files: next.files });
+    sendingUser.current = true;
+    if (!pendingApproval) {
+      void chat.sendMessage({ text: next.text, files: next.files }).finally(() => { sendingUser.current = false; });
+      return;
+    }
     // Sent past an approval: the card is closed as not run, and the model is told what was left unanswered.
     const skipped = unansweredApprovals(chat.messages);
     chat.setMessages((current) => current.map((message, index) => (index === current.length - 1 ? declineApprovals(message) : message)));
-    chat.sendMessage({ text: next.text, files: next.files, metadata: { note: skippedNote(skipped) } });
+    void chat.sendMessage({ text: next.text, files: next.files, metadata: { note: skippedNote(skipped) } }).finally(() => { sendingUser.current = false; });
   }, [busy, pendingApproval, chat, queue]);
+
+  useEffect(() => {
+    if (!childState?.ready || busy || pendingApproval || queue.length || sendingUser.current || chat.status === "error" ||
+        compacting.current || waitForSendAfterCompaction.current || !model.runtime) return;
+    const id = crypto.randomUUID();
+    void chat.sendMessage({ id, role: "assistant", parts: [] }, { body: { childContinuation: id } });
+  }, [busy, chat, childState?.ready, model.runtime, pendingApproval, queue.length]);
 
   // A chat is as recent as its last model request. Opening it, or saving what it already holds, leaves its place.
   useEffect(() => {
@@ -507,6 +558,9 @@ function useSessionCore({
       chat,
       busy,
       pendingApproval,
+      children: childState?.children,
+      stopChildren,
+      childrenActive: childState?.active ?? false,
       todos: todoState(chat.messages),
       queue,
       enqueue,
@@ -530,7 +584,7 @@ function useSessionCore({
       planFirst,
       choose,
     }),
-    [thread, chat, busy, pendingApproval, queue, enqueue, removeQueued, sendNow, moveQueued, send, compact, workspaceTab, openWorkspace, focus, agentId, openAgent, openSideChat, ephemeral, active, waitStatus, model, effort, approval, planFirst, choose]
+    [thread, chat, busy, pendingApproval, childState, stopChildren, queue, enqueue, removeQueued, sendNow, moveQueued, send, compact, workspaceTab, openWorkspace, focus, agentId, openAgent, openSideChat, ephemeral, active, waitStatus, model, effort, approval, planFirst, choose]
   );
 
   return { value, runtime };

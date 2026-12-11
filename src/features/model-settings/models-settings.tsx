@@ -513,7 +513,8 @@ function ModelRow({
 function FeatureModelSettings() {
   const { general } = useStore();
   const choices = readingModels().map(decorateModel);
-  const { reading, titles, summary } = featureModels();
+  const features = featureModels();
+  const { reading, titles, summary } = features;
   const current = choices.find((model) => model.id === reading);
   const titleChoices = titleModels().map(decorateModel);
   const title = titleChoices.find((model) => model.id === titles);
@@ -589,6 +590,28 @@ function FeatureModelSettings() {
           </SelectContent>
         </Select>
       </SettingsRow>
+      {(["explore", "work"] as const).map((kind) => {
+        const selected = titleChoices.find((model) => model.id === features[kind]);
+        const label = kind === "explore" ? "Explore subagents" : "Work subagents";
+        return (
+          <SettingsRow controlClassName="w-52" hint={selected && "A second model may have to load, which can slow both down."} key={kind} label={label}>
+            <Select
+              onValueChange={(value) => { if (value !== null) saveFeatureModels({ [kind]: value === "chat" ? undefined : value }); }}
+              value={selected?.id ?? "chat"}
+            >
+              <SelectTrigger aria-label={label} className="h-7 w-full rounded-[6px] text-sm" size="sm">
+                <SelectValue>{selected?.name ?? "Chat model"}</SelectValue>
+              </SelectTrigger>
+              <SelectContent fit="content">
+                <SelectItem value="chat">Chat model</SelectItem>
+                {titleChoices.map((model) => (
+                  <SelectItem detail={model.providerLabel} key={model.id} value={model.id}>{model.name}</SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </SettingsRow>
+        );
+      })}
     </SettingsCard>
   );
 }

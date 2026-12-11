@@ -1,3 +1,5 @@
+import { childNote, type ChildStore } from "../lib/children";
+import type { ApprovalStore } from "../lib/approval-checkpoint";
 import { modelServer } from "../model-server";
 import { createUIMessageStream, createUIMessageStreamResponse, type FinishReason } from "ai";
 import { Layer } from "effect";
@@ -320,6 +322,7 @@ export function toMessages(input: AppUIMessage[], options: { vision?: boolean; w
         return [];
       }
       if (part.type.startsWith("tool-")) throw new Error("This chat has tool results from the app's earlier demo. Start a new chat.");
+      if (part.type === "data-child-results") return [{ type: "text", text: appNote(quoteTags(childNote(part.data))) }];
       if (part.type !== "file") return [];
       if (part.mediaType.startsWith("image/")) {
         if (!part.url.startsWith("data:")) throw new Error(`${part.filename ?? "An image"} could not be read. Attach it again.`);
@@ -366,7 +369,7 @@ export function plainConversation(body: ChatRequest, history: ReturnType<typeof 
   return messages;
 }
 
-export async function chatResponse(request: Request, dismissedTodos?: string[]) {
+export async function chatResponse(request: Request, dismissedTodos?: string[], approvals?: ApprovalStore, children?: ChildStore) {
   const raw = await request.json() as ChatRequest;
   validate(raw);
   // Converting first reports unsupported history (old demo tool results, images for a text-only model) before streaming.
@@ -374,7 +377,7 @@ export async function chatResponse(request: Request, dismissedTodos?: string[]) 
   // Attached documents and text too long to send whole are read by the agent, which can read them in pieces.
   if (hasAttachments(raw.messages) || hasLarge(raw.messages, (await measure(raw, "", [], false, { track: false })).budget)) {
     const { agentResponse } = await import("./agent");
-    return agentResponse(new Request(request.url, { method: "POST", body: JSON.stringify(raw), signal: request.signal }), dismissedTodos);
+    return agentResponse(new Request(request.url, { method: "POST", body: JSON.stringify(raw), signal: request.signal }), dismissedTodos, approvals, children);
   }
   const started = Date.now();
   let finishReason: FinishReason = "stop";

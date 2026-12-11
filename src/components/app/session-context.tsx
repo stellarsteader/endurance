@@ -4,7 +4,7 @@ import type { UseChatHelpers } from "@ai-sdk/react";
 import type { FileUIPart } from "ai";
 import { createContext, useContext } from "react";
 import type { Thread, WorkspaceTab } from "@/lib/store";
-import type { AppUIMessage, Approval, ChatChoice, ChatSettings, Effort } from "@/lib/types";
+import type { AppUIMessage, Approval, ChatChoice, ChatSettings, Effort, SubagentData } from "@/lib/types";
 import type { ModelInfo } from "@/lib/models";
 import type { todoState } from "@/lib/todos";
 
@@ -21,6 +21,9 @@ export interface SessionValue {
   chat: UseChatHelpers<AppUIMessage>;
   busy: boolean;
   pendingApproval: boolean;
+  children?: SubagentData[];
+  childrenActive: boolean;
+  stopChildren: (id?: string) => Promise<void>;
   todos: ReturnType<typeof todoState>;
   queue: QueuedMessage[];
   enqueue: (message: Omit<QueuedMessage, "id">, front?: boolean) => void;

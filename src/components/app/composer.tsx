@@ -467,7 +467,7 @@ function useTriggerMenu(value: string, runtime: boolean, isSide: boolean, projec
 
 export function Composer() {
   const { general, settings, setSettings, setModelPickerOpen, newThread, setSettingsSection } = useStore();
-  const { chat, busy, pendingApproval, enqueue, send, compact, thread, openSideChat, isSide, active, model } = useSession();
+  const { chat, busy, pendingApproval, enqueue, send, compact, thread, openSideChat, isSide, active, model, childrenActive, stopChildren } = useSession();
   const { textInput: { value, setInput }, attachments } = usePromptInputController();
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const alternateSubmitRef = useRef<HTMLButtonElement>(null);
@@ -483,7 +483,9 @@ export function Composer() {
   const menuActive = menuOpen && Boolean(menu?.items.length);
   const hasMessage = value.trim().length > 0 || attachments.files.length > 0;
   const stop = async () => {
-    if (!pendingApproval || busy) return chat.stop();
+    if (busy) chat.stop();
+    await stopChildren();
+    if (!pendingApproval || busy) return;
     try {
       await window.endurance?.stopApproval(thread.id, isSide || thread.temporary);
       chat.setMessages((messages) => messages.map((message, index) => index === messages.length - 1 ? declineApprovals(message, "Stopped") : message));
@@ -678,13 +680,13 @@ export function Composer() {
       e.currentTarget.form?.requestSubmit(alternateSubmitRef.current ?? undefined);
       return;
     }
-    if (e.key === "Escape" && busy) {
+    if (e.key === "Escape" && (busy || childrenActive)) {
       e.preventDefault();
-      chat.stop();
+      void stop();
     }
   };
 
-  const submitStatus = !hasMessage ? busy ? chat.status : pendingApproval ? "submitted" : undefined : undefined;
+  const submitStatus = !hasMessage ? busy ? chat.status : pendingApproval || childrenActive ? "submitted" : undefined : undefined;
 
   return (
     <div className="@container/composer relative mx-auto w-full max-w-(--chat-width) px-3 pb-1.5">

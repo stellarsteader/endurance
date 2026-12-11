@@ -464,6 +464,28 @@ export class Workspace {
     return this.resolve(raw);
   }
 
+  async childPath(input: string, access: "read" | "write") {
+    return (await this.check(input, access)).resolved;
+  }
+
+  async shellFileStamps(roots: string[], signal?: AbortSignal) {
+    const stamps = new Map<string, string>();
+    const walk = async (file: string): Promise<void> => {
+      signal?.throwIfAborted();
+      if (accessFor(this.policy, file) !== "write" || this.secret(file)) return;
+      const stat = await fs.lstat(file, { bigint: true }).catch(() => undefined);
+      if (!stat) return;
+      if (stat.isDirectory()) {
+        const names = await fs.readdir(file).catch(() => []);
+        for (const name of names) if (!IGNORED.has(name)) await walk(path.join(file, name));
+      } else if (stat.isFile() || stat.isSymbolicLink()) {
+        stamps.set(file, `${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`);
+      }
+    };
+    for (const root of roots) await walk(root);
+    return stamps;
+  }
+
   async shellDirectory(input: string) {
     const { absolute, resolved, shown } = await this.check(input, "read");
     if (!(await fs.stat(resolved).catch(() => undefined))?.isDirectory())

@@ -1,3 +1,5 @@
+import { childActive, childView, emptyChildren, inMemoryChildren, volatileChildren, type ChildOperation, type ChildRoute, type ChildView } from "../src/lib/children";
+import type { ChildWorkerRequest } from "./worker";
 import { bindBrowserRun, browserMessage, closeBrowserRuns, endBrowserRun, registerBrowserIPC } from "./browser-ipc";
 import { browsersRunning, closeBrowsers, sendCloseActive, watchCloseActive } from "./browser-manager";
 import { app, BrowserWindow, ipcMain, Menu, MessageChannelMain, nativeImage, net, Notification, protocol, shell, utilityProcess } from "electron";
@@ -30,8 +32,58 @@ import { editPlanRevision, planApprovalId, planKey, validPlanDraft, type PlanEdi
 const identity = configureIdentity(app);
 protocol.registerSchemesAsPrivileged([{ scheme: "endurance", privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true } }]);
 const clients = new Map<string, WebContents>();
+const chatClients = new Map<string, string>();
+const childChats = new Map<string, { persistent: boolean; owner: WebContents }>();
+let quitting = false;
+
+function publishChildren(chatId: string, view: ChildView) {
+  const savedOwner = childChats.get(chatId)?.owner;
+  const owner = savedOwner && !savedOwner.isDestroyed() ? savedOwner : mainWindow?.webContents;
+  if (owner && !owner.isDestroyed()) owner.send("child:changed", { chatId, view });
+  else if (view.ready && childChats.get(chatId)?.persistent !== false && !quitting && process.platform === "darwin")
+    void openWindow(false).catch(() => {});
+}
+
+async function changeChildChat(chatId: string, operation: ChildOperation) {
+  const chat = childChats.get(chatId);
+  if (!chat) throw new Error("This chat is closed.");
+  if (chat.persistent) {
+    const value = await history("changeChildren", chatId, operation);
+    if (operation.op !== "deliver" || ("reports" in value.result && value.result.reports.length)) publishChildren(chatId, value.view);
+    return value.result;
+  }
+  const result = await volatileChildren(chatId, operation);
+  if (operation.op !== "deliver" || ("reports" in result && result.reports.length)) publishChildren(chatId, childView(inMemoryChildren.get(chatId)!));
+  return result;
+}
+
+function childrenOf(chatId: string) {
+  return childChats.get(chatId)?.persistent === false
+    ? Promise.resolve(childView(inMemoryChildren.get(chatId) ?? emptyChildren()))
+    : history("childView", chatId);
+}
+
+function clearChildChat(chatId: string) {
+  childChats.delete(chatId);
+  inMemoryChildren.delete(chatId);
+  worker?.postMessage({ type: "child:abort", id: chatId });
+}
+
+function childTarget(target: Partial<ChildRoute> | undefined) {
+  if (!target || typeof target.connectionId !== "string" || typeof target.runtimeModelId !== "string") return;
+  try {
+    const found = resolveConnection(target.connectionId);
+    if (found) return { ...target, runtime: found.runtime, connection: found.value, location: found.location, host: found.host };
+  } catch {
+    // A missing or unavailable feature model leaves the chat model in use.
+  }
+}
 const approvalPorts = new Map<string, Electron.MessagePortMain>();
-const closeApprovalPort = (id: string) => { approvalPorts.get(id)?.close(); approvalPorts.delete(id); };
+const closeApprovalPort = (id: string) => {
+  approvalPorts.get(id)?.close();
+  approvalPorts.delete(id);
+  for (const [chatId, request] of chatClients) if (request === id) chatClients.delete(chatId);
+};
 const startingTodoDismissals = new Map<string, Set<string>>();
 const focusedTerminals = new WeakSet<WebContents>();
 /** /compact requests waiting for the worker, with the window that asked. */
@@ -63,8 +115,15 @@ function engine() {
   if (worker) return worker;
   // The worker keeps what it measures about runtimes (such as Ollama's parallel requests) in the app's data folder.
   const child = utilityProcess.fork(join(import.meta.dirname, "worker.js"), [], { serviceName: "Endurance local chat", stdio: "pipe", env: { ...process.env, ENDURANCE_STATE_DIR: app.getPath("userData") } });
-  child.on("message", (event: ChatEvent | CompactEvent | TitleEvent | AttachmentAsk) => {
+  child.on("message", (event: ChatEvent | CompactEvent | TitleEvent | AttachmentAsk | ChildWorkerRequest) => {
     // The worker asks for attached documents here: only this process holds the key that opens them.
+    if (event.type === "child:request") {
+      void changeChildChat(event.chatId, event.operation).then(
+        (result) => child.postMessage({ type: "child:answer", request: event.request, result }),
+        (error: unknown) => child.postMessage({ type: "child:answer", request: event.request, error: error instanceof Error ? error.message : "The subagent state could not be saved." }),
+      ).catch(() => {});
+      return;
+    }
     if (event.type === "attachment") { void answerAttachment(event).then((answer) => child.postMessage(answer)); return; }
     if (browserMessage(event, child)) return;
     if (answerTranscription(event)) return;
@@ -98,7 +157,13 @@ function engine() {
       if (!owner.isDestroyed()) owner.send("chat:event", { id, type: "error", message });
     }
     clients.clear();
+    chatClients.clear();
     for (const id of approvalPorts.keys()) closeApprovalPort(id);
+    void history("interruptChildren").then((entries) => {
+      for (const { chatId, view } of entries) publishChildren(chatId, view);
+    }).catch(() => {});
+    for (const [chatId, state] of inMemoryChildren) if (state.children.some(childActive))
+      void changeChildChat(chatId, { op: "interrupt" }).catch(() => {});
     closeBrowserRuns();
     for (const compaction of compactions.values()) compaction.reject(new Error("The local chat process stopped. Try /compact again."));
     compactions.clear();
@@ -292,11 +357,25 @@ else {
       try {
         const request = JSON.parse(body) as Record<string, unknown>;
         chatId = typeof request.id === "string" ? request.id : undefined;
-        if (chatId) startingTodoDismissals.set(chatId, dismissedTodos);
+        if (chatId) {
+          if (chatClients.has(chatId)) throw new Error("This chat is already replying.");
+          chatClients.set(chatId, id);
+          startingTodoDismissals.set(chatId, dismissedTodos);
+          childChats.set(chatId, { persistent: request.approvalEphemeral !== true, owner: event.sender });
+        }
         // Folder access and skill text come from this process, never from the renderer request.
         const messages = Array.isArray(request.messages) ? request.messages : [];
         const decision = approvalResponse(messages);
         const persistent = request.approvalEphemeral === true ? undefined : chatId;
+        if (chatId) {
+          const [view, routes] = persistent
+            ? await Promise.all([childrenOf(chatId), history("childRoutes", chatId)])
+            : [await childrenOf(chatId), Object.fromEntries((inMemoryChildren.get(chatId)?.children ?? []).map(({ id, route }) => [id, route]))];
+          const models = request.childModels as Record<string, ChildRoute> | undefined;
+          request.childModels = { explore: childTarget(models?.explore), work: childTarget(models?.work) };
+          request.childRoutes = Object.fromEntries(Object.entries(routes).map(([id, route]) => [id, childTarget(route)]));
+          request.childReady = view.unread || view.active;
+        }
         const checkpoint = decision && persistent ? await history("pendingApproval", persistent) : undefined;
         if (checkpoint) {
           const session = await history("session", checkpoint.chatId);
@@ -435,6 +514,22 @@ else {
       if (clients.get(id) !== event.sender) return;
       worker?.postMessage({ id, type: "cancel" }); recordCancel(id); clients.delete(id); closeApprovalPort(id); endBrowserRun(id);
     });
+    ipcMain.handle("child:view", (event, chatId: string, ephemeral?: boolean) => {
+      trusted(event);
+      if (ephemeral && !childChats.has(chatId)) return childView(emptyChildren());
+      return childrenOf(chatId);
+    });
+    ipcMain.handle("child:ready", (event) => {
+      trusted(event);
+      return history("readyChildren");
+    });
+    ipcMain.handle("child:stop", async (event, chatId: string, request: string, id?: string) => {
+      trusted(event);
+      if (childChats.get(chatId)?.owner !== event.sender) return;
+      const result = await changeChildChat(chatId, { op: "stop", id, byUser: true, request });
+      if ("children" in result) for (const child of result.children ?? [])
+        if (child.status === "stopped") worker?.postMessage({ type: "child:abort", id: chatId, body: child.attempt });
+    });
     ipcMain.on("chat:dismiss-todos", (event, chatId: unknown, listId: unknown) => {
       trusted(event);
       if (typeof chatId !== "string" || typeof listId !== "string") return;
@@ -502,9 +597,13 @@ else {
     }, resolveConnection);
     registerWorkspaceIPC(trusted, () => resolveConnection("ollama")?.value);
     registerHistoryIPC(trusted, () => {
-      if (clients.size || compactions.size) throw new Error("Stop active replies before changing the key.");
+      if (clients.size || compactions.size || [...inMemoryChildren.values()].some((state) => state.children.some(childActive)))
+        throw new Error("Stop active replies before changing the key.");
     }, (id) => {
       closeApprovalNotice(id);
+      clearChildChat(id);
+      const request = chatClients.get(id);
+      if (request) { worker?.postMessage({ type: "cancel", id: request }); recordCancel(request); clients.delete(request); closeApprovalPort(request); endBrowserRun(request); }
       worker?.postMessage({ type: "stop-approval", id });
     });
     registerAttachmentsIPC(trusted);
@@ -513,7 +612,10 @@ else {
     registerVoiceIPC(trusted, engine);
     registerExportIPC(trusted);
     registerTerminalIPC(trusted);
-    registerBrowserIPC(trusted, deleteEphemeralBrowser);
+    registerBrowserIPC(trusted, (id, owner) => {
+      clearChildChat(id);
+      return deleteEphemeralBrowser(id, owner);
+    });
     registerUpdatesIPC(trusted);
     registerStorageIPC(trusted);
     await openWindow();
@@ -521,7 +623,6 @@ else {
   });
   // Quitting asks the worker to end its running commands first (they are detached and would outlive it), then ends it.
   // The terminal process ends the person's shells at the same time (terminal-ipc).
-  let quitting = false;
   app.on("before-quit", (event) => {
     const child = worker;
     if ((!child && !terminalsRunning() && !browsersRunning()) || quitting) return;

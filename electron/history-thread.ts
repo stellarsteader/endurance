@@ -1,3 +1,4 @@
+import type { ChildOperation } from "../src/lib/children";
 /**
  * The history thread: owns the history database, the attachments folder and the data key, so encryption, the
  * first encryption of an older history, key rotation and VACUUM never hold up the windows and IPC on the main
@@ -67,6 +68,11 @@ const methods = {
   readAttachmentText: (id: string, version: string) => opened().folder.readText(id, version),
   writeAttachmentText: (id: string, version: string, text: string) => opened().folder.writeText(id, version, text),
 
+  childRoutes: (chatId: string) => opened().store.childRoutes(chatId),
+  readyChildren: () => opened().store.readyChildren(),
+  childView: (chatId: string) => opened().store.childView(chatId),
+  changeChildren: (chatId: string, operation: ChildOperation) => opened().store.changeChildren(chatId, operation),
+  interruptChildren: () => opened().store.interruptChildren(),
   pendingApproval: (chatId: string) => opened().store.pendingApproval(chatId),
   saveApproval: (checkpoint: ApprovalCheckpoint) => opened().store.saveApproval(checkpoint),
   replaceApproval: (expected: ApprovalIdentity, checkpoint?: ApprovalCheckpoint) => opened().store.replaceApproval(expected, checkpoint),

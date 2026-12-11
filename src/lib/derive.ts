@@ -19,6 +19,9 @@ import { approvedPlan } from "./plans";
 export const settleSubagent = (agent: SubagentData, live: boolean): SubagentData =>
   live || (agent.status !== "running" && agent.status !== "queued") ? agent : { ...agent, status: "stopped" };
 
+export const legacySubagent = (agent: SubagentData, replyId: string, live: boolean): SubagentData =>
+  settleSubagent({ ...agent, id: `${replyId}:${agent.id}` }, live);
+
 type Part = AppUIMessage["parts"][number];
 
 export type ToolPartLike = Extract<Part, { toolCallId: string }>;
@@ -42,11 +45,11 @@ export interface WorkspaceData {
   model?: string;
 }
 
-/** `live`: the chat's last reply is still streaming, so its subagents may still be at work (settleSubagent). */
-export function deriveWorkspace(messages: AppUIMessage[], live = false, todos = todoState(messages)): WorkspaceData {
+export function deriveWorkspace(messages: AppUIMessage[], live = false, todos = todoState(messages), children?: SubagentData[]): WorkspaceData {
   const subagents = new Map<string, SubagentData>();
   const edits = new Map<string, EditFileOutput[]>();
   const shell: WorkspaceData["shell"] = [];
+  const rememberEdit = (edit: EditFileOutput) => edits.set(edit.path, [...(edits.get(edit.path) ?? []), edit]);
   const data: WorkspaceData = { subagents: [], edits: [], shell, todos: todos.active };
 
   messages.forEach((message, index) => {
@@ -58,7 +61,13 @@ export function deriveWorkspace(messages: AppUIMessage[], live = false, todos = 
     for (const part of message.parts) {
       switch (part.type) {
         case "data-subagent":
-          subagents.set(part.data.id, settleSubagent(part.data, current));
+          if (!part.data.attempt) {
+            const archived = legacySubagent(part.data, message.id, current);
+            subagents.set(archived.id, archived);
+          } else if (!children) subagents.set(part.data.id, part.data);
+          break;
+        case "data-child-results":
+          if (!children) for (const report of part.data) for (const edit of report.edits ?? []) rememberEdit(edit);
           break;
         case "data-commit":
           data.commit = part.data;
@@ -70,8 +79,7 @@ export function deriveWorkspace(messages: AppUIMessage[], live = false, todos = 
             const plan = approvedPlan(part);
             if (plan) data.plan = { title: plan.title, description: plan.summary, steps: plan.steps, streaming: false };
             if (name === "edit_file" && part.state === "output-available") {
-              const out = part.output as EditFileOutput;
-              edits.set(out.path, [...(edits.get(out.path) ?? []), out]);
+              rememberEdit(part.output as EditFileOutput);
             }
             if (name === "run_shell") {
               const input = part.input as { command?: string } | undefined;
@@ -102,8 +110,12 @@ export function deriveWorkspace(messages: AppUIMessage[], live = false, todos = 
     }
   });
 
+  for (const child of children ?? []) {
+    subagents.set(child.id, child);
+    for (const attempt of [...(child.past ?? []), child]) for (const edit of attempt.edits ?? []) rememberEdit(edit);
+  }
   data.subagents = [...subagents.values()];
-  data.edits = [...edits.values()].map(combineChanges);
+  data.edits = [...edits.values()].map((changes) => combineChanges(changes.sort(editOrder)));
   return data;
 }
 
@@ -124,12 +136,15 @@ function formatTests(out: TestRunOutput) {
 }
 
 /** The agent's changes to files in these messages, oldest first. */
+const editOrder = (a: EditFileOutput, b: EditFileOutput) => (a.time ?? 0) - (b.time ?? 0);
+
 export const agentEdits = (messages: AppUIMessage[]) =>
   messages.flatMap((message) =>
     message.parts.flatMap((part) =>
+      part.type === "data-child-results" ? part.data.flatMap(({ edits }) => edits ?? []) :
       isToolPart(part) && toolNameOf(part) === "edit_file" && part.state === "output-available" ? [part.output as EditFileOutput] : []
     )
-  );
+  ).sort(editOrder);
 
 export const hasPendingApproval = (messages: AppUIMessage[]) => {
   const last = messages.at(-1);

@@ -72,6 +72,7 @@ function send<K extends keyof HistoryMethods>(method: K, ...args: Parameters<His
 
 let opening: Promise<void> | undefined;
 let opened = false;
+let recoveredChildren = false;
 function open() {
   opening ??= start().catch((error: unknown) => {
     opening = undefined;
@@ -95,6 +96,7 @@ async function start() {
     throw new VaultLocked();
   }
   await acknowledgeBrowserCleanup(removed);
+  if (!recoveredChildren) { await send("interruptChildren"); recoveredChildren = true; }
   opened = true;
 }
 
@@ -261,8 +263,8 @@ export function registerHistoryIPC(trusted: (event: IpcMainInvokeEvent | IpcMain
   ipcMain.handle("history:delete-session", async (event, id: string, browserIds: unknown) => {
     trusted(event);
     const ids = browserCleanupIds(browserIds);
+    for (const chatId of new Set([id, ...ids])) deletedChat(chatId);
     await history("deleteSession", id, ids);
-    deletedChat(id);
     await acknowledgeBrowserCleanup(await removeBrowserProfiles(ids, event.sender));
   });
   ipcMain.handle("history:delete-all", async (event, ids: unknown) => {

@@ -158,7 +158,25 @@ const MAX_MOUNTED = 6;
 
 /** Stays mounted while Settings or the Library is open: an unmounted chat stops its reply. Hidden then, no chat is active. */
 function Sessions({ shown }: { shown: boolean }) {
-  const { threads, activeId } = useStore();
+  const { threads, activeId, loadThread, statuses } = useStore();
+  const [childChats, setChildChats] = useState<string[]>([]);
+  useEffect(() => {
+    const desktop = window.endurance;
+    if (!desktop) return;
+    let disposed = false;
+    const updated = new Set<string>();
+    const remove = desktop.onChildChanged(({ chatId, view }) => {
+      updated.add(chatId);
+      setChildChats((ids) => view.ready || view.active ? ids.includes(chatId) ? ids : [...ids, chatId] : ids.includes(chatId) ? ids.filter((id) => id !== chatId) : ids);
+    });
+    void desktop.readyChildChats().then((ids) => {
+      if (!disposed) setChildChats((current) => [...new Set([...current, ...ids.filter((id) => !updated.has(id))])]);
+    }).catch(() => {});
+    return () => { disposed = true; remove(); };
+  }, []);
+  useEffect(() => {
+    for (const chatId of childChats) if (threads.some((thread) => thread.id === chatId && thread.loaded === false)) loadThread(chatId);
+  }, [childChats, loadThread, threads]);
   const [mounted, setMounted] = useState<string[]>([activeId]);
   if (!mounted.includes(activeId)) {
     setMounted([activeId, ...mounted].slice(0, MAX_MOUNTED));
@@ -166,7 +184,7 @@ function Sessions({ shown }: { shown: boolean }) {
 
   return (
     <>
-      {mounted.map((id) => {
+      {[...new Set([...mounted, ...childChats, ...Object.keys(statuses).filter((id) => statuses[id] === "streaming")])].map((id) => {
         const thread = threads.find((t) => t.id === id);
         // A saved chat shows once its messages are read (lib/store), so the conversation starts with all of them.
         if (!thread || thread.loaded === false) return null;

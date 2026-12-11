@@ -1,3 +1,4 @@
+import type { ChildView } from "../src/lib/children";
 import { installBrowserBridge } from "./browser-preload";
 import { contextBridge, ipcRenderer } from "electron";
 import { installModelSettingsBridge } from "./model-settings-preload";
@@ -38,6 +39,10 @@ const api: DesktopAPI = {
   ollamaMeasured: (id) => ipcRenderer.invoke("connections:ollama-measured", id),
   removeConnection: (id) => ipcRenderer.invoke("connections:remove", id),
   testConnection: (id, test) => ipcRenderer.invoke("connections:test", id, test),
+  childView: (chatId, ephemeral) => ipcRenderer.invoke("child:view", chatId, ephemeral),
+  readyChildChats: () => ipcRenderer.invoke("child:ready"),
+  onChildChanged: (listener) => subscribe<{ chatId: string; view: ChildView }>("child:changed", listener),
+  stopChildren: (chatId, request, id) => ipcRenderer.invoke("child:stop", chatId, request, id),
   startChat: (id, body) => ipcRenderer.invoke("chat:start", id, body),
   cancelChat: (id) => ipcRenderer.send("chat:cancel", id),
   stopApproval: (id, ephemeral) => ipcRenderer.invoke("chat:stop-approval", id, ephemeral),

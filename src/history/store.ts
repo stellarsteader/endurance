@@ -1,3 +1,4 @@
+import { changeChildren, childView, emptyChildren, type ChildOperation, type ChildState } from "../lib/children";
 /**
  * Chat and request history: sessions, messages and token totals (deleting a session deletes its records), and
  * request records (model, provider, origin, outcome, optional contents, at most 100 kept for 30 days). Portions
@@ -33,6 +34,7 @@ const ENCRYPTED = 4;
 /** Projects keep their Always allow rules (lib/permissions). */
 const PROJECT_RULES = 5;
 const DURABLE_APPROVALS = 6;
+const DURABLE_CHILDREN = 7;
 
 /** Where each encrypted value is stored; a value only opens in the place it was sealed for. */
 export const at = {
@@ -42,6 +44,7 @@ export const at = {
   instructions: (project: string) => `project.instructions/${project}`,
   access: (project: string) => `project.access/${project}`,
   rules: (project: string) => `project.rules/${project}`,
+  children: (session: string) => `children.data/${session}`,
   approval: (session: string) => `approval.data/${session}`,
   content: (request: string) => `request.content/${request}`,
 };
@@ -319,12 +322,13 @@ export class HistoryStore {
     if (version < DURABLE_APPROVALS) {
       this.db.exec("CREATE TABLE IF NOT EXISTS approval (session_id TEXT PRIMARY KEY, data BLOB NOT NULL);");
     }
+    if (version < DURABLE_CHILDREN) this.db.exec("CREATE TABLE IF NOT EXISTS children (session_id TEXT PRIMARY KEY, data BLOB NOT NULL);");
     if (version < ENCRYPTED) {
       this.transaction(() => this.encryptAll(key));
       // The plaintext is gone from the tables; rebuild the file so none is left in free pages or the log.
       this.db.exec("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);");
     }
-    if (version < DURABLE_APPROVALS) this.db.exec(`PRAGMA user_version = ${DURABLE_APPROVALS};`);
+    if (version < DURABLE_CHILDREN) this.db.exec(`PRAGMA user_version = ${DURABLE_CHILDREN};`);
   }
 
   /** Encrypts what an older version stored as text, in one transaction. Values already encrypted are left as they are. */
@@ -370,6 +374,9 @@ export class HistoryStore {
     run("SELECT session_id, data FROM approval", "UPDATE approval SET data = ? WHERE session_id = ?", (row) => [
       write(row.data, at.approval(row.session_id), (text) => renameAttachments(text, renamed)), row.session_id,
     ]);
+    run("SELECT session_id, data FROM children", "UPDATE children SET data = ? WHERE session_id = ?", (row) => [
+      write(row.data, at.children(row.session_id), (text) => renameAttachments(text, renamed)), row.session_id,
+    ]);
     run("SELECT id, content FROM request", "UPDATE request SET content = ? WHERE id = ?", (row) => [write(row.content, at.content(row.id)), row.id]);
   }
 
@@ -397,6 +404,8 @@ export class HistoryStore {
     const ids = new Set<string>();
     for (const row of this.db.prepare("SELECT session_id, id, data FROM message").all() as { session_id: string; id: string; data: unknown }[])
       for (const match of this.open(row.data, at.message(row.session_id, row.id)).matchAll(ATTACHMENT)) ids.add(match[1]);
+    for (const row of this.db.prepare("SELECT session_id, data FROM children").all() as { session_id: string; data: unknown }[])
+      for (const match of this.open(row.data, at.children(row.session_id)).matchAll(ATTACHMENT)) ids.add(match[1]);
     return ids;
   }
 
@@ -484,7 +493,8 @@ export class HistoryStore {
     if (!validId(input.id)) throw new Error("Invalid chat ID");
     if (input.messages === undefined) return this.saveChat(input);
     if (!Array.isArray(input.messages)) throw new Error("Invalid messages");
-    const messages = (input.messages as unknown as StoredMessage[]).filter((message) => validId(message?.id) && typeof message.role === "string");
+    const originalMessages = input.messages;
+    const messages = (originalMessages as unknown as StoredMessage[]).filter((message) => validId(message?.id) && typeof message.role === "string");
     const choice = cleanChoice(input.choice);
     const totals = { input: 0, output: 0, reasoning: 0, cached: 0 };
     for (const message of messages) {
@@ -531,6 +541,13 @@ export class HistoryStore {
         else if (before.position !== position) move.run(position, input.id, message.id);
         written.set(message.id, { hash, position });
       });
+      const receipts = originalMessages.flatMap((message) => (message.parts ?? []).flatMap((part) =>
+        part.type === "data-child-results" ? part.data.map(({ attempt }) => ({ reply: message.id, attempt })) : []));
+      if (receipts.length) {
+        const children = this.childState(input.id);
+        changeChildren(children, { op: "ack", receipts });
+        if (children.children.length) this.saveChildren(input.id, children);
+      }
       const existing = this.db.prepare("SELECT id FROM message WHERE session_id = ?").all(input.id) as { id: string }[];
       const remove = this.db.prepare("DELETE FROM message WHERE session_id = ? AND id = ?");
       for (const row of existing) if (!written.has(row.id)) remove.run(input.id, row.id);
@@ -578,6 +595,46 @@ export class HistoryStore {
     if (validId(chatId)) this.db.prepare("DELETE FROM approval WHERE session_id = ?").run(chatId);
   }
 
+  private childState(chatId: string): ChildState {
+    if (!validId(chatId)) throw new Error("Invalid chat ID");
+    const row = this.db.prepare("SELECT data FROM children WHERE session_id = ?").get(chatId) as { data: unknown } | undefined;
+    return row ? JSON.parse(this.open(row.data, at.children(chatId))) as ChildState : emptyChildren();
+  }
+
+  childView(chatId: string) {
+    return childView(this.childState(chatId));
+  }
+
+  childRoutes(chatId: string) {
+    return Object.fromEntries(this.childState(chatId).children.map(({ id, route }) => [id, route]));
+  }
+
+  readyChildren() {
+    const rows = this.db.prepare("SELECT session_id FROM children").all() as { session_id: string }[];
+    return rows.filter(({ session_id }) => this.childView(session_id).ready).map(({ session_id }) => session_id);
+  }
+
+  changeChildren(chatId: string, operation: ChildOperation) {
+    return this.transaction(() => {
+      const state = this.childState(chatId);
+      const result = changeChildren(state, operation);
+      if ((state.children.length || state.parentStoppedOn) && (operation.op !== "deliver" || ("reports" in result && result.reports.length)))
+        this.saveChildren(chatId, state);
+      return { result, view: childView(state) };
+    });
+  }
+
+  private saveChildren(chatId: string, state: ChildState) {
+    this.db.prepare("INSERT INTO children (session_id, data) VALUES (?, ?) ON CONFLICT(session_id) DO UPDATE SET data = excluded.data")
+      .run(chatId, this.seal(JSON.stringify(state), at.children(chatId)));
+  }
+
+  interruptChildren() {
+    const rows = this.db.prepare("SELECT session_id FROM children").all() as { session_id: string }[];
+    return rows.filter(({ session_id }) => { const state = this.childView(session_id); return state.active || state.unread; }).map(({ session_id }) =>
+      ({ chatId: session_id, ...this.changeChildren(session_id, { op: "interrupt" }) }));
+  }
+
   /** Deleting a chat also deletes its request records, as in the original project lifecycle. */
   deleteSession(id: string, browserIds: string[] = []) {
     if (!validId(id)) throw new Error("Invalid chat ID");
@@ -585,6 +642,7 @@ export class HistoryStore {
       this.db.prepare("DELETE FROM session WHERE id = ?").run(id);
       this.db.prepare("DELETE FROM request WHERE session_id = ?").run(id);
       this.discardApproval(id);
+      this.db.prepare("DELETE FROM children WHERE session_id = ?").run(id);
       this.markBrowserCleanup(browserIds);
     });
     this.written.delete(id);
@@ -594,10 +652,12 @@ export class HistoryStore {
     let deleted: string[] = [];
     this.transaction(() => {
       if (this.db.prepare("SELECT 1 FROM approval LIMIT 1").get()) throw new Error("Stop chats waiting for approval first.");
-      const stored = this.db.prepare("SELECT id FROM session UNION SELECT session_id AS id FROM request").all() as { id: string }[];
+      const childChats = this.db.prepare("SELECT session_id FROM children").all() as { session_id: string }[];
+      if (childChats.some(({ session_id }) => childView(this.childState(session_id)).active)) throw new Error("Stop running subagents first.");
+      const stored = this.db.prepare("SELECT id FROM session UNION SELECT session_id AS id FROM request UNION SELECT session_id AS id FROM children").all() as { id: string }[];
       deleted = [...new Set([...stored.map(({ id }) => id).filter(validId), ...browserIds])];
       this.markBrowserCleanup(deleted);
-      this.db.exec("DELETE FROM session; DELETE FROM request;");
+      this.db.exec("DELETE FROM session; DELETE FROM request; DELETE FROM children;");
       this.db.prepare("INSERT OR IGNORE INTO setting (key, value) VALUES (?, 'true')").run(CLEANUP_PENDING);
     });
     this.written.clear();

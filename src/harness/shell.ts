@@ -23,7 +23,7 @@ import { secretFiles } from "./secret-files";
 import { SECRET_PATTERNS } from "./workspace-tools";
 import { coveredBy } from "../lib/command-key";
 import type { Approval } from "../lib/types";
-import type { WorkspacePolicy } from "../lib/workspace-policy";
+import { within, type WorkspacePolicy } from "../lib/workspace-policy";
 
 export const TIMEOUT_MS = 120_000;
 /** Output kept for the chat; the model gets as much of its end as its room allows. */
@@ -158,6 +158,7 @@ export interface SandboxPaths {
   home: string;
   network: boolean;
   planning?: boolean;
+  writeScope?: string[];
   /**
    * Close the home folder to reads apart from the project and HOME_READABLE: for the agent's commands, which a misled
    * model may run. The person's terminal leaves it open, since they chose to run what they type.
@@ -184,8 +185,8 @@ export function sandboxProfile(paths: SandboxPaths) {
   const exceptions = regexes(SECRET_PATTERNS.filter((item) => item.startsWith("!")).map((item) => item.slice(1)));
   const privateDirs = privateFolders(paths.home, "darwin");
   // Codex read-only Seatbelt policy (Apache-2.0): grant writes only to explicit exceptions.
-  const writes = paths.planning
-    ? `(allow file-write* ${subpaths([paths.tmp])})\n(allow file-write-data (require-all (literal "/dev/null") (vnode-type CHARACTER-DEVICE)))`
+  const writes = paths.planning || paths.writeScope !== undefined
+    ? `(allow file-write* ${subpaths([...(paths.planning ? [] : paths.writeScope ?? []), paths.tmp])})\n(allow file-write-data (require-all (literal "/dev/null") (vnode-type CHARACTER-DEVICE)))`
     : `(allow file-write* ${subpaths([...paths.writable, paths.tmp])} (literal "/dev/null") (literal "/dev/zero") (regex #"^/dev/(tty|ttys[0-9]+|fd/|ptmx|dtracehelper)"))`;
   return [
     "(version 1)",
@@ -235,6 +236,7 @@ export interface RunOptions {
   policy: WorkspacePolicy;
   network: boolean;
   planning?: boolean;
+  writeScope?: string[];
   signal: AbortSignal;
   /** The output so far, as it arrives. */
   onOutput?: (output: string) => void;
@@ -314,7 +316,10 @@ async function commandLaunch(options: RunOptions, tmp: string): Promise<CommandL
     return { file: powershell(), args: powershellArgs(options.command), env: { ...env, TEMP: tmp, TMP: tmp, TERM: "dumb", NO_COLOR: "1" } };
   }
   const home = os.homedir();
-  const paths: SandboxPaths = { ...(await realAccess(options.policy)), tmp, home, network: options.network, closeHome: true, planning: options.planning };
+  const access = await realAccess(options.policy);
+  const writeScope = options.writeScope?.filter((item) => access.writable.some((folder) => within(folder, item)) &&
+    ![...access.readOnly, ...access.blocked].some((folder) => within(folder, item)));
+  const paths: SandboxPaths = { ...access, tmp, home, network: options.network, closeHome: true, planning: options.planning, writeScope };
   const env: NodeJS.ProcessEnv = {
     HOME: home,
     USER: os.userInfo().username,
@@ -342,6 +347,7 @@ async function commandLaunch(options: RunOptions, tmp: string): Promise<CommandL
 }
 
 export async function runShell(options: RunOptions): Promise<ShellResult> {
+  options.signal.throwIfAborted();
   if (options.planning && !sandboxed()) throw new Error(PLANNING_SHELL_UNAVAILABLE);
   const tmp = await realpath(await mkdtemp(path.join(os.tmpdir(), "endurance-shell-")));
   const windows = process.platform === "win32";
@@ -349,6 +355,7 @@ export async function runShell(options: RunOptions): Promise<ShellResult> {
   let timedOut = false;
   try {
     const launch = await commandLaunch(options, tmp);
+    options.signal.throwIfAborted();
     return await new Promise<ShellResult>((resolve, reject) => {
       // Detached on Windows would open a console window.
       const child = spawn(launch.file, launch.args, { cwd: options.cwd, env: launch.env, detached: !windows, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });

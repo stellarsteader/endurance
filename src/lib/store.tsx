@@ -223,6 +223,7 @@ interface StoreActions {
   setSidebarView: (patch: Partial<SidebarView>) => void;
   markAllRead: () => void;
   selectThread: (id: string) => void;
+  loadThread: (id: string) => void;
   updateThread: (id: string, patch: Partial<Thread> | ((thread: Thread) => Partial<Thread> | undefined)) => void;
   deleteThread: (id: string) => void;
   deleteAllChats: () => Promise<DeleteChatsResult>;
@@ -545,10 +546,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   // A saved chat's messages are read when it is opened. What is read counts as saved, so it is not written back.
   const loading = useRef(new Set<string>());
   const unread = state.threads.find((thread) => thread.id === state.activeId && thread.loaded === false);
-  useEffect(() => {
+  const loadThread = useCallback((id: string) => {
     const history = window.enduranceHistory;
-    if (!history || !unread || loading.current.has(unread.id)) return;
-    const id = unread.id;
+    if (!history || loading.current.has(id)) return;
     loading.current.add(id);
     history
       .messages(id)
@@ -569,7 +569,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       )
       .catch((error: unknown) => console.warn("Could not read the chat", error))
       .finally(() => loading.current.delete(id));
-  }, [unread]);
+  }, []);
+  useEffect(() => { if (unread) loadThread(unread.id); }, [unread, loadThread]);
   const trackHistoryWrite = useCallback((id: string, write: Promise<void>) => {
     const pending = write.finally(() => {
       if (writingHistory.current.get(id) === pending) writingHistory.current.delete(id);
@@ -909,6 +910,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       setSidebarView,
       markAllRead,
       selectThread,
+      loadThread,
       updateThread,
       deleteThread,
       deleteAllChats,
@@ -945,6 +947,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       setSidebarView,
       markAllRead,
       selectThread,
+      loadThread,
       updateThread,
       deleteThread,
       deleteAllChats,

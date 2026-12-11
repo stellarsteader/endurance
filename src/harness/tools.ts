@@ -21,8 +21,8 @@ import { LEAST_TODOS, MOST_TODOS, TODO_STATES } from "../lib/todos";
 import type { AppUIMessage, CotKind } from "../lib/types";
 import { MAX_PLAN_STEPS, PLAN_DETAIL_LENGTH, PLAN_TITLE_LENGTH } from "../lib/plans";
 
-export type ToolName = BrowserTool | "list_files" | "search_files" | "read_files" | "edit" | "write" | "delete" | "run_shell" | "web_search" | "web_fetch" | "read_document" | "search_document" | "update_todos" | "propose_plan" | "ask_user" | "use_skill" | "delegate_task";
-export const TOOL_NAMES: readonly ToolName[] = ["list_files", "search_files", "read_files", "edit", "write", "delete", "run_shell", "web_search", "web_fetch", "read_document", "search_document", "update_todos", "propose_plan", "ask_user", "use_skill", "delegate_task", ...BROWSER_TOOLS];
+export type ToolName = BrowserTool | "list_files" | "search_files" | "read_files" | "edit" | "write" | "delete" | "run_shell" | "web_search" | "web_fetch" | "read_document" | "search_document" | "update_todos" | "propose_plan" | "ask_user" | "use_skill" | "delegate_task" | "stop_child";
+export const TOOL_NAMES: readonly ToolName[] = ["list_files", "search_files", "read_files", "edit", "write", "delete", "run_shell", "web_search", "web_fetch", "read_document", "search_document", "update_todos", "propose_plan", "ask_user", "use_skill", "delegate_task", "stop_child", ...BROWSER_TOOLS];
 export const isTool = (value: unknown): value is ToolName => TOOL_NAMES.includes(value as ToolName);
 /** Subagents one delegate_task call may start. */
 export const MAX_SUBAGENTS = 3;
@@ -156,7 +156,7 @@ const SPECS: Record<ToolName, { description: string; parameters: object }> = {
   },
   delegate_task: {
     description:
-      "Give bounded, independent work to subagents. Each works in a fresh conversation and reports back once, so its reading and searching stay out of yours. Use it to look through many files or several separate areas (one assignment each), or for independent changes to separate files. Not for one file, a quick lookup, or the step you need before anything else. Subagents know nothing of this conversation: give each a complete task with the goal, the files or folders, what is already known and what to return. Kind explore only reads and searches; kind work may also change the files in its paths, so give work assignments different files. Check what a subagent reports before relying on it. Subagents cannot call delegate_task or ask the user.",
+      "Start independent work in the background. Results arrive on their own. Do not poll. Give new children a complete task. Explore reads and searches. Work can also edit. Continue a child with its id and a task. Verify reports before relying on them.",
     parameters: object(
       {
         assignments: {
@@ -165,17 +165,22 @@ const SPECS: Record<ToolName, { description: string; parameters: object }> = {
           maxItems: MAX_SUBAGENTS,
           items: object(
             {
-              name: text("A short name."),
-              kind: { type: "string", enum: ["explore", "work"], description: "explore: reads and searches only. work: may also change files in its paths." },
+              id: text("An existing child id to continue."),
+              name: text("A short name for a new child."),
+              kind: { type: "string", enum: ["explore", "work"], description: "A new child’s kind." },
               task: text("The complete task."),
-              paths: { type: "array", items: { type: "string" }, description: "The files or folders it covers; a work assignment changes only these." },
+              paths: { type: "array", items: { type: "string" }, description: "Files or folders for a new assignment." },
             },
-            ["name", "kind", "task"]
+            ["task"]
           ),
         },
       },
       ["assignments"]
     ),
+  },
+  stop_child: {
+    description: "Stop one queued or running child by id. Returns what it produced so far, or its report if it already finished.",
+    parameters: object({ id: text("The child id.") }, ["id"]),
   },
 };
 
@@ -192,6 +197,45 @@ export function definitions(names: readonly ToolName[], skills: readonly string[
 /** The same tools written out, for a model that calls them by writing JSON. */
 export const toolGuide = (names: readonly ToolName[]) =>
   names.map((name) => `- ${name} ${JSON.stringify((SPECS[name].parameters as { properties: object }).properties)}: ${SPECS[name].description}`).join("\n");
+
+type AssignmentInput = { id: string; task: string } | { name: string; kind: "explore" | "work"; task: string; paths?: string[] };
+const assignmentError = `Send 1–${MAX_SUBAGENTS} assignments. Use name, kind (explore or work), and task for a new child, or id and task to continue.`;
+
+export function assignmentInput(input: unknown): { assignments: AssignmentInput[] } | { error: string } {
+  const value = typeof input === "string" ? safeJson(input) : input;
+  const raw = record(value);
+  if (!raw || Object.keys(raw).some((key) => key !== "assignments") || !Array.isArray(raw.assignments) ||
+      !raw.assignments.length || raw.assignments.length > MAX_SUBAGENTS) return { error: assignmentError };
+  const assignments: AssignmentInput[] = [];
+  const ids = new Set<string>();
+  for (const item of raw.assignments) {
+    const entry = record(item);
+    if (!entry || typeof entry.task !== "string" || !entry.task.trim()) return { error: assignmentError };
+    const task = entry.task.trim();
+    if ("id" in entry) {
+      if (typeof entry.id !== "string" || !validChildId(entry.id) || Object.keys(entry).some((key) => key !== "id" && key !== "task"))
+        return { error: assignmentError };
+      if (ids.has(entry.id)) return { error: `Use ${entry.id} only once per call.` };
+      ids.add(entry.id);
+      assignments.push({ id: entry.id, task });
+    } else {
+      const { name, kind, paths } = entry;
+      if (Object.keys(entry).some((key) => !["name", "kind", "task", "paths"].includes(key)) ||
+          typeof name !== "string" || !name.trim() || (kind !== "explore" && kind !== "work") ||
+          (paths !== undefined && (!Array.isArray(paths) || paths.some((path) => typeof path !== "string" || !path.trim()))))
+        return { error: assignmentError };
+      assignments.push({ name: name.trim(), kind, task, paths: paths?.map((path: string) => path.trim()) });
+    }
+  }
+  return { assignments };
+}
+
+function safeJson(value: string): unknown {
+  try { return JSON.parse(value); } catch { return undefined; }
+}
+
+const record = (value: unknown) => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+export const validChildId = (id: string) => /^c[1-9][0-9]*$/.test(id);
 
 export interface Args {
   path?: string;
@@ -210,7 +254,8 @@ export interface Args {
   title?: string;
   summary?: string;
   steps?: { title?: string; detail?: string }[];
-  assignments?: { name?: string; kind?: "explore" | "work"; task?: string; paths?: string[] }[];
+  id?: string;
+  assignments?: { id?: string; name?: string; kind?: "explore" | "work"; task?: string; paths?: string[] }[];
   command?: string;
   network?: boolean;
   cwd?: string;
@@ -241,7 +286,7 @@ export function argsOf(input: unknown): Args {
         const entry = item && typeof item === "object" ? (item as Record<string, unknown>) : {};
         // An assignment without a kind may change files, as every assignment could before kinds.
         const kind = string(entry.kind)?.trim().toLowerCase() === "explore" ? ("explore" as const) : ("work" as const);
-        return { name: string(entry.name), kind, task: string(entry.task), paths: Array.isArray(entry.paths) ? entry.paths.flatMap((path) => string(path) ?? []) : undefined };
+        return { id: string(entry.id), name: string(entry.name), kind, task: string(entry.task), paths: Array.isArray(entry.paths) ? entry.paths.flatMap((path) => string(path) ?? []) : undefined };
       })
     : undefined;
   // Small models give one path as a string, or as `path`.
@@ -271,6 +316,7 @@ export function argsOf(input: unknown): Args {
         })
       : undefined,
     assignments,
+    id: typeof raw.id === "string" ? raw.id.trim() : undefined,
     command: string(raw.command)?.trim(),
     cwd: string(raw.cwd)?.trim(),
     network: raw.network === true || raw.network === "true",
@@ -304,7 +350,6 @@ export function missing(name: ToolName, args: Args, web = false) {
   if (name === "use_skill" && !args.skill) return "Not run: use_skill needs a skill name from the skills list.";
   if (name === "propose_plan" && !(args.steps ?? []).some((step) => step.title)) return "Not run: a plan needs its steps.";
   if (name === "ask_user" && !args.question) return "Not asked: ask_user needs the question.";
-  if (name === "delegate_task" && !(args.assignments ?? []).some((item) => item.task?.trim())) return "Not run: delegate_task needs at least one assignment with a task.";
   return undefined;
 }
 
@@ -325,6 +370,7 @@ const TRACE: Record<Exclude<ToolName, BrowserTool>, { kind: CotKind; verbs: read
   ask_user: { kind: "think", verbs: ["Asking", "Asked", "ask"] },
   search_document: { kind: "search", verbs: ["Searching", "Searched", "search"] },
   use_skill: { kind: "skill", verbs: ["Using", "Used", "use"] },
+  stop_child: { kind: "delegate", verbs: ["Stopping", "Stopped", "stop"] },
   delegate_task: { kind: "delegate", verbs: ["Delegating to", "Delegated to", "delegate to"] },
 };
 
@@ -340,7 +386,8 @@ function subject(name: ToolName, args: Args) {
   if (name === "ask_user") return `you: “${(args.question ?? "").replace(/\s+/g, " ").slice(0, 80)}”`;
   if (name === "read_document") return `${args.document || "the document"}${args.piece && args.piece > 1 ? ` from piece ${args.piece}` : ""}`;
   if (name === "search_document") return `${args.document || "the documents"} for “${args.query ?? ""}”`;
-  if (name === "delegate_task") return (args.assignments ?? []).map((item) => item.name).filter(Boolean).join(", ") || "subagents";
+  if (name === "delegate_task") return (args.assignments ?? []).map((item) => item.id || item.name).filter(Boolean).join(", ") || "subagents";
+  if (name === "stop_child") return args.id || "a subagent";
   if (name === "delete" || (name === "read_files" && (args.paths?.length ?? 0) > 1))
     return args.paths?.length ? `${args.paths[0]}${args.paths.length > 1 ? ` and ${args.paths.length - 1} more` : ""}` : "files";
   if (name === "read_files") return `${args.paths?.[0] || args.path || "a file"}${args.line && args.line > 1 ? ` from line ${args.line}` : ""}`;
@@ -518,7 +565,7 @@ async function deleteFiles(context: ToolContext, paths: string[]): Promise<Outco
       const result = await workspace.delete(file.path);
       const id = `edit-${crypto.randomUUID()}`;
       writer.write({ type: "tool-input-available", toolCallId: id, toolName: "edit_file", input: { path: result.path }, dynamic: true });
-      writer.write({ type: "tool-output-available", toolCallId: id, output: result, dynamic: true });
+      writer.write({ type: "tool-output-available", toolCallId: id, output: { ...result, time: Date.now() }, dynamic: true });
       deleted.push(result.path);
     } catch (error) {
       if (context.signal.aborted) throw error;
@@ -668,7 +715,7 @@ export async function runTool(context: ToolContext, name: ToolName, args: Args):
       const edited = await workspace.edit(args.path ?? "", args.find ?? "", args.replace ?? "");
       const id = `edit-${crypto.randomUUID()}`;
       writer.write({ type: "tool-input-available", toolCallId: id, toolName: "edit_file", input: { path: edited.path }, dynamic: true });
-      writer.write({ type: "tool-output-available", toolCallId: id, output: edited, dynamic: true });
+      writer.write({ type: "tool-output-available", toolCallId: id, output: { ...edited, time: Date.now() }, dynamic: true });
       // The change as it was written, which may differ from what the call sent: a loose match re-indents it and keeps
       // the file's line endings (Workspace.edit). Seeing it, the model need not read the file again to check.
       const said = `Edited ${edited.path}: replaced ${edited.deletions} line${edited.deletions === 1 ? "" : "s"} with ${edited.additions}.`;
@@ -680,7 +727,7 @@ export async function runTool(context: ToolContext, name: ToolName, args: Args):
       const written = await workspace.write(args.path ?? "", args.content ?? "");
       const id = `edit-${crypto.randomUUID()}`;
       writer.write({ type: "tool-input-available", toolCallId: id, toolName: "edit_file", input: { path: written.path }, dynamic: true });
-      writer.write({ type: "tool-output-available", toolCallId: id, output: written, dynamic: true });
+      writer.write({ type: "tool-output-available", toolCallId: id, output: { ...written, time: Date.now() }, dynamic: true });
       return { text: `${written.created ? "Created" : "Replaced"} ${written.path} (${written.additions} lines).`, wrote: written.path, card: id };
     }
     if (name === "delete") return await deleteFiles(context, [...new Set(args.paths ?? [])]);

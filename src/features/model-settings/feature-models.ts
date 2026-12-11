@@ -14,6 +14,8 @@ export interface FeatureModels {
   titles?: string;
   /** The model ID that summarizes chat history. Unset uses the chat model. */
   summary?: string;
+  explore?: string;
+  work?: string;
   /** The speech-to-text model ID for voice input. */
   voice?: string;
   /** The voice model's display name when selected, in case it leaves the catalog. */
@@ -22,7 +24,7 @@ export interface FeatureModels {
   voiceLanguage?: string;
 }
 
-const KEYS = ["reading", "titles", "summary", "voice", "voiceName", "voiceLanguage"] as const;
+const KEYS = ["reading", "titles", "summary", "explore", "work", "voice", "voiceName", "voiceLanguage"] as const;
 /** Only the fields set to a non-empty string. */
 function clean(value: unknown): FeatureModels {
   const record = value && typeof value === "object" ? (value as Record<string, unknown>) : {};
@@ -82,4 +84,9 @@ export const voiceModels = (): ModelInfo[] => MODELS.filter((model) => model.run
 export function voiceModel(): ModelInfo | undefined {
   const chosen = featureModels().voice;
   return chosen ? voiceModels().find((model) => model.id === chosen) : undefined;
+}
+
+export function childModel(kind: "explore" | "work"): ModelInfo | undefined {
+  const chosen = featureModels()[kind];
+  return chosen ? titleModels().find((model) => model.id === chosen) : undefined;
 }

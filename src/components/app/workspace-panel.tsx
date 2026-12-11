@@ -292,8 +292,8 @@ const TABS: { id: WorkspaceTab; label: string; icon: typeof BotIcon }[] = [
 ];
 
 export function WorkspaceTabList() {
-  const { chat, busy, todos } = useSession();
-  const ws = useMemo(() => deriveWorkspace(chat.messages, busy, todos), [chat.messages, busy, todos]);
+  const { chat, busy, todos, children } = useSession();
+  const ws = useMemo(() => deriveWorkspace(chat.messages, busy, todos, children), [chat.messages, busy, todos, children]);
   const badge: Partial<Record<WorkspaceTab, ReactNode>> = {
     agents: ws.subagents.some((a) => a.status === "running") ? (
       <span className="size-1.5 animate-pulse rounded-full bg-sky-500" />
@@ -318,8 +318,8 @@ export function WorkspaceTabList() {
 }
 
 export function WorkspacePanel({ browserChatId }: { browserChatId: string }) {
-  const { agentId, chat, busy, todos } = useSession();
-  const ws = useMemo(() => deriveWorkspace(chat.messages, busy, todos), [chat.messages, busy, todos]);
+  const { agentId, chat, busy, todos, children } = useSession();
+  const ws = useMemo(() => deriveWorkspace(chat.messages, busy, todos, children), [chat.messages, busy, todos, children]);
 
   return (
     <div className="h-full bg-muted/20">

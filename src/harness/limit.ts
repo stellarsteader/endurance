@@ -30,6 +30,7 @@ export interface CallContext {
   chat?: string;
   contextId?: symbol;
   kind: CallKind;
+  entered?: () => void;
   /**
    * Told the Ollama model this call waits for while Ollama keeps memory for it (two models that do not fit
    * together take turns), and undefined once Ollama starts loading or running this call's model.
@@ -344,8 +345,11 @@ export interface Slot {
 export async function withSlot<T>(target: SlotTarget, signal: AbortSignal, work: (slot: Slot) => Promise<T>): Promise<T> {
   const call = currentCall();
   const queue = queueFor(target);
+  signal.throwIfAborted();
   if (!queue) {
     await holdBack(target, call, signal);
+    signal.throwIfAborted();
+    call?.entered?.();
     return work({ first: () => {} });
   }
   if (queue.active >= queue.limit || queue.waiting.length || queue.ollama?.measuring) {
@@ -377,6 +381,8 @@ export async function withSlot<T>(target: SlotTarget, signal: AbortSignal, work:
   const stopWatching = watchOllamaWait(target);
   let told = false;
   try {
+    signal.throwIfAborted();
+    call?.entered?.();
     return await work({
       first: () => {
         if (told) return;

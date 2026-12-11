@@ -1,3 +1,4 @@
+import type { ChildView } from "./children";
 import type { ApprovalNotificationAnswer } from "./approval-notification";
 import type { RuntimeId } from "./models";
 export type SecretChange<T> = { keep: true } | { replace: T } | { remove: true };
@@ -167,6 +168,10 @@ export interface DesktopAPI {
   /** Removes a server with its saved key, headers and signed query. */
   removeConnection(id: string): Promise<void>;
   testConnection(id: string, test: ConnectionTest): Promise<RuntimeProbe>;
+  childView(chatId: string, ephemeral?: boolean): Promise<ChildView>;
+  readyChildChats(): Promise<string[]>;
+  onChildChanged(listener: (event: { chatId: string; view: ChildView }) => void): () => void;
+  stopChildren(chatId: string, request: string, id?: string): Promise<void>;
   startChat(id: string, body: string): Promise<void>;
   /** Summarizes a runtime conversation's older turns now. `body` is a chat request without settings. */
   compactChat(body: string): Promise<CompactResult>;
