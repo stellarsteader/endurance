@@ -12,7 +12,7 @@ import type { ModelFacts, ModelServer } from "../../model-server/types";
 import { observedDefault, resolveWindow, type WindowSource } from "../../lib/context-window";
 import { knobNamed, thinkingKnob, type Knob } from "./template";
 import { budgetFor, outputCap } from "../budget";
-import { clearMeasurements, contextModelKey, learnedRatio, measurementGeneration, rememberRatio } from "../context-memory";
+import { clearMeasurements, contextModelKey } from "../context-memory";
 import { clearContextAnchors, projectRequest } from "../context-projection";
 import { modelFor } from "../chat";
 import { request as makeRequest } from "../vendor/llm/llm";
@@ -45,8 +45,6 @@ export interface ModelProfile {
   window?: number;
   /** Where the window came from; undefined when only the app's last figure stands in for it. */
   source?: WindowSource;
-  /** How the runtime's counts compare with the estimate; 1 until usage was reported. */
-  ratio: number;
   /** The template variable that switches thinking; null when the model cannot be switched through one. */
   knob: Knob | null | undefined;
 }
@@ -104,7 +102,7 @@ export async function modelProfile(body: ChatRequest): Promise<ModelProfile> {
   const resolved = windowOf(body, reported, server, known.window);
   // When the runtime could not be asked, the window the app last saw for the model stands in.
   const window = resolved.tokens ?? body.contextWindow;
-  return { server, facts: reported, window, source: resolved.source, ratio: learnedRatio(keyOf(body)) ?? 1, knob: knobFor(body, reported) };
+  return { server, facts: reported, window, source: resolved.source, knob: knobFor(body, reported) };
 }
 
 const loading = new Map<string, Promise<void>>();
@@ -198,17 +196,6 @@ export function observedOutput(body: ChatRequest, thinking: boolean) {
   return sorted[Math.min(sorted.length - 1, Math.ceil(sorted.length * 0.95) - 1)];
 }
 
-/** Moves the remembered estimate ratio toward what the runtime reported, bounded so one odd report cannot undo it. */
-export function learnRatio(body: ChatRequest, estimated: number, reported: number | undefined, generation = measurementGeneration(keyOf(body))) {
-  // Preserve the existing minimum sample, clamp, and equal-weight averaging.
-  if (!reported || estimated < 200) return;
-  const key = keyOf(body);
-  if (generation !== measurementGeneration(key)) return;
-  const previous = learnedRatio(key);
-  const measured = Math.min(3, Math.max(0.4, reported / estimated));
-  rememberRatio(key, previous ? (previous + measured) / 2 : measured);
-}
-
 /**
  * The window named in a runtime's "does not fit" error, as vLLM, llama.cpp, LM Studio, SGLang and OpenAI-style
  * servers word it: "maximum context length is 8192 tokens", "context size (4096 tokens)", "context length of
@@ -235,14 +222,16 @@ export function windowFromError(message: string): number | undefined {
  */
 export async function measure(
   body: ChatRequest, system: string, messages: readonly Message[], thinking = true,
-  options: Omit<Parameters<typeof projectRequest>[2], "window" | "ratio" | "thinking"> & { request?: LLMRequest } = {},
+  options: Omit<Parameters<typeof projectRequest>[2], "window" | "thinking"> & { request?: LLMRequest } = {},
 ) {
   const profile = await modelProfile(body);
   const { budget, compaction } = budgetOf(body, profile, thinking);
   const request = options.request ?? makeRequest({ model: modelFor(body), system, messages });
-  const projection = await projectRequest(body, request, { ...options, window: budget.window || undefined, ratio: profile.ratio, thinking });
+  const projection = await projectRequest(body, request, { ...options, window: budget.window || undefined, thinking });
   const input = projection.context.tokens;
-  return { projection, estimated: projection.estimated, input, budget, compaction, cap: outputCap(budget, input), ratio: profile.ratio };
+  // Legacy character-only packing has no script mix yet, so give it the larger correction.
+  const { ascii = 1, nonAscii = 1 } = projection.calibration;
+  return { projection, estimated: projection.estimated, input, budget, compaction, cap: outputCap(budget, input), ratio: Math.max(ascii, nonAscii) };
 }
 
 function budgetOf(body: ChatRequest, profile: ModelProfile, thinking: boolean) {

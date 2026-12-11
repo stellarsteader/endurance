@@ -10,10 +10,31 @@ export const IMAGE_TOKENS = 1200;
 export const textOf = (message: AppUIMessage) =>
   message.parts.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n");
 
-/** A rough count that errs high: about three characters per token, more for scripts like Korean. */
-export function estimateText(text: string) {
+export interface TokenCalibration {
+  ascii?: number;
+  nonAscii?: number;
+  image?: { tokensPerMegapixel: number; ratePixels: number; maxTokens?: number };
+}
+
+export type TextCalibration = Pick<TokenCalibration, "ascii" | "nonAscii">;
+
+function rawTextEstimate(text: string) {
   const wide = text.replace(/[ -~\s]/g, "").length;
-  return Math.ceil((text.length - wide) / 3 + wide * 1.2);
+  // Existing cold-start weights per ASCII or whitespace character and other UTF-16 code unit.
+  return { ascii: (text.length - wide) / 3, nonAscii: wide * 1.2 };
+}
+
+export function estimateText(text: string) {
+  const { ascii, nonAscii } = rawTextEstimate(text);
+  return Math.ceil(ascii + nonAscii);
+}
+
+export function estimateTextParts(text: string) {
+  const { ascii, nonAscii } = rawTextEstimate(text);
+  const total = Math.ceil(ascii + nonAscii);
+  // Share the existing per-span rounding between the two classes.
+  const wide = total ? nonAscii * total / (ascii + nonAscii) : 0;
+  return { total, ascii: total - wide, nonAscii: wide };
 }
 
 export function estimateTokens(message: AppUIMessage) {

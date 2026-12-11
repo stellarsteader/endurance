@@ -1,4 +1,4 @@
-import { contextModelKey, learnedRatio, resetRatio, type ContextTarget } from "../src/harness/context-memory";
+import { contextModelKey, learnedCalibration, resetCalibration, type ContextTarget } from "../src/harness/context-memory";
 import { clearContextAnchors, invalidateContext } from "../src/harness/context-projection";
 import { browserWorker } from "../src/harness/browser";
 import type { BrowserAnswer } from "../src/browser/bridge";
@@ -53,10 +53,11 @@ process.parentPort.on("message", async ({ data, ports }: { ports: Electron.Messa
     const key = contextModelKey(target);
     try {
       if (reset) {
-        resetRatio(key);
+        resetCalibration(key);
         clearContextAnchors(key);
       }
-      ports[0]?.postMessage({ ratio: learnedRatio(key) });
+      const { ascii, nonAscii } = learnedCalibration(key) ?? {};
+      ports[0]?.postMessage({ ascii, nonAscii });
     } catch {
       ports[0]?.postMessage({ error: "The token estimate could not be saved." });
     }

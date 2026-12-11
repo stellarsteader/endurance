@@ -1,12 +1,13 @@
 import { createHash } from "node:crypto";
 import { Effect } from "effect";
 import type { ContextCount } from "../lib/types";
-import { estimateText, IMAGE_TOKENS } from "../lib/token-estimate";
+import { estimateTextParts } from "../lib/token-estimate";
 import { breakdownOf, type Breakdown, type SystemParts } from "./breakdown";
-import { MESSAGE_OVERHEAD, wholePrompt } from "./budget";
+import { wholePrompt } from "./budget";
 import type { ChatRequest } from "./chat";
 import { countOnServer } from "./context-counter";
-import { contextModelKey, measurementGeneration } from "./context-memory";
+import { estimateRequest, imageTokens, learnCalibration, textTokens, tokensOfEstimate, validationEstimate } from "./context-calibration";
+import { contextModelKey, learnedCalibration, measurementGeneration, rememberCalibration } from "./context-memory";
 import { currentCall } from "./limit";
 import * as OllamaChat from "./ollama-chat";
 import * as OpenAIChat from "./vendor/llm/protocols/openai-chat";
@@ -14,7 +15,7 @@ import { LLMRequest, Message, type Usage } from "./vendor/llm/schema";
 
 type WireMessage = {
   role: string;
-  content?: string | null | readonly { type: string; text?: string }[];
+  content?: string | null | readonly { type: string; text?: string; image_url?: { url: string } }[];
   images?: readonly string[];
   thinking?: string;
   reasoning?: string;
@@ -31,17 +32,8 @@ export async function lowerPrompt(runtime: ChatRequest["runtime"], input: LLMReq
   return { ...lowered, ...input.http?.body };
 }
 
-function wireTokens(message: WireMessage) {
-  const content = typeof message.content === "string" ? estimateText(message.content) : (message.content ?? []).reduce(
-    (total, part) => total + (part.type === "image_url" ? IMAGE_TOKENS : estimateText(part.text ?? "")), 0
-  );
-  return content + (message.images?.length ?? 0) * IMAGE_TOKENS + estimateText(message.thinking ?? message.reasoning ?? message.reasoning_content ?? "") +
-    (message.tool_calls ? estimateText(JSON.stringify(message.tool_calls)) : 0) + (message.role === "system" ? 0 : MESSAGE_OVERHEAD);
-}
-
 export const estimatePrompt = (prompt: WirePrompt) =>
-  prompt.messages.reduce((sum, item) => sum + wireTokens(item), 0) +
-  (prompt.tools ? estimateText(JSON.stringify(prompt.tools)) : 0);
+  tokensOfEstimate(estimateRequest(prompt.messages, prompt.tools, false));
 
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
@@ -53,6 +45,8 @@ interface Boundary {
   tokens: number;
   measuredAt: number;
   kind: "counter" | "usage";
+  /** A repeated fit of this counted prompt can still learn from the previous boundary. */
+  previous?: { length: number; tokens: number };
 }
 
 const anchors = new Map<string | symbol, Boundary>();
@@ -65,7 +59,6 @@ export const invalidateContext = (chat?: string | symbol) => { if (chat) anchors
 
 interface ProjectOptions {
   window?: number;
-  ratio: number;
   thinking: boolean;
   signal?: AbortSignal;
   parts?: SystemParts;
@@ -85,7 +78,7 @@ function scaledBreakdown(parts: Breakdown, tokens: number, reply = 0): Breakdown
 
 export async function projectRequest(body: ChatRequest, input: LLMRequest, options: ProjectOptions) {
   const prompt = await lowerPrompt(body.runtime, input);
-  const { window, ratio, thinking, signal } = options;
+  const { window, thinking, signal } = options;
   const model = contextModelKey(body);
   const generation = measurementGeneration(model);
   const { messages: wire, tools } = prompt;
@@ -103,33 +96,57 @@ export async function projectRequest(body: ChatRequest, input: LLMRequest, optio
     anchor = undefined;
   }
 
-  const estimated = estimatePrompt(prompt);
+  const calibration = learnedCalibration(model) ?? {};
+  const full = estimateRequest(wire, tools);
+  const estimated = tokensOfEstimate(full);
+  const validation = validationEstimate(full);
+  const correctedText = (text: string) => {
+    const { total, ...classes } = estimateTextParts(text);
+    return textTokens({ ...classes, text: total }, calibration);
+  };
   const pieces = breakdownOf(options.parts ?? { system: input.system.map((part) => part.text).join("\n") },
-    tools ? estimateText(JSON.stringify(tools)) : 0, input.messages, options.from ?? input.messages.length, options.summary, options.response);
+    tools ? correctedText(JSON.stringify(tools)) : 0, input.messages, options.from ?? input.messages.length, options.summary, options.response,
+    { text: correctedText, images: imageTokens(full, calibration) });
+  const previous = anchor?.kind === "counter" && anchor.messages.length === messages.length
+    ? anchor.previous : anchor && { length: anchor.messages.length, tokens: anchor.tokens };
+  const tail = previous && estimateRequest(wire.slice(previous.length));
   if (signal && anchor?.messages.length !== messages.length) {
     const tokens = await countOnServer(body, prompt, signal);
     if (tokens !== undefined) {
-      anchor = { model, generation, signature, messages, tokens, measuredAt: Date.now(), kind: "counter" };
+      anchor = { model, generation, signature, messages, tokens, measuredAt: Date.now(), kind: "counter", previous };
       if (chat && options.track !== "read" && generation === measurementGeneration(model)) anchors.set(chat, anchor);
     }
   }
 
-  const delta = anchor ? wire.slice(anchor.messages.length).reduce((total, item) => total + wireTokens(item), 0) : estimated;
-  const tokens = (anchor?.tokens ?? 0) + Math.ceil(delta * ratio);
+  const remaining = !anchor ? tokensOfEstimate(full, calibration)
+    : anchor.messages.length < messages.length && tail ? tokensOfEstimate(tail, calibration) : 0;
+  const tokens = (anchor?.tokens ?? 0) + Math.ceil(remaining);
   const context: ContextCount = {
     tokens, window, source: anchor ? (anchor.messages.length === messages.length ? "server" : "measured+estimate") : "estimate",
     ...(anchor ? { measuredAt: anchor.measuredAt } : {}),
     breakdown: scaledBreakdown(pieces, tokens),
   };
   const counterTokens = anchor?.kind === "counter" && anchor.messages.length === messages.length ? anchor.tokens : undefined;
-  return { body, input, prompt, context, estimated, ratio, pieces, model, generation, signature, messages, counterTokens, chat: options.track === "read" ? undefined : chat };
+  return {
+    body, input, prompt, context, estimated, validation, calibration, pieces, model, generation, signature, messages, counterTokens,
+    sample: previous && tail ? { estimate: tail, baseline: previous.tokens } : { estimate: full },
+    chat: options.track === "read" ? undefined : chat,
+  };
 }
 
 export type RequestProjection = Awaited<ReturnType<typeof projectRequest>>;
 
+export function learnProjection(projection: RequestProjection, measured: number | undefined) {
+  const { generation, model, sample } = projection;
+  if (measured === undefined || generation !== measurementGeneration(model)) return;
+  const previous = learnedCalibration(model) ?? {};
+  const learned = learnCalibration(previous, sample.estimate, measured - (sample.baseline ?? 0), sample.baseline !== undefined);
+  if (learned !== previous) rememberCalibration(model, learned);
+}
+
 export async function finishProjection(projection: RequestProjection, usage: Usage | undefined, reply: Message | undefined, thought: boolean, continuation?: { trimmed: boolean }) {
   const { body, input, context, messages, model, generation, signature, chat } = projection;
-  const { trusted } = wholePrompt(usage, projection.estimated);
+  const { trusted } = wholePrompt(usage, projection.estimated, projection.validation);
   // OpenCode normalizes usage buckets before compaction. Endurance's adapters already include cached input in inputTokens.
   const measured = trusted ? usage?.inputTokens : undefined;
   const base = measured ?? context.tokens;
@@ -143,7 +160,9 @@ export async function finishProjection(projection: RequestProjection, usage: Usa
       : [...input.messages, reply];
     const replay = await lowerPrompt(body.runtime, LLMRequest.make({ ...LLMRequest.input(input), messages: history }));
     const suffix = replay.messages.slice(continuation ? messages.length - 1 : messages.length);
-    const before = continuation ? wireTokens(projection.prompt.messages.at(-1)!) : 0;
+    const before = continuation
+      ? tokensOfEstimate(estimateRequest(projection.prompt.messages.slice(-1)), projection.calibration)
+      : 0;
     boundary = replay.messages.map(digest);
     const replaysThought = suffix.some((item) => item.thinking || item.reasoning || item.reasoning_content);
     // Ollama reports one output bucket. With discarded thinking, only the replayed text can be estimated.
@@ -152,7 +171,7 @@ export async function finishProjection(projection: RequestProjection, usage: Usa
       (!thought || replaysThought || usage.reasoningTokens !== undefined);
     const retained = canUseOutput ? (replaysThought ? usage.outputTokens : usage.visibleOutputTokens) : undefined;
     exactOutput = retained !== undefined;
-    output = retained ?? Math.ceil(Math.max(0, suffix.reduce((total, item) => total + wireTokens(item), 0) - before) * projection.ratio);
+    output = retained ?? Math.ceil(Math.max(0, tokensOfEstimate(estimateRequest(suffix), projection.calibration) - before));
   }
   const measuredAt = measured !== undefined ? Date.now() : context.measuredAt;
   if (chat && measured !== undefined && measuredAt !== undefined && generation === measurementGeneration(model)) {

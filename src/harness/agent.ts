@@ -2159,7 +2159,7 @@ export async function agentResponse(request: Request, dismissedTodos?: string[])
         coordinator: true,
         maxTurns: MAX_TURNS,
         view,
-        compact: async (run, { budget, compaction, projection }) => {
+        compact: async (run, { budget, compaction, ratio }) => {
           // A summary made for this answer counts in what the answer took; the window stays the answer's own.
           const thinks = !run.thinkingOff && !thinkingOff(body) && Boolean(body.reasoningSupported);
           const call = {
@@ -2167,7 +2167,7 @@ export async function agentResponse(request: Request, dismissedTodos?: string[])
             signal: request.signal,
             thinks,
             forceThinkingOff: run.thinkingOff,
-            ratio: projection.ratio,
+            ratio,
             budget,
             onUsage: (reported: Parameters<typeof addSideUsage>[1], info: Parameters<typeof addSideUsage>[2]) => addSideUsage(run.usage, reported, info),
           };

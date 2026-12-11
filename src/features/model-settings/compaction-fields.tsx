@@ -4,6 +4,8 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { compactionDescription, compactionStartDraft, contextPercent, contextTokens, initialReplyReserve, parseCompactionStartDraft, type CompactionStartDraft } from "@/lib/compaction-display";
 import { isPositiveTokenCount, parseCompactionStart, resolveCompactionStart, type CompactionSettings, type ModelCompactionPreferences } from "@/lib/compaction-settings";
 import { isContextLimit } from "@/lib/context-window";
+import type { TextCalibration } from "@/lib/token-estimate";
+import { tokenEstimateLabel } from "./token-estimate-label";
 import { useEffect, useState, type ReactNode } from "react";
 
 export function ModelEditorField({ label, hint, wide, children }: { label: string; hint?: string; wide?: boolean; children: ReactNode }) {
@@ -19,27 +21,23 @@ export function ModelEditorField({ label, hint, wide, children }: { label: strin
 }
 
 export function TokenEstimateField({ connectionId, modelId }: { connectionId: string; modelId: string }) {
-  const [ratio, setRatio] = useState<number>();
+  const [calibration, setCalibration] = useState<TextCalibration>({});
   const [error, setError] = useState(false);
   const [resetting, setResetting] = useState(false);
   useEffect(() => {
     let current = true;
     void window.enduranceModels?.tokenEstimate(connectionId, modelId).then(
-      (result) => { if (current) setRatio(result.ratio); },
+      (result) => { if (current) setCalibration(result); },
       () => { if (current) setError(true); },
     );
     return () => { current = false; };
   }, [connectionId, modelId]);
-  const change = ratio === undefined ? undefined : Math.round((ratio - 1) * 100);
-  const hint = error ? "The token estimate is unavailable." : change === undefined ? "No measurements yet."
-    : change > 0 ? `Measured requests are ${change}% larger than estimated.`
-    : change < 0 ? `Measured requests are ${-change}% smaller than estimated.`
-    : "Measured requests match the estimate.";
+  const hint = error ? "The token estimate is unavailable." : tokenEstimateLabel(calibration);
   async function reset() {
     setResetting(true);
     try {
       await window.enduranceModels?.tokenEstimate(connectionId, modelId, true);
-      setRatio(undefined);
+      setCalibration({});
       setError(false);
     } catch {
       setError(true);

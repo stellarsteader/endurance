@@ -1,3 +1,4 @@
+import type { TextCalibration } from "../../lib/token-estimate";
 import type { ModelCompactionPreferences } from "../../lib/compaction-settings";
 import type { ModelKind, RuntimeId } from "../../lib/models";
 import type { ThinkingSwitchChoice } from "../../lib/thinking-switch";
@@ -146,7 +147,7 @@ export interface ModelDownload extends DownloadDisplay {
   error?: string;
 }
 export interface ModelSettingsAPI {
-  tokenEstimate(connectionId: string, modelId: string, reset?: boolean): Promise<{ ratio?: number }>;
+  tokenEstimate(connectionId: string, modelId: string, reset?: boolean): Promise<TextCalibration>;
   details(target: ConnectionTarget, modelId: string): Promise<RuntimeModelDetails>;
   mutate(
     target: ConnectionTarget,

@@ -32,32 +32,34 @@ const imagesIn = (message: Message) => message.content.reduce((count, part) => {
  * `from` are the conversation, with `summary` (when there is one) counted on its own and images as attachments;
  * from `from` on, they are this reply's tool calls and results. `reply` is the answer's text so far.
  */
-export function breakdownOf(parts: SystemParts, tools: number, history: readonly Message[], from: number, summary?: Message, reply?: string | Message): Breakdown {
+export function breakdownOf(parts: SystemParts, tools: number, history: readonly Message[], from: number, summary?: Message, reply?: string | Message, estimates?: { text: typeof estimateText; images: number }): Breakdown {
+  const text = estimates?.text ?? estimateText;
   const result: Breakdown = {
-    system: estimateText(parts.system),
-    instructions: estimateText(parts.instructions ?? ""),
-    skills: estimateText(parts.skills ?? ""),
-    project: estimateText(parts.project ?? ""),
+    system: text(parts.system),
+    instructions: text(parts.instructions ?? ""),
+    skills: text(parts.skills ?? ""),
+    project: text(parts.project ?? ""),
     tools,
     files: 0,
     attachments: 0,
     conversation: 0,
     toolResults: 0,
     summary: 0,
-    reply: typeof reply === "string" ? estimateText(reply) : 0,
+    reply: typeof reply === "string" ? text(reply) : 0,
   };
   history.forEach((message, index) => {
-    const tokens = messageTokens(message);
+    const tokens = messageTokens(message, text);
     if (message === reply) result.reply! += tokens;
     else if (message === summary) result.summary! += tokens;
     else {
       const images = imagesIn(message) * IMAGE_TOKENS;
-      const files = Math.min(tokens - images, fileContentsOf(message).reduce((sum, text) => sum + estimateText(text), 0));
+      const files = Math.min(tokens - images, fileContentsOf(message).reduce((sum, content) => sum + text(content), 0));
       result.files! += files;
       result.attachments! += images;
       result[index >= from ? "toolResults" : "conversation"]! += tokens - images - files;
     }
   });
+  if (estimates) result.attachments = estimates.images;
   // Parts with nothing in them are left out, so the meter lists only what is there.
   return Object.fromEntries(Object.entries(result).filter(([, value]) => value && value > 0)) as Breakdown;
 }

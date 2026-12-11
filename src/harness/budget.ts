@@ -64,14 +64,14 @@ export function outputCap(budget: Budget, input: number) {
 // The existing per-message chat template allowance.
 export const MESSAGE_OVERHEAD = 4;
 
-export function messageTokens(message: Message) {
+export function messageTokens(message: Message, textTokens = estimateText) {
   return message.content.reduce((total, part) => {
-    if (part.type === "text") return total + estimateText(part.text);
+    if (part.type === "text") return total + textTokens(part.text);
     if (part.type === "media") return total + IMAGE_TOKENS;
-    if (part.type === "reasoning") return total + estimateText(part.text);
-    if (part.type === "tool-result" && part.result.type === "content") return total + estimateText(part.name) + part.result.value.reduce(
-      (size, item) => size + (item.type === "text" ? estimateText(item.text) : item.type === "file" && item.mime.startsWith("image/") ? IMAGE_TOKENS : estimateText(JSON.stringify(item))), 0);
-    return total + estimateText(JSON.stringify(part));
+    if (part.type === "reasoning") return total + textTokens(part.text);
+    if (part.type === "tool-result" && part.result.type === "content") return total + textTokens(part.name) + part.result.value.reduce(
+      (size, item) => size + (item.type === "text" ? textTokens(item.text) : item.type === "file" && item.mime.startsWith("image/") ? IMAGE_TOKENS : textTokens(JSON.stringify(item))), 0);
+    return total + textTokens(JSON.stringify(part));
   }, MESSAGE_OVERHEAD);
 }
 
@@ -110,8 +110,8 @@ export function countedTokens(system: string, history: readonly Message[], ratio
  * so later fitting follows its tokenizer rather than a guess. Bounded, so one odd report cannot undo the budget.
  */
 export function calibrate(ratio: number, estimated: number, reported: number | undefined) {
-  if (!reported || estimated < 200) return ratio;
-  const measured = Math.min(3, Math.max(0.4, reported / estimated));
+  if (!reported || estimated < MIN_TOKEN_SAMPLE) return ratio;
+  const measured = Math.min(MAX_TOKEN_RATIO, Math.max(MIN_TOKEN_RATIO, reported / estimated));
   return ratio === 1 ? measured : (ratio + measured) / 2;
 }
 
@@ -168,7 +168,12 @@ export function clearResults(system: string, history: readonly Message[], from: 
 
 type FinishUsage = Extract<LLMEvent, { type: "finish" }>["usage"];
 /** A reported count far under the estimate is taken as one that left out the cached part. */
-const LEAST_WHOLE = 1 / 3;
+export const LEAST_WHOLE = 1 / 3;
+// The existing minimum prompt sample excludes short requests from calibration.
+export const MIN_TOKEN_SAMPLE = 200;
+// Existing bounds on the learned correction.
+export const MIN_TOKEN_RATIO = 0.4;
+export const MAX_TOKEN_RATIO = 3;
 const estimatedPrompts = new WeakSet<object>();
 
 /**
@@ -179,10 +184,10 @@ const estimatedPrompts = new WeakSet<object>();
  * the estimate stands in, the usage is marked estimated (isEstimatedPrompt), and `trusted` is false so the count
  * does not teach the budget.
  */
-export function wholePrompt(usage: FinishUsage, estimated: number): { usage: FinishUsage; trusted: boolean } {
+export function wholePrompt(usage: FinishUsage, estimated: number, validationEstimate = estimated): { usage: FinishUsage; trusted: boolean } {
   const reported = usage?.inputTokens;
   if (!usage || reported === undefined || !Number.isSafeInteger(reported) || reported < 0) return { usage, trusted: false };
-  if (usage.cacheReadInputTokens !== undefined || estimated < 200 || reported >= estimated * LEAST_WHOLE) return { usage, trusted: true };
+  if (usage.cacheReadInputTokens !== undefined || validationEstimate < MIN_TOKEN_SAMPLE || reported >= validationEstimate * LEAST_WHOLE) return { usage, trusted: true };
   // A new Usage, not a spread copy: the class's visibleOutputTokens getter does not survive a spread.
   const whole = new Usage({ ...usage, inputTokens: estimated });
   estimatedPrompts.add(whole);

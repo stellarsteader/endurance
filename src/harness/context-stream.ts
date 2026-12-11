@@ -1,8 +1,8 @@
 import type { UIMessageStreamWriter } from "ai";
 import type { AppUIMessage } from "../lib/types";
-import { finishProjection } from "./context-projection";
+import { finishProjection, learnProjection } from "./context-projection";
 import { guardedStream, type GuardedOptions, type GuardedResult } from "./guarded";
-import { learnRatio, type measure } from "./profile/models";
+import type { measure } from "./profile/models";
 import { wholePrompt } from "./budget";
 import { Message, type Usage } from "./vendor/llm/schema";
 
@@ -37,7 +37,7 @@ export async function streamMeasured(
       },
       onUsage: (usage, info) => {
         reported = usage;
-        const normalized = wholePrompt(usage, plan.estimated);
+        const normalized = wholePrompt(usage, plan.estimated, plan.projection.validation);
         if (normalized.trusted) measuredInput = usage?.inputTokens;
         options.onUsage?.(normalized.usage, info);
       },
@@ -47,7 +47,7 @@ export async function streamMeasured(
     const kept = view?.continued?.();
     const replay = view?.replay && result ? view.replay(result) : (kept ?? text) ? Message.assistant(kept ?? text) : undefined;
     if (result || text || thought) {
-      learnRatio(plan.projection.body, plan.estimated, measuredInput ?? plan.projection.counterTokens, plan.projection.generation);
+      learnProjection(plan.projection, measuredInput ?? plan.projection.counterTokens);
       const contextCount = await finishProjection(plan.projection, reported, replay, thought, kept === undefined ? undefined : { trimmed: kept !== text });
       view?.writer?.write({ type: "message-metadata", messageMetadata: { contextCount } });
     }

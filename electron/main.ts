@@ -20,6 +20,7 @@ import { registerTerminalIPC, stopTerminals, terminalsRunning } from "./terminal
 import { registerUpdatesIPC } from "./updates-ipc";
 import { registerStorageIPC } from "./storage-ipc";
 import type { ChatEvent, ChatNotice, CompactEvent, CompactResult, TitleEvent } from "../src/lib/desktop";
+import type { TextCalibration } from "../src/lib/token-estimate";
 import { IMAGE_SIDE } from "../src/lib/attachments";
 import type { AttachmentAsk } from "../src/harness/attachments";
 import { validPlanDraft, type PlanEdit, type PlanProposal } from "../src/lib/plans";
@@ -338,7 +339,7 @@ else {
       const { port1, port2 } = new MessageChannelMain();
       const target = { connectionId, runtime: resolved.runtime, connection: { baseUrl: resolved.value.baseUrl, apiKey: "" }, runtimeModelId: model };
       try {
-        return await new Promise<{ ratio?: number }>((resolve, reject) => {
+        return await new Promise<TextCalibration>((resolve, reject) => {
           port1.once("message", ({ data }) => {
             if (data.error) reject(new Error(data.error));
             else resolve(data);
