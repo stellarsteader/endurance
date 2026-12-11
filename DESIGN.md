@@ -9,6 +9,7 @@ Chat Font Size sets reading text (15px by default, with a proportional 1.6 line 
 
 | Role | Size | Line height | Use |
 | --- | --- | --- | --- |
+| Display | 24px medium | 1.3 | The one line above the composer in an empty chat |
 | Reading | 15px default | 1.6 | Chat body, user messages, text being typed. Page titles use this size at medium weight. |
 | UI | 13px | 1.4 | Session titles, settings navigation, menu items, window title |
 | Control | 12px | 1.35 | Model name on the composer, effort on a button, menu-row detail, settings section labels, workspace tabs, pills |

@@ -1,5 +1,6 @@
 "use client";
 
+import { motion, useReducedMotion } from "motion/react";
 import { mergeShellRecords, type ShellView } from "@/lib/shell-session";
 import type { ChildView } from "@/lib/children";
 
@@ -903,6 +904,8 @@ export function ChatSession({ thread, active }: { thread: Thread; active: boolea
 
   const core = useSessionCore({ thread, active, workspaceTab, openWorkspace, focus, agentId, openAgent, openSideChat });
   const shared = { workspaceTab, openWorkspace, focus, agentId, openAgent, openSideChat };
+  const reducedMotion = useReducedMotion();
+  const blank = core.value.chat.messages.length === 0 && !core.value.chat.error;
   const showRight = workspaceOpen;
   const showChat = !(showRight && expanded);
 
@@ -914,8 +917,16 @@ export function ChatSession({ thread, active }: { thread: Thread; active: boolea
             <ResizablePanel defaultSize="60%" id="chat" minSize="420px">
               <div className="flex h-full flex-col overflow-hidden" data-drop-zone="main">
                 <ChatTitleBar end={showRight ? undefined : <WorkspaceToggle />} showWindowControls={!sidebarOpen} thread={thread} />
-                <ThreadView />
-                <Composer />
+                {blank ? (
+                  <div className="flex min-h-0 flex-1 items-end justify-center px-6 pb-6">
+                    <h1 className="text-center font-medium text-[24px] leading-[1.3]">What are we working on?</h1>
+                  </div>
+                ) : <ThreadView />}
+                {/* Measured only when the chat stops being empty, so typing and resizing never animate. */}
+                <motion.div layout="position" layoutDependency={blank} transition={{ duration: reducedMotion ? 0 : 0.2, ease: "easeOut" }}>
+                  <Composer />
+                </motion.div>
+                {blank && <div className="flex-1" />}
               </div>
             </ResizablePanel>
           )}
