@@ -14,6 +14,7 @@ import {
   rootOf,
   within,
   ACCESS_LABEL,
+  MAX_WORKSPACE_PATH,
   type Access,
   type WorkspacePolicy,
 } from "../lib/workspace-policy";
@@ -427,7 +428,7 @@ export class Workspace {
   secret(absolute: string) {
     const root = rootOf(this.policy, absolute);
     if (!root) return false;
-    const relative = path.relative(this.protection.selected(root.path) ? root.path : path.dirname(root.path), absolute);
+    const relative = path.relative(this.protection.selected(root.path) ? root.path : path.dirname(root.path), absolute).split(path.sep).join("/");
     if (!relative) return false;
     return secretRules.ignores(relative) || secretRules.ignores(`${relative}/`);
   }
@@ -444,7 +445,7 @@ export class Workspace {
     const raw = String(input ?? "");
     const value = (exact ? raw : raw.trim()).replace(/^\.\/+/, "");
     if (!value || value.includes("\0")) throw new AccessDenied("Choose a file or folder inside this project.", value);
-    if (value.startsWith("/")) {
+    if (path.isAbsolute(value)) {
       const absolute = path.resolve(value);
       if (!rootOf(this.policy, absolute)) throw new AccessDenied(`${value} is outside this project's folders.`, value);
       return absolute;
@@ -490,6 +491,65 @@ export class Workspace {
     return (await this.check(input, access)).resolved;
   }
 
+  static forReplyLinks(policy: WorkspacePolicy) {
+    return new Workspace(policy, protectedPaths([]));
+  }
+
+  async replyPaths(inputs: string[]) {
+    const results = new Map<string, { path: string; relative: string; directory: boolean; size: number }>();
+    inputs = inputs.filter((value) => typeof value === "string" && value.length > 0 && value.length <= MAX_WORKSPACE_PATH);
+    const names = new Set(inputs.filter((input) => !input.includes("/") && !input.includes(path.sep)));
+    const candidates = new Map<string, Set<string>>();
+    const add = (input: string, file: string) => {
+      if (!candidates.has(input)) candidates.set(input, new Set());
+      candidates.get(input)!.add(file);
+    };
+    for (const input of inputs) {
+      if (path.sep === "/" && /^(?:[a-z]:[\\/]|\\\\)/i.test(input)) { names.delete(input); continue; }
+      if (!input || input.includes("\0") || input.split(/[\\/]/).includes("..")) continue;
+      if (path.isAbsolute(input)) add(input, input);
+      else {
+        const [head] = input.split("/");
+        const named = [...this.labels].find(([, label]) => label === head);
+        if (named) add(input, this.resolve(input));
+        if (!named || !input.includes("/")) {
+          for (const folder of this.policy.folders) add(input, path.resolve(folder.path, input));
+        }
+      }
+    }
+    // Bare names need a complete search to prove uniqueness. Share one bounded walk across the batch.
+    let visited = 0;
+    const walk = async (directory: string, ancestors: Set<string>): Promise<void> => {
+      if (visited >= MAX_MENTION_FILES) return;
+      const real = await this.childPath(directory, "read").catch(() => undefined);
+      if (!real || ancestors.has(real)) return;
+      const next = new Set(ancestors).add(real);
+      const entries = await fs.readdir(real, { withFileTypes: true }).catch(() => []);
+      for (const entry of entries) {
+        if (++visited >= MAX_MENTION_FILES) return;
+        const file = path.join(directory, entry.name);
+        if (names.has(entry.name)) add(entry.name, file);
+        if (entry.isDirectory() || entry.isSymbolicLink()) await walk(file, next);
+      }
+    };
+    if (names.size) for (const folder of this.policy.folders) await walk(folder.path, new Set());
+    for (const [input, paths] of candidates) {
+      if (names.has(input) && visited >= MAX_MENTION_FILES) continue;
+      for (const file of paths) {
+        try {
+          const { resolved } = await this.check(file, "read");
+          const stat = await fs.stat(resolved);
+          if (!stat.isFile() && !stat.isDirectory()) continue;
+          await fs.access(resolved, fs.constants.R_OK | (stat.isDirectory() ? fs.constants.X_OK : 0));
+          if (results.has(input)) { results.delete(input); break; }
+          const root = rootOf(this.policy, file)!;
+          results.set(input, { path: file, relative: path.relative(root.path, file) || ".", directory: stat.isDirectory(), size: stat.size });
+        } catch { /* A mention cannot disclose a missing or inaccessible path. */ }
+      }
+    }
+    return results;
+  }
+
   async shellFileStamps(roots: string[], signal?: AbortSignal) {
     const stamps = new Map<string, string>();
     const walk = async (file: string): Promise<void> => {
@@ -531,12 +591,13 @@ export class Workspace {
     const absolute = await this.locate(input);
     this.protect(absolute);
     const shown = this.label(absolute);
-    const lexical = accessFor(this.policy, absolute);
+    const insensitive = this.protection.platform === "darwin" || this.protection.platform === "win32";
+    const lexical = accessFor(this.policy, absolute, insensitive);
     if (lexical === "none" || (need === "write" && lexical === "read")) throw new AccessDenied(this.refusal(absolute, shown, lexical), shown, lexical);
     const resolved = await this.realPath(absolute).catch((error: unknown) => this.readFailure(error, shown));
     this.protect(resolved);
     // A link may point elsewhere: both the lexical and the real location must be allowed.
-    const levels = [accessFor(this.policy, absolute), accessFor(this.policy, resolved)];
+    const levels = [lexical, accessFor(this.policy, resolved, insensitive)];
     const level = levels.includes("none") ? "none" : levels.includes("read") ? "read" : "write";
     if (level === "none") throw new AccessDenied(this.refusal(absolute, shown, "none"), shown, "none");
     if (contents && (this.secret(absolute) || this.secret(resolved)))
@@ -701,13 +762,30 @@ export class Workspace {
    */
   async readBytes(input: string, most: number): Promise<{ path: string; resolved: string; bytes: Buffer }> {
     const { absolute, resolved, shown } = await this.check(input, "read");
-    const stat = await fs.stat(resolved).catch((error: unknown) => this.missing(error, absolute, shown));
-    if (stat.isDirectory()) throw new AccessDenied(`${shown} is a folder. List it instead.`, shown);
-    if (stat.size > most) throw new Error(`${shown} is larger than ${Math.round(most / 1024 / 1024)} MB, too large to read.`);
-    const bytes = await fs.readFile(resolved).catch((error: unknown) => this.readFailure(error, shown));
-    // Any read counts: a later write knows whether the file changed since.
-    this.reads?.set(resolved, contentHash(bytes));
-    return { path: shown, resolved, bytes };
+    const handle = await fs.open(resolved, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0))
+      .catch((error: unknown) => this.missing(error, absolute, shown));
+    try {
+      const stat = await handle.stat();
+      if (stat.isDirectory()) throw new AccessDenied(`${shown} is a folder. List it instead.`, shown);
+      if (!stat.isFile()) throw new AccessDenied(`${shown} is not a regular file.`, shown);
+      if (stat.size > most) throw new Error(`${shown} is larger than ${Math.round(most / 1024 / 1024)} MB, too large to read.`);
+      // A folder or symlink might have been replaced between the policy check and open.
+      const current = await this.check(input, "read");
+      const now = await fs.stat(current.resolved);
+      if (current.resolved !== resolved || now.dev !== stat.dev || now.ino !== stat.ino) throw new Error(`${shown} changed while opening.`);
+      const bytes = Buffer.alloc(stat.size);
+      let offset = 0;
+      while (offset < bytes.length) {
+        const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset);
+        if (!bytesRead) break;
+        offset += bytesRead;
+      }
+      if (offset !== stat.size || (await handle.stat()).size !== stat.size) throw new Error(`${shown} changed while reading.`);
+      this.reads?.set(resolved, contentHash(bytes));
+      return { path: shown, resolved, bytes };
+    } finally {
+      await handle.close();
+    }
   }
 
   /**

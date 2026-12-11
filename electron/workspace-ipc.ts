@@ -9,6 +9,7 @@ import { allowedBy } from "../src/lib/permissions";
 import { Workspace } from "../src/harness/workspace-tools";
 import { folderName, sanitizePolicy, within, type WorkspacePolicy } from "../src/lib/workspace-policy";
 import type { OllamaStatus, SkillFolder, StoredProject } from "../src/lib/workspace-api";
+import { registerReplyLinks } from "./reply-links";
 import { history } from "./history-ipc";
 import type { RuntimeConnection } from "../src/lib/models";
 
@@ -157,7 +158,8 @@ export async function attachWorkspace(body: Record<string, unknown>) {
 
 export function registerWorkspaceIPC(
   trusted: (event: IpcMainInvokeEvent | IpcMainEvent) => void,
-  ollamaConnection: () => RuntimeConnection | undefined
+  ollamaConnection: () => RuntimeConnection | undefined,
+  temporaryProject: (id: string, event: IpcMainInvokeEvent) => string | undefined
 ) {
   ipcMain.handle("workspace:pick-folders", async (event, multiple: boolean) => {
     trusted(event);
@@ -213,11 +215,15 @@ export function registerWorkspaceIPC(
     trusted(event);
     return history("deleteProject", projectId(id));
   });
-  ipcMain.handle("workspace:reveal", async (event, target: string) => {
+  registerReplyLinks(trusted, async (chat, event) => {
+    const session = await history("session", chat.id);
+    const assigned = session ? session.projectId : temporaryProject(chat.id, event);
+    return assigned && assigned === chat.projectId ? projectPolicy(assigned) : undefined;
+  });
+  ipcMain.handle("workspace:reveal-project", async (event, id: string) => {
     trusted(event);
-    const state = await load();
-    if (typeof target !== "string" || !granted(state, target)) throw new Error("Unknown folder");
-    shell.showItemInFolder(target);
+    const root = (await projectPolicy(id))?.folders[0];
+    if (root && (await load()).grants.includes(root.path)) shell.showItemInFolder(root.path);
   });
   ipcMain.handle("skills:list", (event) => {
     trusted(event);

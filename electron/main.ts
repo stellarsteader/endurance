@@ -34,7 +34,7 @@ const identity = configureIdentity(app);
 protocol.registerSchemesAsPrivileged([{ scheme: "endurance", privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true } }]);
 const clients = new Map<string, WebContents>();
 const chatClients = new Map<string, string>();
-const childChats = new Map<string, { persistent: boolean; owner: WebContents }>();
+const childChats = new Map<string, { persistent: boolean; owner: WebContents; projectId?: string }>();
 let quitting = false;
 
 function publishChildren(chatId: string, view: ChildView) {
@@ -426,7 +426,11 @@ else {
           if (chatClients.has(chatId)) throw new Error("This chat is already replying.");
           chatClients.set(chatId, id);
           startingTodoDismissals.set(chatId, dismissedTodos);
-          childChats.set(chatId, { persistent: request.approvalEphemeral !== true, owner: event.sender });
+          childChats.set(chatId, {
+            persistent: request.approvalEphemeral !== true,
+            owner: event.sender,
+            projectId: typeof request.projectId === "string" ? request.projectId : undefined,
+          });
         }
         // Folder access and skill text come from this process, never from the renderer request.
         const messages = Array.isArray(request.messages) ? request.messages : [];
@@ -670,7 +674,15 @@ else {
     registerModelSettingsIPC(trusted, () => {
       if (clients.size || compactions.size) throw new Error("Stop active generations before changing runtime models.");
     }, resolveConnection);
-    registerWorkspaceIPC(trusted, () => resolveConnection("ollama")?.value);
+    ipcMain.on("workspace:move-temporary", (event, id: string, projectId?: string) => {
+      trusted(event);
+      const chat = childChats.get(id);
+      if (chat?.owner === event.sender && !chat.persistent) chat.projectId = typeof projectId === "string" ? projectId : undefined;
+    });
+    registerWorkspaceIPC(trusted, () => resolveConnection("ollama")?.value, (id, event) => {
+      const run = childChats.get(id);
+      return run?.owner === event.sender && !run.persistent ? run.projectId : undefined;
+    });
     registerHistoryIPC(trusted, () => {
       if (clients.size || compactions.size || [...shellSnapshots.values()].some((records) => records.some(({ status }) => status === "running")) || [...inMemoryChildren.values()].some((state) => state.children.some(childActive)))
         throw new Error("Stop active replies before changing the key.");

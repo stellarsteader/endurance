@@ -612,7 +612,7 @@ function ProjectMenu({ project }: { project: Project }) {
           <DropdownMenuSeparator />
           {projectPath(project) && (
             <>
-              <DropdownMenuItem className={filterSubRow} onClick={() => void window.enduranceWorkspace?.revealFolder(projectPath(project)!)}>
+              <DropdownMenuItem className={filterSubRow} onClick={() => void window.enduranceWorkspace?.revealProjectFolder(project.id)}>
                 <FolderSearchIcon className="size-[15px]" /> Reveal in Finder
               </DropdownMenuItem>
               <DropdownMenuItem

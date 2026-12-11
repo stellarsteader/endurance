@@ -73,9 +73,11 @@ import {
   UsersIcon,
   type LucideIcon,
 } from "lucide-react";
-import { useState, type ReactNode } from "react";
+import { useId, useState, type ReactNode } from "react";
 import { toast } from "sonner";
 import { SafeImage, useImageViewer } from "./image-viewer";
+import { markReplyPaths } from "@/lib/reply-paths";
+import { ReplyPathProvider, replyMarkdownComponents, ReplyWebLink, useReplyMentions } from "./reply-links";
 import { useSession } from "./session-context";
 import {
   activeStep,
@@ -518,17 +520,22 @@ function CotBlock({ data, streaming }: { data: CotData; streaming: boolean }) {
 }
 
 function SourcesBlock({ sources }: { sources: Extract<Part, { type: "source-url" }>[] }) {
+  const rows = sources.map((source) => {
+    const url = URL.parse(source.url);
+    const host = url && ["https:", "http:"].includes(url.protocol) ? url.hostname : "";
+    return { ...source, host };
+  });
   return (
     <Sources>
       <SourcesTrigger count={sources.length}>
         <div className="flex items-center gap-2 text-muted-foreground hover:text-foreground">
           <div className="flex -space-x-1">
-            {sources.slice(0, 4).map((s) => (
+            {rows.slice(0, 4).map((s) => s.host && (
               <img
                 alt=""
                 className="size-4 rounded-full bg-background ring-1 ring-border"
                 key={s.sourceId}
-                src={`https://www.google.com/s2/favicons?domain=${new URL(s.url).hostname}&sz=32`}
+                src={`https://www.google.com/s2/favicons?domain=${s.host}&sz=32`}
               />
             ))}
           </div>
@@ -537,8 +544,8 @@ function SourcesBlock({ sources }: { sources: Extract<Part, { type: "source-url"
         </div>
       </SourcesTrigger>
       <SourcesContent className="w-full">
-        {sources.map((s, i) => (
-          <a
+        {rows.map((s, i) => (
+          <ReplyWebLink
             className="flex items-center gap-2 rounded-lg border bg-background px-2.5 py-1.5 text-foreground hover:bg-muted"
             href={s.url}
             key={s.sourceId}
@@ -546,10 +553,10 @@ function SourcesBlock({ sources }: { sources: Extract<Part, { type: "source-url"
             target="_blank"
           >
             <span className="font-mono text-[10px] text-muted-foreground">{i + 1}</span>
-            <img alt="" className="size-3.5" src={`https://www.google.com/s2/favicons?domain=${new URL(s.url).hostname}&sz=32`} />
+            {s.host && <img alt="" className="size-3.5" src={`https://www.google.com/s2/favicons?domain=${s.host}&sz=32`} />}
             <span className="truncate">{s.title ?? s.url}</span>
-            <span className="ml-auto shrink-0 text-muted-foreground">{new URL(s.url).hostname.replace("www.", "")}</span>
-          </a>
+            <span className="ml-auto shrink-0 text-muted-foreground">{s.host.replace("www.", "")}</span>
+          </ReplyWebLink>
         ))}
       </SourcesContent>
     </Sources>
@@ -1163,12 +1170,15 @@ const linkCitations = (text: string, sources: Extract<Part, { type: "source-url"
       });
 
 /** The reply's text as it streams, at a steady pace (paced-text). */
-function PacedResponse({ text, live, immediate, sources }: { text: string; live: boolean; immediate: boolean; sources: Extract<Part, { type: "source-url" }>[] }) {
+function PacedResponse({ text, live, immediate, sources, mentions }: { mentions: ReturnType<typeof useReplyMentions>[number]; text: string; live: boolean; immediate: boolean; sources: Extract<Part, { type: "source-url" }>[] }) {
+  const prefix = `#reply-file-${useId().replace(/[^a-z0-9]/gi, "")}-`;
   const { shown, isAnimating, fade } = usePacedText(text, live, { immediate });
   return (
-    <MessageResponse animated={fade && streamdownTextFade} className="py-2" isAnimating={isAnimating}>
-      {linkCitations(shown, sources)}
-    </MessageResponse>
+    <ReplyPathProvider value={{ mentions, prefix }}>
+      <MessageResponse components={replyMarkdownComponents} linkSafety={{ enabled: false }} animated={fade && streamdownTextFade} className="py-2" isAnimating={isAnimating}>
+        {linkCitations(markReplyPaths(shown, mentions, prefix), sources)}
+      </MessageResponse>
+    </ReplyPathProvider>
   );
 }
 
@@ -1178,6 +1188,7 @@ function PacedThought({ text, live, immediate, className, initiallyCaughtUp }: {
 }
 
 export function MessageParts({ message, streaming }: { message: AppUIMessage; streaming: boolean }) {
+  const mentions = useReplyMentions(message, streaming);
   const parts = message.parts;
   const sources = parts.filter((p): p is Extract<Part, { type: "source-url" }> => p.type === "source-url");
   const firstSource = parts.findIndex((p) => p.type === "source-url");
@@ -1254,6 +1265,7 @@ export function MessageParts({ message, streaming }: { message: AppUIMessage; st
           case "text":
             return (
               <PacedResponse
+                mentions={mentions[i]}
                 immediate={immediate}
                 key={key}
                 live={streaming && (part.state === "streaming" || (part.state === undefined && i === lastIndex))}

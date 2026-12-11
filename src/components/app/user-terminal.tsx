@@ -96,7 +96,7 @@ function openWebLink(_event: MouseEvent, uri: string) {
   link.click();
 }
 
-function revealPath(cwd: string, file: string) {
+function revealPath(id: string, cwd: string, file: string) {
   const windows = window.endurance?.platform === "win32";
   const base = windows ? cwd.replaceAll("\\", "/") : cwd;
   const path = windows ? file.replaceAll("\\", "/") : file;
@@ -117,10 +117,10 @@ function revealPath(cwd: string, file: string) {
       ? `${cwd}/${target.slice(prefix.length)}`
       : target.replaceAll("/", "\\");
   }
-  void window.enduranceWorkspace?.revealFolder(target).catch((error: Error) => toast.error(ipcMessage(error)));
+  void terminalApi()?.reveal(id, target).catch((error: Error) => toast.error(ipcMessage(error)));
 }
 
-function fileLinks(term: Xterm, cwd: string, y: number): ILink[] {
+function fileLinks(id: string, term: Xterm, cwd: string, y: number): ILink[] {
   const buffer = term.buffer.active;
   let first = y - 1;
   // Skip exceptionally long unbroken output so hovering a minified file stays cheap.
@@ -165,7 +165,7 @@ function fileLinks(term: Xterm, cwd: string, y: number): ILink[] {
       text: match[0],
       range: { start, end: { x: end.x + end.width - 1, y: end.y } },
       activate: (event) => {
-        if (window.endurance?.platform === "darwin" ? event.metaKey : event.ctrlKey) revealPath(cwd, file);
+        if (window.endurance?.platform === "darwin" ? event.metaKey : event.ctrlKey) revealPath(id, cwd, file);
       },
     });
   }
@@ -198,7 +198,7 @@ function TerminalScreen({ id, cwd, screen: screenRef }: { id: string; cwd: strin
     term.loadAddon(fit);
     term.loadAddon(search.current);
     term.loadAddon(new WebLinksAddon(openWebLink));
-    term.registerLinkProvider({ provideLinks: (y, callback) => callback(fileLinks(term, cwd, y)) });
+    term.registerLinkProvider({ provideLinks: (y, callback) => callback(fileLinks(id, term, cwd, y)) });
     const mac = window.endurance?.platform === "darwin";
     term.attachCustomKeyEventHandler((event) => {
       const key = event.key.toLowerCase();

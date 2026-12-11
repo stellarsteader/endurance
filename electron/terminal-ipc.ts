@@ -5,7 +5,7 @@
  * the window that opened the terminal. Whether a project's terminals run with full access is kept here and only
  * turned on after the person confirms in a dialog. Windows has no sandbox, so it is always on there.
  */
-import { app, BrowserWindow, dialog, ipcMain, utilityProcess } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, shell, utilityProcess } from "electron";
 import type { IpcMainEvent, IpcMainInvokeEvent, UtilityProcess, WebContents } from "electron";
 import { rmSync } from "node:fs";
 import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
@@ -339,6 +339,14 @@ export function registerTerminalIPC(trusted: Trusted) {
   ipcMain.handle("terminal:open", (event, projectId: unknown, options: unknown) => {
     trusted(event);
     return openTerminal(event, projectId, options);
+  });
+  ipcMain.handle("terminal:reveal", async (event, id: string, target: string) => {
+    trusted(event);
+    const terminal = owned(event, id);
+    const policy = terminal && await projectPolicy(terminal.info.projectId);
+    const file = policy && (await Workspace.forReplyLinks(policy).replyPaths([target])).get(target);
+    if (!file) throw new Error("This file is unavailable.");
+    shell.showItemInFolder(file.path);
   });
   ipcMain.handle("terminal:attach", (event, id: unknown) => {
     trusted(event);

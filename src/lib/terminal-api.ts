@@ -54,6 +54,7 @@ export interface TerminalAPI {
   /** Starts the person's login shell in the project's first Read & write folder (else its first readable one). */
   open(projectId: string, options: { network: boolean; cols: number; rows: number }): Promise<TerminalInfo>;
   /** Starts delivering output to this window, after the kept output. */
+  reveal(id: string, path: string): Promise<void>;
   attach(id: string): Promise<TerminalAttach>;
   detach(id: string): void;
   write(id: string, data: string): void;

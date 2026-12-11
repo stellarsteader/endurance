@@ -18,6 +18,7 @@ export interface WorkspacePolicy {
   rules: AccessRule[];
 }
 
+export const MAX_WORKSPACE_PATH = 4096;
 export const EMPTY_POLICY: WorkspacePolicy = { folders: [], rules: [] };
 export const ACCESS_LEVELS: Access[] = ["write", "read", "none"];
 export const ACCESS_LABEL: Record<Access, string> = { write: "Read & write", read: "Read only", none: "No access" };
@@ -29,8 +30,14 @@ const rank: Record<Access, number> = { write: 0, read: 1, none: 2 };
 const stricter = (a: Access, b: Access) => (rank[a] >= rank[b] ? a : b);
 export const isAccess = (value: unknown): value is Access => value === "write" || value === "read" || value === "none";
 
-export const within = (root: string, target: string) =>
-  target === root || target.startsWith(root.endsWith("/") ? root : `${root}/`);
+const windowsPath = (value: string) => /^(?:[a-z]:[\\/]|\\\\)/i.test(value);
+const portablePath = (value: string) => windowsPath(value) ? value.replaceAll("\\", "/") : value;
+
+export const within = (root: string, target: string) => {
+  const base = windowsPath(root) ? portablePath(root).toLowerCase() : root;
+  const file = windowsPath(root) ? portablePath(target).toLowerCase() : target;
+  return file === base || file.startsWith(base.endsWith("/") ? base : `${base}/`);
+};
 
 const matching = (policy: WorkspacePolicy, target: string) => [
   ...policy.folders.filter((folder) => within(folder.path, target)),
@@ -44,8 +51,14 @@ export function rootOf(policy: WorkspacePolicy, target: string) {
 }
 
 /** Effective access: the strictest rule on the path or any ancestor. Paths outside every folder have no access. */
-export function accessFor(policy: WorkspacePolicy, target: string): Access {
+export function accessFor(policy: WorkspacePolicy, target: string, insensitiveRestrictions = false): Access {
   const matched = matching(policy, target);
+  if (insensitiveRestrictions) {
+    const folded = target.normalize().toLowerCase();
+    for (const rule of [...policy.folders, ...policy.rules]) {
+      if (rule.access !== "write" && within(rule.path.normalize().toLowerCase(), folded)) matched.push(rule);
+    }
+  }
   if (!rootOf(policy, target)) return "none";
   return matched.reduce<Access>((level, rule) => stricter(level, rule.access), "write");
 }
@@ -104,7 +117,7 @@ export function removeFolder(policy: WorkspacePolicy, path: string): WorkspacePo
   };
 }
 
-export const folderName = (path: string) => path.split("/").filter(Boolean).at(-1) ?? path;
+export const folderName = (path: string) => portablePath(path).split("/").filter(Boolean).at(-1) ?? path;
 
 /** Stable short names for each folder, used as the first path segment shown to models and people. */
 export function folderLabels(policy: WorkspacePolicy) {
@@ -124,7 +137,7 @@ export function displayPath(policy: WorkspacePolicy, absolute: string) {
   const root = rootOf(policy, absolute);
   if (!root) return absolute;
   const label = folderLabels(policy).get(root.path) ?? folderName(root.path);
-  const rest = absolute.slice(root.path.length).replace(/^\/+/, "");
+  const rest = portablePath(absolute).slice(root.path.length).replace(/^\/+/, "");
   return rest ? `${label}/${rest}` : label;
 }
 
@@ -136,13 +149,13 @@ export function sanitizePolicy(value: unknown): WorkspacePolicy {
         (item): item is AccessRule =>
           Boolean(item) &&
           typeof item.path === "string" &&
-          item.path.startsWith("/") &&
-          item.path.length <= 4096 &&
+          (item.path.startsWith("/") || windowsPath(item.path)) &&
+          item.path.length <= MAX_WORKSPACE_PATH &&
           !item.path.includes("\0") &&
           isAccess(item.access)
       )
       .slice(0, max)
-      .map((item) => ({ path: item.path.replace(/\/+$/, "") || "/", access: item.access }));
+      .map((item) => ({ path: windowsPath(item.path) ? item.path : item.path.replace(/\/+$/, "") || "/", access: item.access }));
   const folders = entries(input.folders, 100);
   return {
     folders,

@@ -44,6 +44,18 @@ export interface StoredProject {
   /** What runs without asking in every chat of the project (lib/permissions); removed in Project settings. */
   alwaysAllowed?: AllowRule[];
 }
+export interface ReplyChat { id: string; projectId: string }
+export interface ReplyFile {
+  path: string;
+  relative: string;
+  directory: boolean;
+  size: number;
+}
+export interface ReplyAttachment {
+  name: string;
+  type: string;
+  bytes: Uint8Array<ArrayBuffer>;
+}
 export interface WorkspaceAPI {
   pickFolders(multiple: boolean): Promise<PickedFolder[]>;
   listFolder(root: string, directory: string): Promise<{ entries: FolderEntry[]; more: boolean }>;
@@ -54,7 +66,12 @@ export interface WorkspaceAPI {
   /** Saves and returns the stored project; rejects folders not chosen with Add folder. */
   saveProject(project: StoredProject): Promise<StoredProject>;
   removeProject(projectId: string): Promise<void>;
-  revealFolder(path: string): Promise<void>;
+  moveTemporaryChat(chatId: string, projectId?: string): void;
+  revealProjectFolder(projectId: string): Promise<void>;
+  resolveReplyFiles(chat: ReplyChat, paths: string[]): Promise<[string, ReplyFile][]>;
+  revealReplyFile(chat: ReplyChat, path: string): Promise<void>;
+  fileLinkMenu(chat: ReplyChat, path: string): Promise<ReplyAttachment | undefined>;
+  webLinkMenu(url: string): Promise<"browser" | undefined>;
   skills(): Promise<SkillFolder[]>;
   addSkillFolder(): Promise<SkillFolder[]>;
   removeSkillFolder(path: string): Promise<SkillFolder[]>;

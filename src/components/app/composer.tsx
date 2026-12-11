@@ -39,7 +39,7 @@ import { draftFor, dropDraft } from "@/lib/drafts";
 import { encodeQuestionAnswers, hasQuestionAnswer, QUESTION_ANSWER_LENGTH, questionPanelId, questionSet, type Question, type QuestionAnswer } from "@/lib/questions";
 import { pendingApprovalOf } from "@/lib/approval-checkpoint";
 import { ipcMessage } from "@/lib/desktop";
-import { attachableImage, attachmentUrl, claimedImageFormat, documentFormat, MAC_IMAGE_FORMATS } from "@/lib/attachments";
+import { chatAttachmentLimit, MAX_DOCUMENT, attachmentUrl, claimedImageFormat, documentFormat, MAC_IMAGE_FORMATS } from "@/lib/attachments";
 import { ImageError, prepareImage } from "@/lib/prepare-image";
 import { declineApprovals, waitingQuestion } from "@/lib/interrupted";
 import { NOT_BROWSING, recall, sentPrompts, type Recall } from "@/lib/prompt-recall";
@@ -513,9 +513,9 @@ function ComposerInput(props: PromptInputProps) {
         globalDrop
         // Only images that can be made ready (HEIC and TIFF on macOS only) and the documents the chat worker reads can be
         // sent; anything else is refused here, by name.
-        acceptFile={(file) => attachableImage(file.type, file.name, window.endurance?.platform) || Boolean(documentFormat(file.type, file.name))}
+        acceptFile={(file) => Boolean(chatAttachmentLimit(file.type, file.name, window.endurance?.platform))}
         keepBlob={(file) => Boolean(documentFormat(file.mediaType, file.filename))}
-        maxFileSize={200 * 1024 * 1024}
+        maxFileSize={MAX_DOCUMENT}
         multiple
         onError={(err) => toast.error(err.message, err.code === "accept" ? { description: "Attach images, or PDF, Word, Excel, CSV or text files." } : undefined)}
         {...props}

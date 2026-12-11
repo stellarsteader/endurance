@@ -9,6 +9,7 @@ export function installTerminalBridge() {
     useSandbox: (projectId) => ipcRenderer.invoke("terminal:use-sandbox", projectId),
     list: (projectId) => ipcRenderer.invoke("terminal:list", projectId),
     open: (projectId, options) => ipcRenderer.invoke("terminal:open", projectId, options),
+    reveal: (id, path) => ipcRenderer.invoke("terminal:reveal", id, path),
     attach: (id) => ipcRenderer.invoke("terminal:attach", id),
     detach: (id) => ipcRenderer.send("terminal:detach", id),
     write: (id, data) => ipcRenderer.send("terminal:write", id, data),

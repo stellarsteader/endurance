@@ -41,6 +41,7 @@ import { nanoid } from "nanoid";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { toast } from "sonner";
+import { ReplyLinkScope } from "./reply-links";
 import { Composer } from "./composer";
 import { SessionContext, type QueuedMessage, type SessionValue } from "./session-context";
 import { ChatTitleBar, WindowControls, WorkspaceToggle } from "./title-bar";
@@ -616,7 +617,7 @@ function SessionProviders({ value, runtime, children }: ReturnType<typeof useSes
     <AssistantRuntimeProvider runtime={runtime}>
       <SessionContext.Provider value={value}>
         {/* A side chat is temporary, so only a chat in the list keeps a draft. */}
-        <PromptInputProvider draftKey={value.isSide ? undefined : value.thread.id}>{children}</PromptInputProvider>
+        <PromptInputProvider draftKey={value.isSide ? undefined : value.thread.id}><ReplyLinkScope>{children}</ReplyLinkScope></PromptInputProvider>
       </SessionContext.Provider>
     </AssistantRuntimeProvider>
   );
@@ -845,7 +846,8 @@ export function ChatSession({ thread, active }: { thread: Thread; active: boolea
       setFocus(target);
       setRightView("workspace");
       setWorkspaceOpen(true);
-      if (target) {
+      if (tab === "browser" && target) setBrowserChatId(target);
+      else if (target) {
         setTimeout(() => document.getElementById(`agent-${target}`)?.scrollIntoView({ behavior: "smooth", block: "nearest" }), 60);
       }
     },

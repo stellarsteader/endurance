@@ -94,5 +94,19 @@ export function documentFormat(mediaType: string, filename?: string): DocumentFo
   return BY_TYPE[mediaType] ?? BY_EXTENSION[ext] ?? (mediaType.startsWith("text/") || mediaType === "application/json" || TEXT_EXTENSIONS.has(ext) ? "text" : undefined);
 }
 
+export function chatAttachmentLimit(type: string, name: string, platform?: string) {
+  if (attachableImage(type, name, platform)) return MAX_IMAGE;
+  if (documentFormat(type, name)) return MAX_DOCUMENT;
+}
+
+export function attachmentMediaType(name: string) {
+  const image = claimedImageFormat("", name);
+  if (image) return Object.keys(IMAGE_TYPES).find((type) => IMAGE_TYPES[type] === image);
+  const doc = documentFormat("", name);
+  if (doc === "text") return "text/plain";
+  if (extension(name) === "tsv") return "text/tab-separated-values";
+  return Object.keys(BY_TYPE).find((type) => BY_TYPE[type] === doc);
+}
+
 /** Formats the file dialog offers besides images. */
 export const DOCUMENT_ACCEPT = ".pdf,.docx,.xlsx,.csv,.tsv,.md,.txt,.json,text/*";
