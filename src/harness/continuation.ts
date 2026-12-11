@@ -61,6 +61,8 @@ export interface ContinueOptions {
   answer: string;
   signal: AbortSignal;
   onText: (delta: string) => void;
+  onAssistantOutput?: () => void;
+  onResponse?: () => void;
   onUsage?: (usage: FinishUsage, call?: CallInfo) => void;
   /** Frees room for an answer of this many tokens: the conversation to send now, or undefined to keep it. */
   makeRoom: (answerTokens: number, plan: Awaited<ReturnType<typeof measure>>) => Promise<Message[] | undefined>;
@@ -131,6 +133,8 @@ export async function continueAnswer(options: ContinueOptions): Promise<Continue
       signal,
       caps: output.caps,
       maxTokens: output.maxTokens,
+      onAssistantOutput: options.onAssistantOutput,
+      onResponse: options.onResponse,
       onUsage: (reported, call) => {
         const { usage, trusted } = wholePrompt(reported, measured.estimated);
         if (trusted) learnRatio(body, measured.estimated, usage?.inputTokens);

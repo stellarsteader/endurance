@@ -6,6 +6,7 @@ import { createContext, useContext } from "react";
 import type { Thread, WorkspaceTab } from "@/lib/store";
 import type { AppUIMessage, Approval, ChatChoice, ChatSettings, Effort } from "@/lib/types";
 import type { ModelInfo } from "@/lib/models";
+import type { todoState } from "@/lib/todos";
 
 export interface QueuedMessage {
   id: string;
@@ -20,6 +21,7 @@ export interface SessionValue {
   chat: UseChatHelpers<AppUIMessage>;
   busy: boolean;
   pendingApproval: boolean;
+  todos: ReturnType<typeof todoState>;
   queue: QueuedMessage[];
   enqueue: (message: Omit<QueuedMessage, "id">, front?: boolean) => void;
   removeQueued: (id: string) => void;

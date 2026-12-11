@@ -6,10 +6,10 @@ import type {
   ShellOutput,
   SubagentData,
   TestRunOutput,
-  TodosData,
   Usage,
 } from "./types";
 import { combineChanges, type FileChanges } from "./combined-diff";
+import { approvedPlan, todoState, type TodoList } from "./todos";
 
 /**
  * A subagent as its reply leaves it: one still saved as running or queued in a reply that is no longer live stopped
@@ -30,7 +30,7 @@ export const toolNameOf = (part: ToolPartLike) =>
 
 export interface WorkspaceData {
   subagents: SubagentData[];
-  todos?: TodosData;
+  todos?: TodoList;
   plan?: PlanData;
   commit?: CommitData;
   /** Each file the agent changed, all its changes in this chat as one diff. */
@@ -42,11 +42,11 @@ export interface WorkspaceData {
 }
 
 /** `live`: the chat's last reply is still streaming, so its subagents may still be at work (settleSubagent). */
-export function deriveWorkspace(messages: AppUIMessage[], live = false): WorkspaceData {
+export function deriveWorkspace(messages: AppUIMessage[], live = false, todos = todoState(messages)): WorkspaceData {
   const subagents = new Map<string, SubagentData>();
   const edits = new Map<string, EditFileOutput[]>();
   const shell: WorkspaceData["shell"] = [];
-  const data: WorkspaceData = { subagents: [], edits: [], shell };
+  const data: WorkspaceData = { subagents: [], edits: [], shell, todos: todos.active };
 
   messages.forEach((message, index) => {
     const current = live && index === messages.length - 1;
@@ -59,12 +59,6 @@ export function deriveWorkspace(messages: AppUIMessage[], live = false): Workspa
         case "data-subagent":
           subagents.set(part.data.id, settleSubagent(part.data, current));
           break;
-        case "data-todos":
-          data.todos = part.data;
-          break;
-        case "data-plan":
-          data.plan = part.data;
-          break;
         case "data-commit":
           data.commit = part.data;
           break;
@@ -72,7 +66,7 @@ export function deriveWorkspace(messages: AppUIMessage[], live = false): Workspa
           if (!isToolPart(part)) break;
           {
             const name = toolNameOf(part);
-            if (name === "plan_approval") {
+            if (approvedPlan(part)) {
               const plan = part.input as { title?: string; summary?: string; steps?: { title: string; detail: string }[] } | undefined;
               data.plan = { title: plan?.title ?? "Plan", description: plan?.summary ?? "", steps: plan?.steps ?? [], streaming: false };
             }

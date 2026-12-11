@@ -180,6 +180,24 @@ export interface TodoItem {
 
 export interface TodosData {
   items: TodoItem[];
+  listId?: string;
+  nextId?: number;
+  planId?: string;
+  revision?: number;
+  messagesSinceRelevance?: number;
+}
+
+export interface TodoActivity {
+  listId: string;
+  revision: number;
+  messagesSinceChange: number;
+  messagesSinceRelevance: number;
+}
+
+export type TodoCloseReason = "finished" | "abandoned" | "cleared" | "stale" | "dismissed";
+export interface TodoClosure {
+  listId: string;
+  reason: TodoCloseReason;
 }
 
 export interface PlanData {
@@ -220,6 +238,9 @@ export type DataTypes = {
   compaction: CompactionData;
   subagent: SubagentData;
   todos: TodosData;
+  "todos-activity": TodoActivity;
+  "todos-closed": TodoClosure;
+  "todos-noticed": { listIds: string[] };
   plan: PlanData;
   commit: CommitData;
   suggestions: { items: string[] };

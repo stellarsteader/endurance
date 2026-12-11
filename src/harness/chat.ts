@@ -30,7 +30,9 @@ import type { ThinkingSwitchChoice } from "../lib/thinking-switch";
 import type { SamplingSets } from "../lib/sampling";
 import type { CompactionSettings, ModelCompactionPreferences } from "../lib/compaction-settings";
 import { runtimeName, type RuntimeConnection, type RuntimeId, type ServerLocation } from "../lib/models";
-import { noteChars, replyNote } from "./earlier";
+import { addTodoNote, noteChars, replyNote, todoDismissalNote } from "./earlier";
+import { formatTodos, todoState } from "../lib/todos";
+import { recordTodoActivity } from "./todo-activity";
 import { APP_NOTE_GUIDE, appNote, builtPart, isBuilt, quoteTags } from "./app-note";
 import { FILE_CONTENT_NOTE, fromFile } from "./untrusted";
 
@@ -354,11 +356,13 @@ export function plainConversation(body: ChatRequest, history: ReturnType<typeof 
     ...(history.summary ? [summaryMessage(history.summary)] : []),
     ...toMessages(history.rest, { vision: body.visionSupported, window: body.contextWindow }),
   ];
+  const { active, dismissals } = todoState(body.messages);
+  addTodoNote(messages, [active ? quoteTags(formatTodos(active)) : "", todoDismissalNote(dismissals)].filter(Boolean).join("\n"));
   carryCounts(messages, body.messages);
   return messages;
 }
 
-export async function chatResponse(request: Request) {
+export async function chatResponse(request: Request, dismissedTodos?: string[]) {
   const raw = await request.json() as ChatRequest;
   validate(raw);
   // Converting first reports unsupported history (old demo tool results, images for a text-only model) before streaming.
@@ -366,7 +370,7 @@ export async function chatResponse(request: Request) {
   // Attached documents and text too long to send whole are read by the agent, which can read them in pieces.
   if (hasAttachments(raw.messages) || hasLarge(raw.messages, (await measure(raw, "", [], false)).budget)) {
     const { agentResponse } = await import("./agent");
-    return agentResponse(new Request(request.url, { method: "POST", body: JSON.stringify(raw), signal: request.signal }));
+    return agentResponse(new Request(request.url, { method: "POST", body: JSON.stringify(raw), signal: request.signal }), dismissedTodos);
   }
   const started = Date.now();
   let finishReason: FinishReason = "stop";
@@ -399,6 +403,7 @@ export async function chatResponse(request: Request) {
       // What the request sent, for the context meter's parts (./breakdown).
       let sent: { messages: Message[]; summary?: Message } = { messages: [] };
       let window = body.contextWindow;
+      const { active: todos, dismissals } = todoState(body.messages);
       const send = async (sendWindow: number | undefined) => {
         const fitted = { ...body, contextWindow: sendWindow };
         const thinks = Boolean(body.reasoningSupported) && !thinkingOff(body);
@@ -418,6 +423,7 @@ export async function chatResponse(request: Request) {
         sent = { messages, summary: history.summary ? messages[0] : undefined };
         return streamReply({
           body: fitted, system, messages, writer, signal: request.signal,
+          onAssistantOutput: () => recordTodoActivity(writer, todos, "output"),
           onUsage: (usage, call) => { if (usage) reported.push({ usage, call }); },
           rejectToolCalls: "Tool execution has not been connected to the local harness yet.",
           makeRoom: async (answer, fit) => {
@@ -466,6 +472,7 @@ export async function chatResponse(request: Request) {
       const usage = joined && compaction.reserve !== undefined ? { ...joined, reserve: compaction.reserve } : joined;
       const breakdown = breakdownOf({ system: [identity(body), plainChatNote(body), APP_NOTE_GUIDE, imageNote(body), hasFileText(body.messages) ? FILE_CONTENT_NOTE : "", todayNote()].filter(Boolean).join("\n\n"), instructions: instructions.text, skills }, 0, sent.messages, sent.messages.length, sent.summary);
       if (usage?.output) breakdown.reply = usage.output;
+      if (dismissals.length && !request.signal.aborted) writer.write({ type: "data-todos-noticed", data: { listIds: dismissals } });
       writer.write({ type: "finish", finishReason, messageMetadata: { model: body.model, durationMs: Date.now() - started, usage, breakdown, compaction } });
     }),
   });

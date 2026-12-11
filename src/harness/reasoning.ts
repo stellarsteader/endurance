@@ -51,6 +51,8 @@ interface Call {
   /** Output allowed for this call; by default what the budget leaves (budget.outputCap). */
   caps?: Caps;
   onReasoning?: (delta: string) => void;
+  onAssistantOutput?: () => void;
+  onResponse?: () => void;
   /** Called when the harness stops the call because it looped or ran past its cap. */
   onStopped?: (stopped: Stopped) => void;
   addUsage: (usage: unknown, call?: CallInfo) => void;
@@ -96,6 +98,8 @@ async function guardedCall(call: Call) {
     signal: call.signal,
     caps: call.caps ?? output.caps,
     maxTokens: output.maxTokens,
+    onAssistantOutput: call.onAssistantOutput,
+    onResponse: call.onResponse,
     onUsage: (reported, info) => {
       const { usage, trusted } = wholePrompt(reported, estimated);
       if (trusted) learnRatio(call.body, estimated, usage?.inputTokens);
@@ -121,7 +125,7 @@ const SEPARATE_PROMPT = (schema: object) =>
  * it is unusable, which counts against the way used and moves on to the next one.
  */
 export async function thinkingCall<T>(
-  call: Omit<Call, "think"> & { schema: object; parse: (text: string) => T | undefined }
+  call: Omit<Call, "think"> & { schema: object; parse: (text: string) => T | undefined; prepareMessages?: () => Message[] }
 ): Promise<{ value: T | undefined; mode: ThinkMode; thought: string }> {
   const modes = thinkModes(call.body);
   let skip = false;
@@ -130,11 +134,12 @@ export async function thinkingCall<T>(
     // Thinking that looped or ran too long is not tried again for this call; the model, not the way, is the problem.
     if (skip && !last) continue;
     try {
+      const messages = call.prepareMessages?.() ?? call.messages;
       const result = await streamCall({
         ...call,
         think: mode !== "off",
         schema: mode === "separate" ? undefined : call.schema,
-        messages: mode === "separate" ? [...call.messages, Message.user(SEPARATE_PROMPT(call.schema))] : call.messages,
+        messages: mode === "separate" ? [...messages, Message.user(SEPARATE_PROMPT(call.schema))] : messages,
       });
       const value = call.parse(result.text);
       // A model that reports thinking but sent none here likely had it dropped by the schema: still use the

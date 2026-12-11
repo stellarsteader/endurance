@@ -14,8 +14,10 @@ import {
   TerminalTitle,
 } from "@/components/ai-elements/terminal";
 import { ScrollArea } from "@/components/ui/scroll-area";
+import { Button } from "@/components/ui/button";
 import { TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { deriveWorkspace, type WorkspaceData } from "@/lib/derive";
+import { dismissTodos } from "@/lib/todos";
 import type { WorkspaceTab } from "@/lib/store";
 import { cn } from "@/lib/utils";
 import {
@@ -63,6 +65,7 @@ function AgentsTab({ ws }: { ws: WorkspaceData }) {
 }
 
 function TasksTab({ ws }: { ws: WorkspaceData }) {
+  const { chat, busy, thread } = useSession();
   if (!ws.todos && !ws.plan) {
     return (
       <Empty
@@ -72,16 +75,23 @@ function TasksTab({ ws }: { ws: WorkspaceData }) {
       />
     );
   }
-  const done = ws.todos?.items.filter((t) => t.status === "completed").length ?? 0;
+  const todos = ws.todos;
+  const done = todos?.items.filter((t) => t.status === "completed").length ?? 0;
   return (
     <div className="px-4 py-4">
-      {ws.todos && (
+      {todos && (
         <div>
-          <div className="px-2 pb-2 text-[13px] leading-[1.4] text-muted-foreground">
-            To-dos · {done} of {ws.todos.items.length}
+          <div className="flex items-center justify-between gap-2 px-2 pb-2 text-[13px] leading-[1.4] text-muted-foreground">
+            <span>{done} of {todos.items.length} to-dos done</span>
+            <Button className="h-6 px-2 text-xs" onClick={() => {
+              chat.setMessages((messages) => dismissTodos(messages, todos.listId));
+              if (busy) window.endurance?.dismissTodos(thread.id, todos.listId);
+            }} type="button" variant="ghost">
+              Close list
+            </Button>
           </div>
           <ul>
-            {ws.todos.items.map((t) => (
+            {todos.items.map((t) => (
               <li className="flex h-7 items-center gap-2 px-2 text-[13px] leading-[1.4]" key={t.id}>
                 {t.status === "completed" ? (
                   <CheckCircle2Icon className="size-[15px] text-emerald-500" />
@@ -202,6 +212,7 @@ function ChangesTab({ ws }: { ws: WorkspaceData }) {
 
 /** The Terminal tab's view, kept while the tab is switched away from. */
 let terminalView: "agent" | "shell" = "agent";
+const rememberTerminalView = (view: typeof terminalView) => { terminalView = view; };
 
 /** The agent's commands (Agent) beside the person's own shell (Shell, user-terminal). */
 function TerminalTab({ ws }: { ws: WorkspaceData }) {
@@ -209,7 +220,7 @@ function TerminalTab({ ws }: { ws: WorkspaceData }) {
   if (!terminalApi()) return <AgentLog ws={ws} />;
   const running = ws.shell.some((e) => e.running);
   const show = (next: typeof view) => {
-    terminalView = next;
+    rememberTerminalView(next);
     setView(next);
   };
   return (
@@ -281,8 +292,8 @@ const TABS: { id: WorkspaceTab; label: string; icon: typeof BotIcon }[] = [
 ];
 
 export function WorkspaceTabList() {
-  const { chat, busy } = useSession();
-  const ws = useMemo(() => deriveWorkspace(chat.messages, busy), [chat.messages, busy]);
+  const { chat, busy, todos } = useSession();
+  const ws = useMemo(() => deriveWorkspace(chat.messages, busy, todos), [chat.messages, busy, todos]);
   const badge: Partial<Record<WorkspaceTab, ReactNode>> = {
     agents: ws.subagents.some((a) => a.status === "running") ? (
       <span className="size-1.5 animate-pulse rounded-full bg-sky-500" />
@@ -307,8 +318,8 @@ export function WorkspaceTabList() {
 }
 
 export function WorkspacePanel({ browserChatId }: { browserChatId: string }) {
-  const { agentId, chat, busy } = useSession();
-  const ws = useMemo(() => deriveWorkspace(chat.messages, busy), [chat.messages, busy]);
+  const { agentId, chat, busy, todos } = useSession();
+  const ws = useMemo(() => deriveWorkspace(chat.messages, busy, todos), [chat.messages, busy, todos]);
 
   return (
     <div className="h-full bg-muted/20">

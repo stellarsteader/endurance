@@ -17,6 +17,7 @@ import { contentHash } from "./file-copies";
 import { fromFile, fromWeb } from "./untrusted";
 import { sandboxed, shellName } from "./shell";
 import { documentFormat, MAX_DOCUMENT } from "../lib/attachments";
+import { LEAST_TODOS, MOST_TODOS, TODO_STATES } from "../lib/todos";
 import type { AppUIMessage, CotKind } from "../lib/types";
 
 export type ToolName = BrowserTool | "list_files" | "search_files" | "read_files" | "edit" | "write" | "delete" | "run_shell" | "web_search" | "web_fetch" | "read_document" | "search_document" | "update_todos" | "propose_plan" | "ask_user" | "use_skill" | "delegate_task";
@@ -27,11 +28,7 @@ export const MAX_SUBAGENTS = 3;
 /** Questions one request may ask the user; past that the agent goes on with its best judgment. */
 export const MAX_QUESTIONS = 2;
 const MOST_OPTIONS = 4;
-/** A to-do list is for work with at least this many separate changes; fewer are just done. */
-export const LEAST_TODOS = 3;
-const MOST_TODOS = 20;
-const TODO_STATES = ["pending", "in_progress", "completed"] as const;
-
+const MAX_PLAN_STEPS = 12;
 const text = (description: string) => ({ type: "string", description });
 const object = (properties: Record<string, object>, required: string[]) => ({ type: "object", properties, required });
 const PATH = "Path as listed, starting with the folder name.";
@@ -111,17 +108,22 @@ const SPECS: Record<ToolName, { description: string; parameters: object }> = {
     parameters: object({ query: text("The exact text to find, or a few words the pieces would contain."), document: text("Optional document id, such as D1; all of them when left out.") }, ["query"]),
   },
   update_todos: {
-    description: `Keep a to-do list for work with ${LEAST_TODOS} or more separate changes: send the whole list each time, each item pending, in_progress or completed, and mark items as you finish them. Not for a single change or a question.`,
+    description: `Track ${LEAST_TODOS} to ${MOST_TODOS} changes. Send titles and statuses to start. The result shows item IDs. Call with no items to read the list.`,
     parameters: object(
       {
         items: {
           type: "array",
-          minItems: LEAST_TODOS,
-          maxItems: MOST_TODOS,
-          items: object({ title: text("What this step changes, in a few words."), status: { type: "string", enum: [...TODO_STATES] } }, ["title", "status"]),
+          description: "Items to write. Use [] with merge off to clear.",
+          items: object({
+            id: text("Existing item ID. Omit for a new item."),
+            title: text("Short task title. Required for new items and replacements."),
+            status: { type: "string", enum: [...TODO_STATES], description: "Required unless removing the item." },
+            remove: { type: "boolean", description: "True to remove this ID." },
+          }, []),
         },
+        merge: { type: "boolean", default: false, description: "True to update IDs and append new items. False to replace the list. When keeping IDs, include or remove every existing ID." },
       },
-      ["items"]
+      []
     ),
   },
   propose_plan: {
@@ -131,7 +133,7 @@ const SPECS: Record<ToolName, { description: string; parameters: object }> = {
       {
         title: text("What the plan does, in a few words."),
         summary: text("The approach in one or two sentences."),
-        steps: { type: "array", minItems: 1, maxItems: 12, items: object({ title: text("The step."), detail: text("What it changes and where.") }, ["title"]) },
+        steps: { type: "array", minItems: 1, maxItems: MAX_PLAN_STEPS, items: object({ title: text("The step."), detail: text("What it changes and where.") }, ["title"]) },
       },
       ["title", "steps"]
     ),
@@ -205,7 +207,6 @@ export interface Args {
   skill?: string;
   document?: string;
   piece?: number;
-  todos?: { title?: string; status?: string }[];
   title?: string;
   summary?: string;
   steps?: { title?: string; detail?: string }[];
@@ -261,12 +262,6 @@ export function argsOf(input: unknown): Args {
     skill: string(raw.skill)?.trim(),
     document: string(raw.document)?.trim().toUpperCase(),
     piece: whole(raw.piece),
-    todos: Array.isArray(raw.items)
-      ? raw.items.map((item) => {
-          const entry = item && typeof item === "object" ? (item as Record<string, unknown>) : {};
-          return { title: string(entry.title)?.trim(), status: string(entry.status) };
-        })
-      : undefined,
     title: string(raw.title)?.trim(),
     summary: string(raw.summary)?.trim(),
     steps: Array.isArray(raw.steps)
@@ -309,54 +304,8 @@ export function missing(name: ToolName, args: Args, web = false) {
   if (name === "use_skill" && !args.skill) return "Not run: use_skill needs a skill name from the skills list.";
   if (name === "propose_plan" && !(args.steps ?? []).some((step) => step.title)) return "Not run: a plan needs its steps.";
   if (name === "ask_user" && !args.question) return "Not asked: ask_user needs the question.";
-  if (name === "update_todos" && (args.todos ?? []).filter((item) => item.title).length < LEAST_TODOS)
-    return `Not run: a to-do list is for work with ${LEAST_TODOS} or more separate changes. Do this work directly.`;
   if (name === "delegate_task" && !(args.assignments ?? []).some((item) => item.task?.trim())) return "Not run: delegate_task needs at least one assignment with a task.";
   return undefined;
-}
-
-type TodoArg = { title?: string; status?: string };
-const titleWords = (title: string) => new Set(title.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []);
-const wordShare = (one: string, other: string) => {
-  const mine = titleWords(one);
-  const theirs = titleWords(other);
-  return [...mine].filter((word) => theirs.has(word)).length / Math.max(mine.size, theirs.size, 1);
-};
-const sameStep = (one: string, other: string) => one.trim().toLowerCase() === other.trim().toLowerCase() || wordShare(one, other) >= 0.5;
-
-/**
- * A to-do update shorter than the list kept is taken as the steps it changes, the rest standing as they were.
- * Nemotron e4b on Ollama sent only the step it had just finished; taken as a whole list it was refused for being too
- * short, and no step was marked done until the end. Each step is found by its title, else by most shared words, else
- * it is the step in progress (or the first open one), which a progress report is most likely about. With no step left
- * in progress, the next open one starts, so the reminder can name it.
- */
-export function mergeTodos(current: readonly TodoArg[] | undefined, update: readonly TodoArg[]): TodoArg[] {
-  const named = update.filter((item) => item.title);
-  if (!current?.length || named.length >= current.length) return [...update];
-  // An update naming none of the kept steps is a new list for new work, not progress on the old one.
-  if (!named.some((item) => current.some((other) => sameStep(other.title ?? "", item.title!)))) return [...update];
-  const merged = current.map((item) => ({ ...item }));
-  const open = () => merged.findIndex((item) => item.status === "in_progress");
-  for (const item of named) {
-    const mine = titleWords(item.title!);
-    let best = merged.findIndex((other) => other.title?.trim().toLowerCase() === item.title!.trim().toLowerCase());
-    if (best < 0) {
-      let score = 0.5;
-      merged.forEach((other, index) => {
-        const theirs = titleWords(other.title ?? "");
-        const shared = [...mine].filter((word) => theirs.has(word)).length / Math.max(mine.size, theirs.size, 1);
-        if (shared >= score) [best, score] = [index, shared + Number.EPSILON];
-      });
-    }
-    if (best < 0) best = open() >= 0 ? open() : merged.findIndex((other) => other.status !== "completed");
-    if (best >= 0) merged[best].status = item.status;
-  }
-  if (open() < 0) {
-    const next = merged.find((item) => item.status !== "completed");
-    if (next) next.status = "in_progress";
-  }
-  return merged;
 }
 
 /** How each tool appears in the trace: its kind, and its verb while running, once done, and when it failed. */
@@ -535,7 +484,7 @@ function fitBlocks(blocks: string[], size: number, rest: (left: number) => strin
 export const planOf = (args: Args) => ({
   title: args.title || "Plan",
   summary: args.summary ?? "",
-  steps: (args.steps ?? []).filter((step) => step.title).map((step) => ({ title: step.title!.slice(0, 160), detail: (step.detail ?? "").slice(0, 600) })),
+  steps: (args.steps ?? []).filter((step) => step.title).slice(0, MAX_PLAN_STEPS).map((step) => ({ title: step.title!.slice(0, 160), detail: (step.detail ?? "").slice(0, 600) })),
 });
 
 /** A question as its card shows it: one question and up to MOST_OPTIONS distinct answers, a lone option dropped. */
@@ -620,17 +569,6 @@ export async function runTool(context: ToolContext, name: ToolName, args: Args):
       const where = start > 0 || end < page.text.length ? ` (characters ${start}–${end} of ${page.text.length})` : "";
       const more = end < page.text.length ? `\n… more below. Fetch again with start ${end} to continue.` : "";
       return { text: `${header}${where}\n${fromWeb(page.text.slice(start, end), new URL(page.url).hostname)}${more}`, files: [domain(page.url)] };
-    }
-    if (name === "update_todos") {
-      // One list per reply, replaced in place each time; the result repeats it so the model sees where it is.
-      const items = (args.todos ?? [])
-        .filter((item) => item.title)
-        .slice(0, MOST_TODOS)
-        .map((item, index) => ({ id: `todo-${index + 1}`, title: item.title!.slice(0, 120), status: TODO_STATES.find((state) => state === item.status) ?? "pending" }));
-      writer.write({ type: "data-todos", id: "todos", data: { items } });
-      const done = items.filter((item) => item.status === "completed").length;
-      const marks = { pending: "[ ]", in_progress: "[~]", completed: "[x]" } as const;
-      return { text: `To-do list (${done} of ${items.length} done):\n${items.map((item) => `${marks[item.status]} ${item.title}`).join("\n")}` };
     }
     if (name === "read_document" || name === "search_document") {
       const documents = context.documents ?? [];

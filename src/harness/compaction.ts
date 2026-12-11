@@ -20,6 +20,7 @@ import type { UIMessageStreamWriter } from "ai";
 import { request as makeRequest } from "./vendor/llm/llm";
 import { Message, type ContentPart, type LLMEvent } from "./vendor/llm/schema";
 import type { AppUIMessage, CompactionData } from "../lib/types";
+import { formatTodos, type TodoList } from "../lib/todos";
 import { countedMessageTokens } from "../lib/message-tokens";
 import { applyStored, estimateText, estimateTokens, textOf } from "../lib/token-estimate";
 import { capsFor, guardedStream, type CallInfo } from "./guarded";
@@ -32,7 +33,7 @@ import { compactionPrompt as PROMPT } from "../lib/compaction-instructions";
 import { withBody } from "./output";
 import { tuned } from "./sampling";
 import { thinkingRequest } from "./thinking";
-import { appNote } from "./app-note";
+import { appNote, quoteTags } from "./app-note";
 
 export { applyStored, estimateTokens };
 
@@ -435,7 +436,7 @@ export interface State {
   /** The file's text from its start, at most `chars` characters, and whether more of it was left out. */
   read: (path: string, chars: number) => Promise<{ content: string; truncated: boolean; lines: number } | undefined>;
   plan?: string;
-  todos?: { title: string; status: string }[];
+  todos?: TodoList;
   contextWindow?: number;
   ratio?: number;
 }
@@ -456,7 +457,7 @@ export async function stateNote({ changed, read, plan, todos, contextWindow, rat
   }
   const sections = [
     plan ? `The approved plan:\n${plan}` : "",
-    todos?.length ? `The to-do list:\n${todos.map((todo) => `- [${todo.status === "completed" ? "x" : todo.status === "in_progress" ? "~" : " "}] ${todo.title}`).join("\n")}` : "",
+    todos ? quoteTags(formatTodos(todos)) : "",
     shown.length ? `Recently changed files as they are now:\n\n${shown.join("\n\n")}` : "",
   ].filter(Boolean);
   return sections.length ? `The current state, put back by the app after the summary:\n${sections.join("\n\n")}` : "";

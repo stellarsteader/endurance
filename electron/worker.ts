@@ -2,7 +2,7 @@ import { browserWorker } from "../src/harness/browser";
 import type { BrowserAnswer } from "../src/browser/bridge";
 import { chatResponse, compactChat } from "../src/harness/chat";
 import { titleChat } from "../src/harness/title";
-import { agentResponse, usesAgent } from "../src/harness/agent";
+import { agentResponse, dismissLiveTodos, usesAgent } from "../src/harness/agent";
 import { resumeResponse } from "../src/harness/resume";
 import { setVisibleChats } from "../src/harness/limit";
 import { stopAllShells } from "../src/harness/shell";
@@ -38,7 +38,7 @@ const fileUndo = fileUndoWorker((message) => process.parentPort.postMessage(mess
 
 process.on("SIGTERM", () => { stopAllShells(); process.exit(0); });
 
-process.parentPort.on("message", async ({ data }: { data: { id: string; type: string; body?: string; ids?: string[] } | AttachmentAnswer | BrowserAnswer }) => {
+process.parentPort.on("message", async ({ data }: { data: { id: string; type: string; body?: string; ids?: string[]; dismissedTodos?: string[] } | AttachmentAnswer | BrowserAnswer }) => {
   if (data.type === "browser:answer") { browser.answer(data as BrowserAnswer); return; }
   if (data.type === "attachment") { const answer = data as AttachmentAnswer; asked.get(answer.request)?.(answer); asked.delete(answer.request); return; }
   if (fileUndo.handle(data)) return;
@@ -47,6 +47,7 @@ process.parentPort.on("message", async ({ data }: { data: { id: string; type: st
   // The app is quitting: running commands are detached, so they are ended here before this process goes.
   if (data.type === "shutdown") { stopAllShells(); process.exit(0); }
   if (!("id" in data)) return;
+  if (data.type === "dismiss-todos") { if (data.body) dismissLiveTodos(data.id, data.body); return; }
   if (data.type === "cancel") { active.get(data.id)?.abort(); return; }
   // Voice input: the recording goes to the chosen speech-to-text model (src/harness/transcribe).
   if (data.type === "transcribe" && !active.has(data.id)) {
@@ -89,7 +90,7 @@ process.parentPort.on("message", async ({ data }: { data: { id: string; type: st
       const request = new Request("http://localhost/api/chat", { method: "POST", body: JSON.stringify(body), signal: controller.signal });
       // A chat with no model from a connected runtime is refused by validate(), with what to do.
       // An interrupted text reply goes on in place (src/harness/resume); everything else answers anew.
-      const response = body.resume ? await resumeResponse(request) : usesAgent(body) ? await agentResponse(request) : await chatResponse(request);
+      const response = body.resume ? await resumeResponse(request) : usesAgent(body) ? await agentResponse(request, data.dismissedTodos) : await chatResponse(request, data.dismissedTodos);
       send({ id: data.id, type: "headers", status: response.status, headers: Object.fromEntries(response.headers) });
       const reader = response.body?.getReader();
       const decoder = new TextDecoder();

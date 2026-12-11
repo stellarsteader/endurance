@@ -20,6 +20,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { commandKeys, commandKeysApply } from "@/lib/command-key";
 import { isToolPart, settleSubagent, toolNameOf, type ToolPartLike } from "@/lib/derive";
+import { approvedPlan, todoListId } from "@/lib/todos";
 import { approvalExpired, continuesInPlace, interruptionNote, interruptionOf, outcomeUnknown, type InterruptCause, type Interruption } from "@/lib/interrupted";
 import type {
   AppUIMessage,
@@ -33,6 +34,7 @@ import type {
   ShellOutput,
   TestRunOutput,
   TodosData,
+  TodoCloseReason,
 } from "@/lib/types";
 import { useStore } from "@/lib/store";
 import { formatContext } from "@/lib/models";
@@ -334,12 +336,12 @@ function ReasoningStepRow({ step, state, now, immediate, initiallyCaughtUp }: { 
  * cannot hide that it is not: a model ended a reply "review complete" with its plan at 0 of 3.
  */
 function PlanLeftOpen({ parts }: { parts: AppUIMessage["parts"] }) {
-  const approved = parts.some((part) => part.type === "dynamic-tool" && part.toolName === "plan_approval" && "approval" in part && part.approval?.approved);
-  const todos = parts.findLast((part) => part.type === "data-todos");
+  const { todos } = useSession();
+  const approved = parts.map(approvedPlan).findLast(Boolean);
   // A reply waiting on a card (a question, a command) has not ended; its plan is still being worked.
   const waiting = parts.some((part) => part.type === "dynamic-tool" && part.state === "approval-requested");
-  if (!approved || waiting || todos?.type !== "data-todos") return null;
-  const items = todos.data.items;
+  if (!approved || waiting || todos.active?.planId !== approved.toolCallId) return null;
+  const items = todos.active.items;
   const done = items.filter((item) => item.status === "completed").length;
   if (done === items.length) return null;
   return (
@@ -610,14 +612,22 @@ function QuietPre({ children }: { children: string }) {
   );
 }
 
-function TodosTask({ data }: { data: TodosData }) {
+const TODO_LABELS: Record<TodoCloseReason, string> = {
+  finished: "To-do list finished",
+  abandoned: "To-do list replaced",
+  cleared: "To-do list cleared",
+  dismissed: "To-do list closed",
+  stale: "To-do list closed",
+};
+
+function TodosTask({ data, reason }: { data: TodosData; reason?: TodoCloseReason }) {
   const [open, setOpen] = useState(false);
   const done = data.items.filter((t) => t.status === "completed").length;
   return (
     <TraceRow
       detail={`${done}/${data.items.length}`}
       icon={<ListChecksIcon />}
-      label="To-dos"
+      label={reason ? TODO_LABELS[reason] : "To-dos"}
       onToggle={() => setOpen((value) => !value)}
       open={open}
     >
@@ -1251,7 +1261,6 @@ export function MessageParts({ message, streaming }: { message: AppUIMessage; st
   const parts = message.parts;
   const sources = parts.filter((p): p is Extract<Part, { type: "source-url" }> => p.type === "source-url");
   const subagents = parts.flatMap((p) => (p.type === "data-subagent" ? [settleSubagent(p.data, streaming)] : []));
-  const lastTodos = parts.findLastIndex((p) => p.type === "data-todos");
   const firstSource = parts.findIndex((p) => p.type === "source-url");
   const firstAgent = parts.findIndex((p) => p.type === "data-subagent");
   const lastIndex = parts.length - 1;
@@ -1263,7 +1272,12 @@ export function MessageParts({ message, streaming }: { message: AppUIMessage; st
   });
   const { open: openImage, viewer } = useImageViewer(images);
 
-  const { waitStatus } = useSession();
+  const { waitStatus, todos } = useSession();
+  const drawTodos = (part: Extract<Part, { type: "data-todos" }>, key?: string) => {
+    const id = todoListId(part, message.id);
+    const reason = todos.lastUpdate.get(id) === message.id ? todos.closed.get(id) : undefined;
+    return <TodosTask data={part.data} key={key} reason={reason} />;
+  };
   const status = waitStatus && streaming && !parts.some(isShown) ? waitStatus : turnStatus(parts, streaming);
   const statusLine = status && <TurnStatus label={status} since={message.metadata?.createdAt} />;
   const expired = !streaming && approvalExpired(message);
@@ -1288,7 +1302,7 @@ export function MessageParts({ message, streaming }: { message: AppUIMessage; st
   const traceCards: TraceCards = {
     draw: (id) => {
       const data = dataPart(id);
-      if (data?.type === "data-todos") return <TodosTask data={data.data} />;
+      if (data?.type === "data-todos") return drawTodos(data);
       if (data?.type === "data-compaction") return <CompactionRow data={data.data} />;
       const part = toolParts.get(id);
       return part ? <ToolBlock expired={expired} live={streaming} part={part} /> : undefined;
@@ -1363,7 +1377,8 @@ export function MessageParts({ message, streaming }: { message: AppUIMessage; st
           case "data-subagent":
             return i === firstAgent ? <SubagentTrace agents={subagents} key={key} /> : null;
           case "data-todos":
-            return i === lastTodos && !placedData(part) ? <TodosTask data={part.data} key={key} /> : null;
+            return !placedData(part) && i === parts.findLastIndex((other) => other.type === "data-todos" && other.id === part.id)
+              ? drawTodos(part, key) : null;
           case "data-commit":
             return <CommitCard data={part.data} key={key} />;
           case "file":

@@ -35,7 +35,7 @@ import { checkOnly, needsApproval, refusedHomePaths, runShell, sandboxed, shellA
 import os from "node:os";
 import { MAX_KEY, commandKeys } from "../lib/command-key";
 import { applyStored, carryCounts, compactHistory, compactSteps, stateNote, summaryMessage, type State } from "./compaction";
-import { earlierState, noteChars, openPlanFromLastReply, planText } from "./earlier";
+import { addTodoNote, earlierState, noteChars, planText, todoDismissalNote } from "./earlier";
 import { APP_NOTE_GUIDE, appNote, quoteTags } from "./app-note";
 import { calibrate, charsFor, LEAST_RESULT, clearResults, countedTokens, inputLimit, isCleared, isEstimatedPrompt, measuredTokens, messageTokens, resultRoom, RESULT_PREFIX, wholePrompt, type Anchor } from "./budget";
 import { guardedStream, type CallInfo, type StreamedToolCall } from "./guarded";
@@ -52,7 +52,9 @@ import { hasAttachments, readAttachments } from "./attachments";
 import { endpoint } from "./runtime";
 import { brokenArguments, markupStart, recoverCalls, singleCallTemplate, unsupportedTools } from "./tool-support";
 import { CompactionRequired, describeFailure, requireContextFit } from "./failure";
-import { argsOf, definitions, isTool, kindOf, LEAST_TODOS, MAX_QUESTIONS, MAX_SUBAGENTS, mergeTodos, missing, planOf, questionOf, runTool, toolGuide, wording, type Args, type Outcome, type Source, type ToolName } from "./tools";
+import { argsOf, definitions, isTool, kindOf, MAX_QUESTIONS, MAX_SUBAGENTS, missing, planOf, questionOf, runTool, toolGuide, wording, type Args, type Outcome, type Source, type ToolName } from "./tools";
+import { approvedPlan, formatTodos, LEAST_TODOS, todoState, updateTodos, type TodoList } from "../lib/todos";
+import { recordTodoActivity, todoRelevanceNote } from "./todo-activity";
 import { estimateText, IMAGE_TOKENS } from "../lib/token-estimate";
 import { fitInstructions } from "./instructions";
 import { FILE_CONTENT_NOTE, fromWeb, retrievedOnAnotherSite, untrustedIn, untrustedParts } from "./untrusted";
@@ -268,6 +270,7 @@ interface Abilities {
   documents?: boolean;
   /** The run can change something (a Read & write folder), so work with several changes may keep a to-do list. */
   changes?: boolean;
+  todos?: boolean;
   /** Shell commands, sandboxed to the project's folders (./shell). */
   shell?: boolean;
   /** Reading and searching only, as an explore subagent: no file changes and no shell. */
@@ -281,7 +284,8 @@ const toolsFor = (abilities: Abilities, coordinator: boolean): ToolName[] => [
   // Offered with the shell and the files too, whose long output or long PDF becomes a document mid-run: the tool list
   // stays the same through the run, so the runtime's cached prompt holds when the first one appears.
   ...(abilities.documents || abilities.shell || abilities.files ? (["read_document", "search_document"] as ToolName[]) : []),
-  ...(coordinator && abilities.changes ? (["update_todos", "propose_plan"] as ToolName[]) : []),
+  ...(coordinator && (abilities.changes || abilities.todos) ? (["update_todos"] as ToolName[]) : []),
+  ...(coordinator && abilities.changes ? (["propose_plan"] as ToolName[]) : []),
   ...(coordinator && abilities.skills ? (["use_skill"] as ToolName[]) : []),
   ...(coordinator ? (["ask_user", "delegate_task"] as ToolName[]) : []),
 ];
@@ -366,9 +370,10 @@ interface Run {
   anchor?: Anchor;
   /** The last call's output as counted, put on the message it becomes. */
   lastOutput?: number;
-  /** The plan the user approved in this request, and the to-do list as it stands, for what a summary puts back. */
   plan?: string;
-  todos?: { title: string; status: string }[];
+  planId?: string;
+  todos?: TodoList;
+  todoNote?: string;
   /** The turn whose text answer was followed by where the approved plan stands (planLeftOpen). */
   planNoted?: number;
   /** For a work subagent given paths: the only files and folders it may change. */
@@ -390,6 +395,8 @@ interface Run {
   shown: Map<string, string[]>;
   /** Rounds of tool calls since the to-do list was last updated or recalled (todosReminder). */
   roundsSinceTodos?: number;
+  progressReminderDue?: boolean;
+  sentTodoReminder?: ReturnType<typeof pendingTodoReminder>;
   /** Plan first is on and no plan is approved yet: changes wait for one (planGate). */
   planFirst?: boolean;
   /** Questions this request asked the user, so the same one is not asked again (MAX_QUESTIONS). */
@@ -420,6 +427,15 @@ interface Pending {
   expires: number;
 }
 const paused = new Map<string, Pending>();
+const liveTodoDismissals = new Map<string, Set<string>>();
+
+export function dismissLiveTodos(chatId: string, listId: string) {
+  liveTodoDismissals.get(chatId)?.add(listId);
+}
+
+const todosDismissed = (run: Run) => Boolean(run.todos && liveTodoDismissals.get(run.chatId)?.has(run.todos.listId));
+const activeTodos = (run: Run) => todosDismissed(run) ? undefined : run.todos;
+const addTodoSnapshot = (messages: Message[], list?: TodoList) => addTodoNote(messages, list ? quoteTags(formatTodos(list)) : "");
 /**
  * Chats allowed to go online without asking, as their latest request said (AgentRequest.allowed). Each request sets
  * its chat's entry anew, so a rule removed in Project settings asks again from the next request.
@@ -563,13 +579,10 @@ const readerOf = (workspace: Workspace): State["read"] => async (file, chars) =>
  * What the model is told once the person answered its plan: carry it out (its steps become the to-do list when
  * there are enough of them), change it as asked, or stop.
  */
-function planOutcome(writer: UIMessageStreamWriter<AppUIMessage>, decision: Decision | undefined, args: Args): Outcome {
+function planOutcome(decision: Decision | undefined, todos?: string): Outcome {
   if (!decision) return { text: "Not run: a plan needs the user's approval, which only the main agent can ask for.", failed: "No approval" };
   if (decision.approved) {
-    const steps = planOf(args).steps;
-    if (steps.length >= LEAST_TODOS)
-      writer.write({ type: "data-todos", id: "todos", data: { items: steps.map((step, index) => ({ id: `todo-${index + 1}`, title: step.title, status: firstStep(index) })) } });
-    return { text: `The user approved the plan. Carry it out now, step by step${steps.length >= LEAST_TODOS ? ", marking each step in the to-do list with update_todos as you go" : ""}.` };
+    return { text: `The user approved the plan. Carry it out now.${todos ? ` Update each step by ID as you finish it.\n${todos}` : ""}` };
   }
   if (decision.reason && decision.reason !== "cancel")
     return { text: `The user asked for changes to the plan: ${decision.reason.slice(0, 2000)}\nPropose a revised plan with propose_plan.` };
@@ -775,9 +788,7 @@ async function runCall(run: Run, env: Env, call: StreamedToolCall, room: number)
     return `Not run: there is no tool named "${call.name}". Tools: ${allowed.join(", ")}.`;
   }
   const name = call.name;
-  const given = argsOf(call.input);
-  // An update of a few steps keeps the rest of the list, from this reply or the one before (mergeTodos).
-  const args = name === "update_todos" ? { ...given, todos: mergeTodos(run.todos ?? openTodos(earlierState(env.body.messages).todos), given.todos ?? []) } : given;
+  const args = argsOf(call.input);
   const label = wording(name, args);
   run.labels.set(call.id, label.done);
   const problem = missing(name, args, env.abilities.web);
@@ -788,7 +799,7 @@ async function runCall(run: Run, env: Env, call: StreamedToolCall, room: number)
   const signature = signatureOf(name, args);
   const earlier = run.seen.get(signature);
   // The same call again, while its result is still in the conversation, is answered from that result.
-  if (earlier && name !== "write" && name !== "edit" && name !== "run_shell" && !clearedResult(run, earlier)) {
+  if (earlier && name !== "write" && name !== "edit" && name !== "run_shell" && name !== "update_todos" && !clearedResult(run, earlier)) {
     run.failures++;
     return `Not run: this exact call already ran in this request. Its result is above.`;
   }
@@ -833,7 +844,7 @@ async function runCall(run: Run, env: Env, call: StreamedToolCall, room: number)
   const outcome =
     name === "run_shell"
       ? await shellCall(run, env, call, args, room)
-      : name === "use_skill" || name === "delegate_task" || name === "propose_plan" || name === "ask_user"
+      : name === "use_skill" || name === "delegate_task" || name === "propose_plan" || name === "ask_user" || name === "update_todos"
       ? await env.special!(call, name, args, room)
       : await runTool(
           {
@@ -869,9 +880,6 @@ async function runCall(run: Run, env: Env, call: StreamedToolCall, room: number)
   run.failures = outcome.failed || outcome.blocked ? run.failures + 1 : 0;
   return outcome.text;
 }
-
-/** The previous reply's list while it has open steps, which an update may carry on; a finished list is done with. */
-const openTodos = (todos: Run["todos"]) => (todos?.some((item) => item.status !== "completed") ? todos : undefined);
 
 /**
  * Whether a file's whole content is still in front of the model: a read of all of it whose result was not cleared, or
@@ -943,7 +951,7 @@ async function makeRoom(run: Run, env: Env, system: string, plan: Awaited<Return
 }
 
 /** The loop: one call per turn until the model answers, the turns run out or the context is full. */
-async function drive(run: Run, env: Env, pending: StreamedToolCall[] = []): Promise<LoopEnd> {
+async function drive(run: Run, env: Env, pending: StreamedToolCall[] = [], notice = ""): Promise<LoopEnd> {
   const { body, signal } = env;
   const names = toolsFor(env.abilities, env.coordinator);
   const skillNames = (body.skillCatalog ?? []).map((skill) => skill.name);
@@ -951,6 +959,7 @@ async function drive(run: Run, env: Env, pending: StreamedToolCall[] = []): Prom
   const extra = estimateText(JSON.stringify(defs));
   // A paused turn's remaining calls run first, then the loop goes on.
   if (pending.length && !(await runCalls(run, env, pending))) return { kind: "paused" };
+  if (notice) run.history.push(Message.user(appNote(notice)));
   while (true) {
     const final = run.turn >= env.maxTurns || run.failures >= FAILURES || !names.length;
     const thinks = !run.thinkingOff && !thinkingOff(body) && Boolean(body.reasoningSupported);
@@ -958,7 +967,7 @@ async function drive(run: Run, env: Env, pending: StreamedToolCall[] = []): Prom
     const system = run.native || !names.length ? run.system : `${run.system}\n\n${jsonGuide(names)}`;
     const plan = await measure(body, system, run.history, thinks, final ? 0 : extra, run.anchor);
     if (env.coordinator) env.writer.write({ type: "message-metadata", messageMetadata: { compaction: plan.compaction } });
-    const added = final ? Math.ceil(messageTokens(Message.user(ANSWER_NOW)) * run.ratio) : 0;
+    const added = todoReminderTokens(run, env) + (final ? Math.ceil(messageTokens(Message.user(ANSWER_NOW)) * run.ratio) : 0);
     const fits = await makeRoom(run, env, system, plan, final ? 0 : extra, added);
     const last = final || !fits;
     if (!fits) env.view.blocked?.("Context window full", "Answering with what was found so far");
@@ -1023,13 +1032,14 @@ async function drive(run: Run, env: Env, pending: StreamedToolCall[] = []): Prom
  * on purpose (blocked, or waiting on the user), and the reply ends.
  */
 function planLeftOpen(run: Run, env: Env) {
-  if (!env.coordinator || run.plan === undefined || !run.todos?.length) return undefined;
+  const todos = activeTodos(run);
+  if (!env.coordinator || !run.planId || todos?.planId !== run.planId) return undefined;
   if (run.planNoted !== undefined && run.planNoted === run.turn - 1) return undefined;
-  const open = run.todos.filter((item) => item.status !== "completed");
+  const open = todos.items.filter((item) => item.status !== "completed");
   if (!open.length) return undefined;
   const next = open.find((item) => item.status === "in_progress") ?? open[0];
   return appNote(
-    `The approved plan is not finished: ${run.todos.length - open.length} of ${run.todos.length} steps are done, and the next is "${next.title}". Mark finished steps with update_todos and go on with the next one. If it cannot go on, say what blocks it, or ask the user with ask_user.`
+    `The approved plan is not finished: ${todos.items.length - open.length} of ${todos.items.length} steps are done. Next is ${next.id}, "${quoteTags(next.title)}". Update finished steps by ID and continue, or say what blocks you.`
   );
 }
 
@@ -1149,6 +1159,7 @@ async function runCalls(run: Run, env: Env, calls: StreamedToolCall[]) {
     }
   }
   const written = run.written.length;
+  const beforeTodos = run.todos;
   let ranCommand = false;
   for (let index = 0; index < calls.length; index++) {
     const call = calls[index];
@@ -1220,15 +1231,10 @@ async function runCalls(run: Run, env: Env, calls: StreamedToolCall[]) {
   // after a change, or after two rounds that did not touch it (a run whose edits keep failing changes nothing yet still
   // works its steps), in a message of its own after the results, as Claude Code adds its reminders: inside a result the
   // same words were passed over (Gemma4 and Nemotron e4b on Ollama, none of 8 times; after it, 3 of 4).
-  // A plan approved this round has just made the list.
-  const updated = calls.some((call) => call.name === "update_todos" || (call.name === "propose_plan" && run.decisions.get(call.id)?.approved));
+  const updated = run.todos !== beforeTodos;
   run.roundsSinceTodos = updated ? 0 : (run.roundsSinceTodos ?? 0) + 1;
   const due = run.written.length > written || ranCommand || run.roundsSinceTodos >= TODO_ROUNDS;
-  const reminder = env.coordinator && !updated && due ? todosReminder(run.todos) : undefined;
-  if (reminder) {
-    run.history.push(Message.user(reminder));
-    run.roundsSinceTodos = 0;
-  }
+  run.progressReminderDue = env.coordinator && !updated && due;
   return true;
 }
 
@@ -1255,13 +1261,45 @@ const resultMessage = (run: Run, call: StreamedToolCall, result: string | Outcom
  * Where the to-do list stands, said after a change while steps are open, naming the step in progress, which a change
  * most likely finished. Undefined when there is no list or every step is done.
  */
-function todosReminder(todos: Run["todos"]) {
-  if (!todos?.length || todos.every((item) => item.status === "completed")) return undefined;
-  const done = todos.filter((item) => item.status === "completed").length;
-  const current = todos.find((item) => item.status === "in_progress");
-  const step = current ? `The step in progress is "${current.title}". If this change finished it` : "If this change finished a step";
-  return appNote(`To-do list: ${done} of ${todos.length} done. ${step}, call update_todos now to mark it completed, along with your next step.`);
+function todosReminder(todos?: TodoList) {
+  if (!todos) return undefined;
+  const done = todos.items.filter((item) => item.status === "completed").length;
+  const current = todos.items.find((item) => item.status === "in_progress");
+  const step = current ? ` In progress: ${current.id}, "${quoteTags(current.title)}".` : "";
+  return appNote(`To-do list: ${done} of ${todos.items.length} done.${step} Use update_todos with merge: true and item IDs when progress changes.`);
 }
+
+function pendingTodoReminder(run: Run, env: Env) {
+  const list = env.coordinator ? activeTodos(run) : undefined;
+  if (!list) return;
+  const relevance = todoRelevanceNote(list);
+  if (relevance) return { list, text: relevance, relevance: true };
+  const progress = run.progressReminderDue ? todosReminder(list) : undefined;
+  if (progress) return { list, text: progress, relevance: false };
+}
+
+function todoReminderTokens(run: Run, env: Env) {
+  const reminder = pendingTodoReminder(run, env);
+  return reminder ? Math.ceil(messageTokens(Message.user(reminder.text)) * run.ratio) : 0;
+}
+
+function todoPrompt(run: Run, env: Env) {
+  run.sentTodoReminder = pendingTodoReminder(run, env);
+  return run.sentTodoReminder ? [...run.history, Message.user(run.sentTodoReminder.text)] : run.history;
+}
+
+function acceptTodoReminder(run: Run, env: Env) {
+  const reminder = run.sentTodoReminder;
+  run.sentTodoReminder = undefined;
+  if (!reminder || activeTodos(run) !== reminder.list) return;
+  run.progressReminderDue = false;
+  run.roundsSinceTodos = 0;
+  if (reminder.relevance) recordTodoActivity(env.writer, reminder.list, "relevance");
+}
+
+const trackTodoOutput = (run: Run, env: Env) => env.coordinator
+  ? () => recordTodoActivity(env.writer, activeTodos(run), "output")
+  : undefined;
 
 /**
  * Calls that only read, so several in one response run at once, as Hermes Agent and Claude Code run theirs: a
@@ -1320,7 +1358,8 @@ async function nativeTurn(
 ): Promise<{ kind: "calls"; calls: StreamedToolCall[]; text: string } | LoopEnd | "unsupported" | "retry"> {
   const { body } = env;
   run.lastOutput = undefined;
-  const history = singleCall.has(toolKey(body)) ? oneCallPerMessage(run.history) : run.history;
+  const prompt = todoPrompt(run, env);
+  const history = singleCall.has(toolKey(body)) ? oneCallPerMessage(prompt) : prompt;
   const messages = closing ? [...history, Message.user(closing)] : history;
   // The anchor does not include the added closing message or changes to the message shape.
   const anchor = messages === run.history ? run.anchor : undefined;
@@ -1360,6 +1399,8 @@ async function nativeTurn(
       signal: env.signal,
       caps: output.caps,
       maxTokens: output.maxTokens,
+      onAssistantOutput: trackTodoOutput(run, env),
+      onResponse: () => acceptTodoReminder(run, env),
       onUsage: (reported, call) => {
         // A count that left out the cached prompt is replaced by the estimate and teaches nothing (budget.wholePrompt).
         const { usage, trusted } = wholePrompt(reported, plan.estimated);
@@ -1428,6 +1469,8 @@ async function nativeTurn(
         text += delta;
         show(text.length);
       },
+      onAssistantOutput: trackTodoOutput(run, env),
+      onResponse: () => acceptTodoReminder(run, env),
       // A continued answer's last call counts only the part it wrote, so the reply's own count is not known.
       onUsage: (usage, call) => {
         addUsage(run.usage, usage, call);
@@ -1461,8 +1504,8 @@ async function nativeTurn(
 /** Room to continue an answer of `answer` tokens: older results cleared, then the conversation summarized once. */
 async function roomToContinue(run: Run, env: Env, system: string, answer: number, plan: Awaited<ReturnType<typeof measure>>) {
   if (env.coordinator) env.writer.write({ type: "message-metadata", messageMetadata: { compaction: plan.compaction } });
-  await makeRoom(run, env, system, plan, 0, answer);
-  return run.history;
+  await makeRoom(run, env, system, plan, 0, answer + todoReminderTokens(run, env));
+  return todoPrompt(run, env);
 }
 
 function continuationRefit(run: Run, env: Env, fit: Awaited<ReturnType<typeof recheckWindow>>) {
@@ -1500,6 +1543,9 @@ async function jsonTurn(run: Run, env: Env, system: string): Promise<"answer" | 
     parse: (text) => parseJsonStep(text),
     signal: env.signal,
     onReasoning: env.view.reasoning,
+    onAssistantOutput: trackTodoOutput(run, env),
+    onResponse: () => acceptTodoReminder(run, env),
+    prepareMessages: () => todoPrompt(run, env),
     addUsage: (usage, call) => {
       addUsage(run.usage, usage as FinishUsage, call);
       // The JSON written back is the call, not the thinking before it, so the count over-states it a little.
@@ -1531,7 +1577,7 @@ async function answerAfterJson(run: Run, env: Env, system: string): Promise<Loop
   const closing = Message.user(WRITE_ANSWER);
   const thinks = !run.thinkingOff && !thinkingOff(env.body) && Boolean(env.body.reasoningSupported);
   const plan = await measure(env.body, system, run.history, thinks);
-  await makeRoom(run, env, system, plan, 0, Math.ceil(messageTokens(closing) * run.ratio));
+  await makeRoom(run, env, system, plan, 0, Math.ceil(messageTokens(closing) * run.ratio) + todoReminderTokens(run, env));
   if (!env.view.text) {
     // A subagent's report is its last call's text; nothing streams to the reply.
     const end = await nativeTurn(run, env, system, undefined, false, 0, WRITE_ANSWER);
@@ -1541,9 +1587,12 @@ async function answerAfterJson(run: Run, env: Env, system: string): Promise<Loop
     body: env.body,
     system,
     messages: [...run.history, closing],
+    prepareMessages: () => [...todoPrompt(run, env), closing],
     writer: env.writer,
     signal: env.signal,
     onUsage: (usage, call) => addUsage(run.usage, usage, call),
+    onAssistantOutput: trackTodoOutput(run, env),
+    onResponse: () => acceptTodoReminder(run, env),
     makeRoom: async (answer, plan) => [
       ...await roomToContinue(run, env, system, answer + Math.ceil(messageTokens(closing) * plan.ratio), plan),
       closing,
@@ -1736,7 +1785,7 @@ function assignmentText(agent: SubagentData, assignment: Assignment, workspace: 
   return [`You are ${agent.name}. ${scope}`.trim(), `Assignment:\n${agent.task}`, `Keep your report within about ${words} words.`].join("\n\n");
 }
 
-export async function agentResponse(request: Request) {
+export async function agentResponse(request: Request, dismissedTodos?: string[]) {
   const raw = (await request.json()) as AgentRequest;
   validate(raw);
   toMessages(raw.messages, { vision: raw.visionSupported });
@@ -1771,12 +1820,14 @@ export async function agentResponse(request: Request) {
   if (allowed.commands.size) alwaysShell.set(chatId, allowed.commands);
   else alwaysShell.delete(chatId);
   let finishReason: FinishReason = "stop";
+  const liveDismissals = new Set(dismissedTodos);
 
   const stream = createUIMessageStream<AppUIMessage>({
     originalMessages: raw.messages,
     onError: (error) => describeFailure(error, raw.compaction?.auto),
     execute: ({ writer }) =>
       runAs({ chat: chatId, kind: "chat", ...chatWaits((part) => writer.write(part)) }, async () => {
+      liveTodoDismissals.set(chatId, liveDismissals);
       const started = resumed?.run.started ?? Date.now();
       // A resumed run continues the assistant message that asked for approval.
       writer.write({ type: "start", messageMetadata: { model: raw.model, createdAt: started }, ...(response ? { messageId: response.messageId } : {}) });
@@ -1800,8 +1851,13 @@ export async function agentResponse(request: Request) {
       }));
       let run: Run;
       let pending: StreamedToolCall[] = [];
+      const earlier = earlierState(body.messages);
+      const dismissal = todoDismissalNote(earlier.dismissals);
+      const initialTodos = () => earlier.todos && !liveDismissals.has(earlier.todos.listId) ? earlier.todos : undefined;
+      abilities.todos = Boolean(initialTodos());
       if (resumed) {
         run = resumed.run;
+        if (run.todos && todoState(body.messages).closed.has(run.todos.listId)) run.todos = undefined;
         pending = resumed.calls;
         const answer = response!;
         if (resumed.kind === "web_access") run.web = answer.approved;
@@ -1883,6 +1939,8 @@ export async function agentResponse(request: Request) {
           ...(stored.summary ? [summaryMessage(stored.summary, names.length > 0)] : []),
           ...toMessages(stored.rest, { vision: body.visionSupported, window: body.contextWindow }),
         ];
+        addTodoSnapshot(history, initialTodos());
+        addTodoNote(history, dismissal);
         carryCounts(history, body.messages);
         const initialSystem = native || !names.length ? system : `${system}\n\n${jsonGuide(names)}`;
         const extra = estimateText(JSON.stringify(definitions(names, (body.skillCatalog ?? []).map((skill) => skill.name))));
@@ -1894,13 +1952,17 @@ export async function agentResponse(request: Request) {
           onUsage: (reported, call) => addSideUsage(usage, reported, call),
         });
         // A summary comes with the current state of what it covered, read now rather than remembered.
-        const earlier = earlierState(body.messages);
-        const restored = compacted.summary ? await stateNote({ ...earlier, read: readerOf(workspace), contextWindow: body.contextWindow, ratio }) : "";
+        const restored = compacted.summary ? await stateNote({ changed: earlier.changed, plan: earlier.plan, read: readerOf(workspace), contextWindow: body.contextWindow, ratio }) : "";
         const summary = compacted.summary ? summaryMessage([compacted.summary, restored].filter(Boolean).join("\n\n"), toolsFor(abilities, true).length > 0) : undefined;
         const conversation = [...(summary ? [summary] : []), ...toMessages(compacted.rest, { vision: body.visionSupported, window: body.contextWindow })];
-        // Plan first holds while no plan is approved: a plan approved in the last reply with steps still open lets
-        // its work go on now; a finished one does not, or a new request would skip planning.
-        const planFirst = Boolean(body.planFirst) && abilities.changes && !openPlanFromLastReply(body.messages);
+        const todoNote = addTodoSnapshot(conversation, initialTodos());
+        addTodoNote(conversation, dismissal);
+        const previous = body.messages.findLast((message) => message.role === "assistant");
+        const openPlan = previous?.parts.some((part) => {
+          const approved = approvedPlan(part);
+          return approved && approved.toolCallId === earlier.todos?.planId;
+        });
+        const planFirst = Boolean(body.planFirst) && abilities.changes && !openPlan;
         const asking = conversation.findLastIndex((message) => message.role === "user");
         if (planFirst && asking >= 0) {
           const message = conversation[asking];
@@ -1938,6 +2000,8 @@ export async function agentResponse(request: Request) {
           decisions: new Map(),
           reads: new Map(),
           shown: new Map(),
+          todos: earlier.todos,
+          todoNote,
           planFirst,
         };
       }
@@ -1968,6 +2032,22 @@ export async function agentResponse(request: Request) {
         const label = type === "data-todos" ? "To-dos" : "Summarized earlier turns";
         cot.steps.push({ id: `step-${cot.steps.length}`, kind: "think", label, doneLabel: label, status: "complete", startedAt: at, finishedAt: at, card });
         publish();
+      };
+      const writeTodos = (input: unknown, planId?: string): Outcome => {
+        if (!planId && todosDismissed(run))
+          return { text: "Not updated: No active to-do list.", failed: "To-do list closed" };
+        const result = updateTodos(activeTodos(run), input, () => crypto.randomUUID(), planId);
+        if (result.list) {
+          const { listId, items, nextId, planId, revision, messagesSinceRelevance } = result.list;
+          run.todos = result.list;
+          writer.write({ type: "data-todos", id: listId, data: { listId, items, nextId, planId, revision, messagesSinceRelevance } });
+          placeData("data-todos", listId);
+        }
+        for (const closure of result.closes) {
+          writer.write({ type: "data-todos-closed", id: closure.listId, data: closure });
+          if (run.todos?.listId === closure.listId) run.todos = undefined;
+        }
+        return { text: result.text, ...(result.failed ? { failed: "To-do update rejected" } : {}) };
       };
       // Reasoning becomes its own row per call. Deltas arrive per token, so snapshots are throttled.
       let thought: CotStep | undefined;
@@ -2060,14 +2140,11 @@ export async function agentResponse(request: Request) {
       const env: Env = {
         body,
         workspace,
-        // The to-do list as the model keeps it, for what a summary puts back; it and a summary made during the run
-        // are drawn in the trace where they happened (placeData).
         writer: {
           ...writer,
           write: (part) => {
-            if (part.type === "data-todos") run.todos = part.data.items;
             writer.write(part);
-            if (part.type === "data-todos" || part.type === "data-compaction") placeData(part.type, part.id ?? "");
+            if (part.type === "data-compaction") placeData(part.type, part.id ?? "");
           },
         },
         signal: request.signal,
@@ -2087,12 +2164,11 @@ export async function agentResponse(request: Request) {
             budget,
             onUsage: (reported: Parameters<typeof addSideUsage>[1], info: Parameters<typeof addSideUsage>[2]) => addSideUsage(run.usage, reported, info),
           };
-          const earlier = earlierState(body.messages);
-          const state = () =>
+          const state = (todos?: TodoList) =>
             stateNote({
               changed: [...earlier.changed, ...run.written],
               plan: run.plan ?? earlier.plan,
-              todos: run.todos ?? earlier.todos,
+              todos,
               read: readerOf(workspace),
               contextWindow: body.contextWindow,
               ratio: run.ratio,
@@ -2103,6 +2179,8 @@ export async function agentResponse(request: Request) {
             const result = await compactHistory({ ...call, messages: body.messages, system: estimateText(run.system), start: compaction, writer: env.writer, force: true });
             if (result.data) {
               const conversation = [summaryMessage([result.summary!, await state()].filter(Boolean).join("\n\n"), true), ...toMessages(result.rest, { vision: body.visionSupported, window: body.contextWindow })];
+              run.todoNote = addTodoSnapshot(conversation, activeTodos(run));
+              addTodoNote(conversation, dismissal);
               carryCounts(conversation, body.messages);
               run.history = [...conversation, ...run.history.slice(run.from)];
               run.from = conversation.length;
@@ -2110,9 +2188,15 @@ export async function agentResponse(request: Request) {
             }
           }
           // Then the run's own steps, as Codex keeps only the user's messages.
-          const history = await compactSteps({ ...call, history: run.history, from: run.from, written: run.written, state: await state() });
+          // The compacted steps carry the current list in place of the one shown at the start of the request.
+          const current = run.todoNote ? run.history.map((message) => {
+            const content = message.content.filter((part) => part.type !== "text" || part.text !== run.todoNote);
+            return content.length === message.content.length ? message : Message.make({ ...message, content });
+          }) : run.history;
+          const history = await compactSteps({ ...call, history: current, from: run.from, written: run.written, state: await state(activeTodos(run)) });
           if (!history) return false;
           run.history = history;
+          run.todoNote = undefined;
           const label = "Summarized earlier steps to make room";
           cot.steps.push({ id: `step-${cot.steps.length}`, kind: "think", label, doneLabel: label, status: "complete", startedAt: Date.now(), finishedAt: Date.now() });
           publish();
@@ -2120,15 +2204,20 @@ export async function agentResponse(request: Request) {
         },
         special: async (call, name, args, room) => {
           if (name === "use_skill") return loadSkill(run, body, args.skill, room);
+          if (name === "update_todos") return writeTodos(call.input);
           if (name === "propose_plan") {
             const decision = run.decisions.get(call.id);
-            // An approved plan and its steps as the to-do list are what a later summary puts back.
+            let todos: string | undefined;
             if (decision?.approved) {
               const plan = planOf(args);
               run.plan = planText(plan);
-              if (plan.steps.length >= LEAST_TODOS) run.todos = plan.steps.map((step, index) => ({ title: step.title, status: firstStep(index) }));
+              run.planId = decision.toolCallId;
+              if (plan.steps.length >= LEAST_TODOS) {
+                const items = plan.steps.map((step, index) => ({ title: step.title, status: firstStep(index) }));
+                todos = writeTodos({ items }, run.planId).text;
+              }
             }
-            return planOutcome(env.writer, decision, args);
+            return planOutcome(decision, todos);
           }
           if (name === "ask_user") return questionOutcome(run.decisions.get(call.id));
           // At most MAX_SUBAGENTS a call, and the model is told which it left out, so it can give them out again
@@ -2210,8 +2299,9 @@ export async function agentResponse(request: Request) {
       };
 
       let end: Awaited<ReturnType<typeof drive>>;
+      const beforeTurn = run.turn;
       try {
-        end = await drive(run, env, pending);
+        end = await drive(run, env, pending, resumed ? dismissal : "");
       } catch (error) {
         // The runtime could not take an image before any tool ran: the newest message goes once more with notes in
         // its images' place (./chat imageRejected).
@@ -2219,6 +2309,8 @@ export async function agentResponse(request: Request) {
         const at = last ? run.history.findIndex((message) => message.id === last.id) : -1;
         if (request.signal.aborted || resumed || run.seen.size > 0 || at < 0 || !imageRejected(error, body.messages)) throw error;
         run.history[at] = toMessages(withoutNewImages([last!]), { vision: body.visionSupported })[0];
+        run.todoNote = addTodoSnapshot(run.history, activeTodos(run));
+        addTodoNote(run.history, dismissal);
         writer.write({ type: "data-toast", data: { message: IMAGES_LEFT_OUT }, transient: true });
         end = await drive(run, env, pending);
       } finally {
@@ -2229,6 +2321,8 @@ export async function agentResponse(request: Request) {
         const tools = estimateText(JSON.stringify(definitions(toolsFor(abilities, true), (body.skillCatalog ?? []).map((skill) => skill.name))));
         return run.parts ? breakdownOf(run.parts, tools, run.history, run.from, run.summary, text) : undefined;
       };
+      if (dismissal && run.turn > beforeTurn && !request.signal.aborted)
+        writer.write({ type: "data-todos-noticed", data: { listIds: earlier.dismissals } });
       if (end.kind === "paused") {
         // A reply waiting on a plan or a question is the meter's latest reply until it goes on, so it carries its parts
         // too: without them the context card lost its rows for the whole run after an approval.
@@ -2245,6 +2339,8 @@ export async function agentResponse(request: Request) {
       const compaction = await nextCompactionPlan(body, !run.thinkingOff && !thinkingOff(body) && Boolean(body.reasoningSupported));
       if (compaction.reserve !== undefined) usage.reserve = compaction.reserve;
       writer.write({ type: "finish", finishReason, messageMetadata: { model: body.model, durationMs: Date.now() - started, usage, compaction, ...(breakdown ? { breakdown } : {}) } });
+    }).finally(() => {
+      if (liveTodoDismissals.get(chatId) === liveDismissals) liveTodoDismissals.delete(chatId);
     }),
   });
   return createUIMessageStreamResponse({ stream });

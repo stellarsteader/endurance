@@ -12,6 +12,7 @@ import { resolveEffort, thinkingControl } from "@/lib/thinking-switch";
 import { currentGeneral, currentSettings, currentWorkspace, hasMessages, useStore, type Project, type Thread, type WorkspaceTab } from "@/lib/store";
 import { showChat } from "@/lib/visible-chats";
 import type { AppUIMessage, Approval, ChatChoice, Effort } from "@/lib/types";
+import { todoState } from "@/lib/todos";
 import { chatModelId, nextChoice } from "@/lib/chat-choice";
 import { allowedBy, answeredNow, chatRules, withRules } from "@/lib/permissions";
 import { cn } from "@/lib/utils";
@@ -480,6 +481,7 @@ function useSessionCore({
       chat,
       busy,
       pendingApproval,
+      todos: todoState(chat.messages),
       queue,
       enqueue,
       removeQueued,

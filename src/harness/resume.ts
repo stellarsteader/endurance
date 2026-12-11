@@ -17,6 +17,8 @@ import { chatWaits, runAs } from "./limit";
 import { nextCompactionPlan, withLiveWindow } from "./profile/models";
 import type { AppUIMessage, Usage } from "../lib/types";
 import { estimateText } from "../lib/token-estimate";
+import { todoState } from "../lib/todos";
+import { recordTodoActivity } from "./todo-activity";
 
 export async function resumeResponse(request: Request) {
   const raw = (await request.json()) as ChatRequest;
@@ -50,6 +52,7 @@ export async function resumeResponse(request: Request) {
         let window = body.contextWindow;
         const id = `text-${crypto.randomUUID()}`;
         let open = false;
+        const { active: todos, dismissals } = todoState(body.messages);
         const end = await continueAnswer({
           body,
           system,
@@ -61,6 +64,7 @@ export async function resumeResponse(request: Request) {
             open = true;
             writer.write({ type: "text-delta", id, delta });
           },
+          onAssistantOutput: () => recordTodoActivity(writer, todos, "output"),
           onUsage: (reported, info) => {
             usage = reported;
             call = info;
@@ -92,6 +96,7 @@ export async function resumeResponse(request: Request) {
         const compaction = await nextCompactionPlan({ ...body, contextWindow: window }, Boolean(body.reasoningSupported) && !thinkingOff(body));
         const counted = usage ? { ...turnUsage(usage, window, call), reply: undefined, reserve: compaction.reserve } : undefined;
         const total = counted && side.calls ? withSide(counted, side) : counted;
+        if (dismissals.length && !request.signal.aborted) writer.write({ type: "data-todos-noticed", data: { listIds: dismissals } });
         writer.write({ type: "finish", finishReason, messageMetadata: { model: raw.model, durationMs: Date.now() - started, usage: total, compaction } });
       }),
   });

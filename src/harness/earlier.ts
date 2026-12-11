@@ -7,11 +7,12 @@
 import { charsFor } from "./budget";
 import { planOf, type Args } from "./tools";
 import { appNote } from "./app-note";
+import { Message } from "./vendor/llm/schema";
+import { approvedPlan, todoState } from "../lib/todos";
 import type { AppUIMessage } from "../lib/types";
 
 type Part = AppUIMessage["parts"][number];
 type ToolPart = Extract<Part, { type: "dynamic-tool" }>;
-type Todo = { title: string; status: string };
 
 /**
  * A note's share of the window. Every reply leaves one and they stay until the conversation is summarized, so the
@@ -54,37 +55,32 @@ const clip = (text: string, length: number) => (text.length > length ? `${text.s
 export const planText = (plan: ReturnType<typeof planOf>) =>
   [plan.title, plan.summary, ...plan.steps.map((step, index) => `${index + 1}. ${step.title}${step.detail ? `: ${step.detail}` : ""}`)].filter(Boolean).join("\n");
 
-const approvedPlan = (part: ToolPart) =>
-  part.toolName === "plan_approval" && "approval" in part && part.approval?.approved ? planText(planOf(record(part.input) as Args)) : undefined;
+const approvedPlanText = (part: ToolPart) =>
+  approvedPlan(part) ? planText(planOf(record(part.input) as Args)) : undefined;
 
-/**
- * Whether the last reply left an approved plan with steps still open on its to-do list, so the next message can go
- * on with it. A plan whose steps are all done, or that had no list, is finished: the next request is new work.
- */
-export function openPlanFromLastReply(messages: AppUIMessage[]) {
-  const reply = messages.findLast((message) => message.role === "assistant");
-  if (!reply?.parts.some((part) => part.type === "dynamic-tool" && approvedPlan(part))) return false;
-  const todos = reply.parts.findLast((part) => part.type === "data-todos");
-  return todos?.type === "data-todos" && todos.data.items.some((item) => item.status !== "completed");
+export function addTodoNote(messages: Message[], note: string) {
+  const at = messages.findLastIndex((message) => message.role === "user");
+  if (note && at >= 0) {
+    const text = appNote(note);
+    const message = messages[at];
+    messages[at] = Message.make({ ...message, content: [...message.content, Message.text(text)] });
+    return text;
+  }
 }
 
-/**
- * What earlier replies left that a summary puts back: the files they changed, the plan approved last, and the to-do
- * list only when the last reply made it. A list belongs to the request it was made for: carried into a later, unrelated
- * one, a model marked its old steps done and added new ones.
- */
-export function earlierState(messages: AppUIMessage[]): { changed: string[]; plan?: string; todos?: Todo[] } {
-  const state: { changed: string[]; plan?: string; todos?: Todo[] } = { changed: [] };
-  const lastReply = messages.findLast((message) => message.role === "assistant");
+export const todoDismissalNote = (ids: string[]) => ids.length ? "The user closed the to-do list." : "";
+
+export function earlierState(messages: AppUIMessage[]) {
+  const state: { changed: string[]; plan?: string } = { changed: [] };
   for (const message of messages)
     for (const part of message.parts) {
-      if (part.type === "data-todos" && message === lastReply) state.todos = part.data.items;
       if (part.type !== "dynamic-tool") continue;
       const path = record(part.input).path;
       if (part.toolName === "edit_file" && typeof path === "string") state.changed.push(path);
-      state.plan = approvedPlan(part) ?? state.plan;
+      state.plan = approvedPlanText(part) ?? state.plan;
     }
-  return state;
+  const todos = todoState(messages);
+  return { ...state, todos: todos.active, dismissals: todos.dismissals };
 }
 
 /**
@@ -112,7 +108,7 @@ export function replyNote(reply: AppUIMessage, chars = noteChars(undefined)): st
       const answer = typeof output.answer === "string" && output.answer.trim() ? `they answered: ${clip(output.answer.trim(), 600)}` : "they skipped it";
       questions.push(`${clip(input.question, 300)} — ${answer}`);
     }
-    plan = approvedPlan(part) ?? plan;
+    plan = approvedPlanText(part) ?? plan;
   }
   const files = [...changed].map(([path, deleted]) => (deleted ? `${path} (deleted)` : path));
   const lines: string[] = [];

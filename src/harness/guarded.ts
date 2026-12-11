@@ -75,6 +75,10 @@ export interface GuardedOptions {
   caps: Caps;
   /** Each piece as it arrives, thinking split from text. */
   onPart?: (part: Watched, text: string) => void;
+  /** Once the provider starts responding, so a rejected prompt can be retried intact. */
+  onResponse?: () => void;
+  /** Once per call, on its first text or tool output. Thinking alone does not qualify. */
+  onAssistantOutput?: () => void;
   onUsage?: (usage: FinishUsage, call: CallInfo) => void;
   /** Turns a streamed tool call into an error, for calls that run no tools. */
   rejectToolCalls?: string;
@@ -116,6 +120,12 @@ export async function guardedStream(options: GuardedOptions): Promise<GuardedRes
   const toolCalls: StreamedToolCall[] = [];
   // Each call's arguments as streamed, to repair them if the runtime's own parse fails at the end.
   const raw = new Map<string, { name: string; text: string }>();
+  let onResponse = options.onResponse;
+  let onAssistantOutput = options.onAssistantOutput;
+  const assistantOutput = () => {
+    onAssistantOutput?.();
+    onAssistantOutput = undefined;
+  };
   const wait = options.wait ?? WAIT;
   let silent: Silent | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -151,8 +161,10 @@ export async function guardedStream(options: GuardedOptions): Promise<GuardedRes
   };
   const take = (part: Watched, text: string) => {
     if (stopped || !text) return;
-    if (part === "text") result.text += text;
-    else result.thought += text;
+    if (part === "text") {
+      result.text += text;
+      if (onAssistantOutput && text.trim()) assistantOutput();
+    } else result.thought += text;
     pieces[part]++;
     chars[part] += text.length;
     options.onPart?.(part, text);
@@ -172,20 +184,32 @@ export async function guardedStream(options: GuardedOptions): Promise<GuardedRes
         if (stopped) return;
         arm(false);
         firstPiece?.();
+        if (onResponse && (event.type === "reasoning-delta" || event.type === "text-delta" || event.type === "tool-input-start" ||
+          event.type === "tool-input-delta" || event.type === "tool-call" || event.type === "finish")) {
+          onResponse();
+          onResponse = undefined;
+        }
         // An empty first piece (a role-only chunk) can come before the prompt is read, so writing starts at the first text.
         if (writingSince === undefined && (event.type === "reasoning-delta" || event.type === "text-delta" || event.type === "tool-input-delta") && event.text) writingSince = Date.now();
         if (event.type === "reasoning-delta") take("reasoning", event.text);
         if (event.type === "text-delta") for (const piece of split.feed(event.text)) take(piece.part, piece.text);
         // A tool call's arguments are output too: a written file counts toward the cap like text.
-        if (event.type === "tool-input-start") raw.set(event.id, { name: event.name, text: "" });
+        if (event.type === "tool-input-start") {
+          raw.set(event.id, { name: event.name, text: "" });
+          if (event.name) assistantOutput();
+        }
         if (event.type === "tool-input-delta") {
           const entry = raw.get(event.id);
           if (entry) entry.text += event.text;
+          if (onAssistantOutput && event.text.trim()) assistantOutput();
           countTool(event.text);
         }
         if (event.type === "provider-error") throw new Error(event.message);
-        if (event.type === "tool-call" && options.rejectToolCalls) throw new Error(options.rejectToolCalls);
-        if (event.type === "tool-call") toolCalls.push({ id: event.id, name: event.name, input: event.input });
+        if (event.type === "tool-call") {
+          assistantOutput();
+          if (options.rejectToolCalls) throw new Error(options.rejectToolCalls);
+          toolCalls.push({ id: event.id, name: event.name, input: event.input });
+        }
         if (event.type === "finish") {
           options.onUsage?.(event.usage, { ...(writingSince !== undefined ? { decodeMs: Date.now() - writingSince } : {}), thought: pieces.reasoning > 0, tools: toolCalls.length > 0 || raw.size > 0 });
           finishReason = event.reason === "unknown" ? "other" : event.reason;

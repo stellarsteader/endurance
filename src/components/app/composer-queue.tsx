@@ -2,7 +2,7 @@
 
 import { usePromptInputController } from "@/components/ai-elements/prompt-input";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import type { AppUIMessage, TodosData } from "@/lib/types";
+import type { TodosData } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import {
   ArrowDownIcon,
@@ -17,7 +17,7 @@ import {
   PencilIcon,
   XIcon,
 } from "lucide-react";
-import { useMemo, useState, type ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { useSession } from "./session-context";
 
 function ItemAction({ label, onClick, disabled, children }: { label: string; onClick: () => void; disabled?: boolean; children: ReactNode }) {
@@ -39,17 +39,6 @@ function ItemAction({ label, onClick, disabled, children }: { label: string; onC
       <TooltipContent>{label}</TooltipContent>
     </Tooltip>
   );
-}
-
-/**
- * The to-do list of the current reply: the one in progress, or the last finished one when nothing was sent since.
- * A list from an earlier reply belongs to that request, so it is not shown once another one starts or follows.
- */
-function currentTodos(messages: AppUIMessage[]): { reply: string; todos: TodosData } | undefined {
-  const last = messages.at(-1);
-  if (last?.role !== "assistant") return undefined;
-  const part = last.parts.findLast((item) => item.type === "data-todos");
-  return part?.type === "data-todos" ? { reply: last.id, todos: part.data } : undefined;
 }
 
 /** Opens when its list first appears, so the steps are seen once; closed by the person, it stays closed for that list. */
@@ -103,13 +92,11 @@ function TodoStrip({ todos }: { todos: TodosData }) {
 
 /** Tray tucked under the composer: running to-dos plus messages waiting to send. */
 export function ComposerQueue() {
-  const { queue, removeQueued, sendNow, moveQueued, busy, pendingApproval, chat } = useSession();
+  const { queue, removeQueued, sendNow, moveQueued, busy, pendingApproval, todos } = useSession();
   const { setInput } = usePromptInputController().textInput;
-  const current = useMemo(() => currentTodos(chat.messages), [chat.messages]);
-  const todos = current?.todos;
-  const showTodos = Boolean(todos && (busy || pendingApproval || todos.items.some((t) => t.status !== "completed")));
+  const list = todos.active;
 
-  if (queue.length === 0 && !showTodos) return null;
+  if (queue.length === 0 && !list) return null;
 
   const status = pendingApproval
     ? "waiting for your approval"
@@ -119,8 +106,8 @@ export function ComposerQueue() {
 
   return (
     <div className="mx-2 -mb-3 rounded-t-2xl border border-b-0 bg-muted/50 px-1.5 pt-1.5 pb-4 dark:bg-muted/30">
-      {showTodos && todos && <TodoStrip key={current?.reply} todos={todos} />}
-      {showTodos && queue.length > 0 && <div className="mx-2 my-1 h-px bg-border" />}
+      {list && <TodoStrip key={list.listId} todos={list} />}
+      {list && queue.length > 0 && <div className="mx-2 my-1 h-px bg-border" />}
       {queue.length > 0 && (
         <div>
           <div className="flex items-center gap-1.5 px-2 py-1 text-xs">

@@ -40,6 +40,7 @@ const api: DesktopAPI = {
   testConnection: (id, test) => ipcRenderer.invoke("connections:test", id, test),
   startChat: (id, body) => ipcRenderer.invoke("chat:start", id, body),
   cancelChat: (id) => ipcRenderer.send("chat:cancel", id),
+  dismissTodos: (chatId, listId) => ipcRenderer.send("chat:dismiss-todos", chatId, listId),
   showChats: (ids) => ipcRenderer.send("chat:visible", ids),
   compactChat: (body) => ipcRenderer.invoke("chat:compact", body),
   undoEdits: (chatId, projectId, files) => ipcRenderer.invoke("chat:undo-edits", chatId, projectId, files),

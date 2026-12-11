@@ -30,6 +30,9 @@ export interface ReplyOptions {
   signal: AbortSignal;
   /** Called with each call's reported usage; a retried reply reports twice. */
   onUsage?: (usage: FinishUsage, call?: CallInfo) => void;
+  onAssistantOutput?: () => void;
+  onResponse?: () => void;
+  prepareMessages?: () => Message[];
   /** Turns a streamed tool call into an error, for a chat that runs no tools. */
   rejectToolCalls?: string;
   /** Frees room to continue an answer of this many tokens; see ContinueOptions.makeRoom. */
@@ -64,7 +67,8 @@ async function once(options: ReplyOptions, parts: Parts, retry: boolean) {
   const { body } = options;
   const think = !retry;
   const system = retry ? `${options.system}\n\n${DIRECT}` : options.system;
-  const measured = await measure(body, system, options.messages, think && thinks(body));
+  const messages = options.prepareMessages?.() ?? options.messages;
+  const measured = await measure(body, system, messages, think && thinks(body));
   requireContextFit(body.compaction?.auto, measured.budget, measured.input);
   const output = outputPlan(body.runtime, measured.budget, measured.input, measured.cap, think && thinks(body), retry, body.connection.managed);
   // Only the sampling the person set for the model is sent; the rest stays the model's own or the runtime's.
@@ -74,7 +78,7 @@ async function once(options: ReplyOptions, parts: Parts, retry: boolean) {
       {
         model: modelFor(body),
         system,
-        messages: options.messages,
+        messages,
         ...(await thinkingRequest(body, think, retry)),
         ...(sent.generation ? { generation: sent.generation } : {}),
       },
@@ -89,6 +93,8 @@ async function once(options: ReplyOptions, parts: Parts, retry: boolean) {
     signal: options.signal,
     caps: output.caps,
     maxTokens: output.maxTokens,
+    onAssistantOutput: options.onAssistantOutput,
+    onResponse: options.onResponse,
     onUsage: (reported, call) => {
       // A count that left out the cached prompt is replaced by the estimate and teaches nothing (budget.wholePrompt).
       const { usage, trusted } = wholePrompt(reported, estimated);
@@ -131,6 +137,8 @@ async function reply(options: ReplyOptions): Promise<FinishReason> {
       signal: options.signal,
       onText: (delta) => parts.write("text", delta),
       onUsage: options.onUsage,
+      onAssistantOutput: options.onAssistantOutput,
+      onResponse: options.onResponse,
       makeRoom: options.makeRoom ?? (async () => undefined),
       onRefit: options.onRefit,
     }).finally(() => parts.close());

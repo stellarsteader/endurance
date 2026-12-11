@@ -172,6 +172,7 @@ export interface DesktopAPI {
    */
   undoEdits(chatId: string, projectId: string | undefined, files: FileUndo[]): Promise<UndoResult[]>;
   cancelChat(id: string): void;
+  dismissTodos(chatId: string, listId: string): void;
   /** The chats on screen now (the open chat and an open side chat), so their requests go first. */
   showChats(ids: string[]): void;
   /** Keeps an attached document in the app's data folder; the message then refers to it as `attachment:<id>`. */

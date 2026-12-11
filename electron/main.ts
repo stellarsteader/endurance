@@ -26,6 +26,7 @@ import type { AttachmentAsk } from "../src/harness/attachments";
 const identity = configureIdentity(app);
 protocol.registerSchemesAsPrivileged([{ scheme: "endurance", privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true } }]);
 const clients = new Map<string, WebContents>();
+const startingTodoDismissals = new Map<string, Set<string>>();
 const focusedTerminals = new WeakSet<WebContents>();
 /** /compact requests waiting for the worker, with the window that asked. */
 const compactions = new Map<string, { owner: WebContents; resolve: (result: CompactResult) => void; reject: (error: Error) => void }>();
@@ -231,8 +232,12 @@ else {
       trusted(event);
       if (typeof id !== "string" || !/^[a-z0-9-]{1,80}$/i.test(id) || typeof body !== "string" || body.length > 32 * 1024 * 1024 || clients.has(id)) throw new Error("Invalid chat request");
       clients.set(id, event.sender);
+      let chatId: string | undefined;
+      const dismissedTodos = new Set<string>();
       try {
         const request = JSON.parse(body) as Record<string, unknown>;
+        chatId = typeof request.id === "string" ? request.id : undefined;
+        if (chatId) startingTodoDismissals.set(chatId, dismissedTodos);
         // Folder access and skill text come from this process, never from the renderer request.
         if (request.runtime || request.connectionId) {
           resolveRuntime(request);
@@ -241,8 +246,11 @@ else {
           recordStart(id, request);
         }
         bindBrowserRun(id, event.sender, request);
-        engine().postMessage({ id, type: "chat", body: JSON.stringify(request) });
+        engine().postMessage({ id, type: "chat", body: JSON.stringify(request), dismissedTodos: [...dismissedTodos] });
       } catch (error) { clients.delete(id); endBrowserRun(id); throw error; }
+      finally {
+        if (chatId && startingTodoDismissals.get(chatId) === dismissedTodos) startingTodoDismissals.delete(chatId);
+      }
     });
     // /compact for a runtime model: the worker writes and returns the summary.
     ipcMain.handle("chat:compact", async (event, body: string) => {
@@ -296,6 +304,13 @@ else {
       trusted(event);
       if (clients.get(id) !== event.sender) return;
       worker?.postMessage({ id, type: "cancel" }); recordCancel(id); clients.delete(id); endBrowserRun(id);
+    });
+    ipcMain.on("chat:dismiss-todos", (event, chatId: unknown, listId: unknown) => {
+      trusted(event);
+      if (typeof chatId !== "string" || typeof listId !== "string") return;
+      const starting = startingTodoDismissals.get(chatId);
+      if (starting) starting.add(listId);
+      else worker?.postMessage({ type: "dismiss-todos", id: chatId, body: listId });
     });
     registerModelSettingsIPC(trusted, () => {
       if (clients.size || compactions.size) throw new Error("Stop active generations before changing runtime models.");
