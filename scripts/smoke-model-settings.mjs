@@ -1,7 +1,8 @@
 // Isolated Electron profile with injected HTTP responses. No real runtime or user profile is modified.
+import { capture } from "./fixtures/screenshot.mjs";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile } from "node:fs/promises";
+import { mkdtemp, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { _electron as electron, expect } from "@playwright/test";
@@ -89,7 +90,8 @@ try {
         };
         return Response.json(url.pathname === "/api/models" ? [model] : model);
       }
-      if (url.origin !== base) return original(input, init);
+      if (url.origin !== base && url.origin !== "https://verified.fixture.endurance.invalid") return original(input, init);
+      if (url.pathname.startsWith("/broken/")) return new Response("", { status: 401 });
       const body = init?.body ? JSON.parse(String(init.body)) : undefined;
       const route = url.pathname;
       if (route === "/api/version") return Response.json({ version: "0.40.5" });
@@ -188,24 +190,22 @@ try {
   await expect(
     page.locator("#runtime-settings-ollama").getByLabel("API key"),
   ).toHaveAttribute("type", "password");
-  await page
-    .getByRole("button", { name: "Test Ollama connection", exact: true })
-    .click();
-  await expect(
-    page.locator("#runtime-settings-ollama").getByRole("status"),
-  ).toContainText(/\d+ ms · v0\.40\.5 · 1 model · qwen:latest loaded/);
-  await page.locator("#runtime-settings-ollama").getByLabel("API address").fill(`${base}/broken/v1`);
-  await expect(
-    page.locator("#runtime-settings-ollama").getByRole("status"),
-  ).toHaveText("");
-  await page.locator("#runtime-settings-ollama").getByLabel("API address").fill(`${base}/v1`);
+  const editor = page.locator("#runtime-settings-ollama");
+  const savedAddress = () => page.evaluate(async () => (await window.endurance.connections()).find(({ id }) => id === "ollama").baseUrl);
+  await editor.getByLabel("API address").fill(`${base}/broken/v1`);
+  await editor.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(editor.getByRole("alert")).toBeVisible();
+  assert.equal(await savedAddress(), `${base}/v1`);
+  const verified = "https://verified.fixture.endurance.invalid/v1";
+  await editor.getByLabel("API address").fill(verified);
   await page.locator("#runtime-settings-ollama").getByLabel("API key").fill("fixture-key");
   await page
     .locator("#runtime-settings-ollama")
     .getByRole("button", { name: "Save", exact: true })
     .click();
   // The typed key is encrypted in the main process, never kept in plain text or in renderer storage.
-  await page.waitForTimeout(500);
+  await expect(page.getByRole("button", { name: "Ollama settings", exact: true })).toHaveAttribute("aria-expanded", "false");
+  assert.equal(await savedAddress(), verified);
   const secrets = await readFile(join(profile, "connection-secrets.json"), "utf8");
   assert.ok(JSON.parse(secrets).ollama.apiKey);
   assert.ok(!secrets.includes("fixture-key"));
@@ -221,7 +221,7 @@ try {
     .getByLabel("Server address or curl command")
     .fill('curl https://gpu.fixture-remote.test/v1/chat/completions -H "Authorization: Bearer $GPU_KEY" -H "X-Access: tok"');
   await expect(page.getByText("gpu.fixture-remote.test/v1", { exact: true })).toBeVisible();
-  await page.screenshot({ path: "artifacts/model-settings/add-server.png" });
+  await capture(page, "model-settings/add-server.png");
   await page.getByRole("form", { name: "Add a server by address" }).getByLabel("API key").fill("remote-key");
   await page.getByRole("button", { name: "Connect", exact: true }).click();
   const name = page.getByLabel("Name", { exact: true });
@@ -235,13 +235,13 @@ try {
   const remoteId = Object.keys(remoteSecrets).find((id) => id.startsWith("srv-"));
   assert.ok(remoteSecrets[remoteId].apiKey && remoteSecrets[remoteId].headers);
   assert.ok(!JSON.stringify(remoteSecrets).includes("remote-key") && !JSON.stringify(remoteSecrets).includes('"tok"'));
-  await page.screenshot({ path: "artifacts/model-settings/remote-connected.png" });
+  await capture(page, "model-settings/remote-connected.png");
 
   // 502/503/504 read as Starting and are checked again automatically; the ready toast follows.
   await application.evaluate(() => { globalThis.__modelFixture.remote = "starting"; });
   await page.getByRole("button", { name: "Refresh GPU box models", exact: true }).click();
   await expect(page.getByText("Starting · checks again on its own", { exact: true })).toBeVisible();
-  await page.screenshot({ path: "artifacts/model-settings/remote-starting.png" });
+  await capture(page, "model-settings/remote-starting.png");
   await application.evaluate(() => { globalThis.__modelFixture.remote = "ok"; });
   await expect(page.getByText("GPU box is ready", { exact: true })).toBeVisible({ timeout: 12000 });
 
@@ -253,9 +253,9 @@ try {
   await application.evaluate(() => { globalThis.__modelFixture.remote = "ended"; });
   await page.getByRole("button", { name: "Refresh GPU box models", exact: true }).click();
   await expect(page.getByText(/^Ended · last connected/)).toBeVisible();
-  await page.screenshot({ path: "artifacts/model-settings/remote-ended.png" });
+  await capture(page, "model-settings/remote-ended.png");
   await page.getByRole("button", { name: "GPU box settings", exact: true }).click();
-  await page.locator('form[id^="runtime-settings-srv-"]').getByRole("button", { name: "Remove from list", exact: true }).click();
+  await page.locator('form[id^="runtime-settings-srv-"]').getByRole("button", { name: "Remove Connection", exact: true }).click();
   await page.getByRole("group", { name: "Remove GPU box" }).getByRole("button", { name: "Remove", exact: true }).click();
   await expect(page.getByText("GPU box", { exact: true })).toHaveCount(0);
   assert.equal(JSON.parse(await readFile(join(profile, "connection-secrets.json"), "utf8"))[remoteId], undefined);
@@ -334,8 +334,7 @@ try {
   await page
     .getByRole("button", { name: "Work model settings", exact: true })
     .click();
-  await mkdir("artifacts/model-settings", { recursive: true });
-  await page.screenshot({ path: "artifacts/model-settings/models-inline.png" });
+  await capture(page, "model-settings/models-inline.png");
   await page.getByRole("button", { name: "Cancel", exact: true }).click();
   await page.getByLabel("Search models").fill("Model");
   await page.getByRole("button", { name: "Search", exact: true }).click();
@@ -356,9 +355,9 @@ try {
   await expect(
     page.getByLabel("Display name for hf.co/fixture/Model-GGUF:Q4_K_M"),
   ).toHaveValue("Model");
-  await page.screenshot({ path: "artifacts/model-settings/huggingface.png" });
+  await capture(page, "model-settings/huggingface.png");
   await page.getByRole("button", { name: "Delete", exact: true }).click();
-  await page.screenshot({ path: "artifacts/model-settings/delete-confirm.png" });
+  await capture(page, "model-settings/delete-confirm.png");
   await page
     .getByRole("group", { name: "Delete hf.co/fixture/Model-GGUF:Q4_K_M" })
     .getByRole("button", { name: "Delete", exact: true })
@@ -386,7 +385,7 @@ try {
   await expect(page.getByText("3.7 GB", { exact: true })).toBeVisible();
   // The fixture runtime is not loopback, so its hardware is not claimed.
   await expect(page.getByText(/another machine, so Endurance can't check it/)).toBeVisible();
-  await page.screenshot({ path: "artifacts/model-settings/ollama-library.png" });
+  await capture(page, "model-settings/ollama-library.png");
   assert.equal(
     (await application.evaluate(() => globalThis.__modelFixture)).hubQueries.length,
     hubQueries,
@@ -402,20 +401,20 @@ try {
     (await application.evaluate(() => globalThis.__modelFixture)).operations.at(-1).body.model,
     "qwen3.5:4b-mlx",
   );
-  await page.screenshot({ path: "artifacts/model-settings/download-models-page.png" });
+  await capture(page, "model-settings/download-models-page.png");
   await page.getByRole("button", { name: "Connections", exact: true }).click();
   await expect(page.getByRole("img", { name: "Downloading, 37%" })).toBeVisible();
-  await page.screenshot({ path: "artifacts/model-settings/download-settings-nav.png" });
+  await capture(page, "model-settings/download-settings-nav.png");
   await page.getByRole("button", { name: "Back", exact: true }).click();
   const indicator = page.getByRole("button", { name: /^qwen3\.5:4b-mlx, 37%.*Open Models settings$/ });
   await expect(indicator).toBeVisible();
   await page.reload();
   await expect(indicator).toBeVisible();
-  await page.screenshot({ path: "artifacts/model-settings/download-sidebar.png" });
+  await capture(page, "model-settings/download-sidebar.png");
   await application.evaluate(() => globalThis.__releasePull());
   await expect(indicator).toHaveCount(0);
   await expect(page.getByText("qwen3.5:4b-mlx is ready", { exact: true })).toBeVisible();
-  await page.screenshot({ path: "artifacts/model-settings/download-ready-toast.png" });
+  await capture(page, "model-settings/download-ready-toast.png");
   await page.getByRole("button", { name: "Set up", exact: true }).click();
   await expect(page.getByLabel("Display name for qwen3.5:4b-mlx")).toHaveValue("Qwen3.5 4B MLX");
   await page.getByRole("button", { name: "Cancel", exact: true }).click();

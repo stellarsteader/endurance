@@ -1,7 +1,8 @@
+import { capture } from "./fixtures/screenshot.mjs";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { _electron as electron, expect } from "@playwright/test";
-import { mkdir, mkdtemp, readdir, readFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -76,8 +77,7 @@ try {
   assert.equal(await page.title(), "Endurance");
   assert.equal(page.url(), "endurance://app/index.html");
   assert.equal(await page.evaluate(() => window.endurance?.platform), "darwin");
-  await mkdir("artifacts", { recursive: true });
-  await page.screenshot({ path: "artifacts/macos-desktop.png" });
+  await capture(page, "macos-desktop.png");
 
   // Connections belong to the main process; the renderer edits them through its API.
   // Only Ollama is listed on a fresh profile; vLLM is added the way the Connections menu adds it.
@@ -96,7 +96,7 @@ try {
   await page.locator("textarea").fill("안녕");
   await page.getByRole("button", { name: "Submit", exact: true }).click();
   await expect(page.locator("body")).toContainText("로컬 IPC 스트림 연결 확인", { timeout: 20000 });
-  await page.screenshot({ path: "artifacts/macos-local-chat-fixture.png" });
+  await capture(page, "macos-local-chat-fixture.png");
   console.log("PASS: renderer → native bridge → extracted core → loopback model fixture → renderer");
 
   // The request is recorded by the main process and the chat lives in the history database.
@@ -105,7 +105,7 @@ try {
   const requests = page.getByRole("region", { name: "Requests" });
   await expect(requests.getByText("fixture-chat", { exact: true })).toBeVisible({ timeout: 10000 });
   await expect(requests.getByText(/^5 in · 7 out/)).toBeVisible();
-  await page.screenshot({ path: "artifacts/macos-history.png" });
+  await capture(page, "macos-history.png");
   await page.waitForTimeout(800);
   assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem("endurance:v1")).threads), undefined);
   await expect
@@ -211,7 +211,7 @@ try {
   await page.locator("textarea:visible").fill("다시 로컬");
   await page.getByRole("button", { name: "Submit", exact: true }).click();
   await expect(page.locator("body")).toContainText("로컬 IPC 스트림 연결 확인", { timeout: 20000 });
-  await page.screenshot({ path: "artifacts/macos-local-and-remote-chat.png" });
+  await capture(page, "macos-local-and-remote-chat.png");
   // Each server received only its own credentials.
   assert.ok(localAuth.every((value) => !value.includes("remote-key")));
   assert.ok(remoteRequests.some((request) => request.url === "/v1/chat/completions"));
@@ -237,7 +237,7 @@ try {
   await section.getByRole("button", { name: "Save and restart", exact: true }).click();
   await expect.poll(() => manager.starts.at(-1)?.window).toBe(16384);
   await expect(section).toContainText("Ready", { timeout: 15000 });
-  await page.screenshot({ path: "artifacts/macos-managed-server.png" });
+  await capture(page, "macos-managed-server.png");
   assert.ok(manager.auth.every((value) => value === "Bearer manager-key"), "every manager request carries its token");
   console.log("PASS: a managed vLLM server's model starts from Models settings and restarts at a new window");
   assert.deepEqual(errors, []);

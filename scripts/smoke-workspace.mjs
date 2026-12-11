@@ -1,6 +1,7 @@
 // Projects, folder access, Library skills and the delegating agent through the real renderer, preload and IPC.
 // Disposable profile and temporary folders; the native folder dialog is replaced in the main process and the model is
 // a loopback fixture, so this checks wiring and enforcement, not model quality.
+import { capture } from "./fixtures/screenshot.mjs";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { cp, mkdir, mkdtemp, readFile, realpath, writeFile } from "node:fs/promises";
@@ -29,22 +30,36 @@ await writeFile(
   JSON.stringify({ grants: [legacy], projects: { legacyP1: { folders: [{ path: legacy, access: "read" }], rules: [] } }, skillFolders: [], disabledSkills: [] })
 );
 
-// The fixture model calls tools natively, one step per request, chosen by how many results its conversation holds.
+const summaryPath = "launch-plan/drafts/pricing-summary.md";
+const draft = "# Pricing summary\n\nTeam plan: $13 per seat.\n";
+const report = "Writer delivered the pricing draft.";
+const finished = "Pricing summary verified.";
+const denialNote = "Use the local copy.";
+const parentAnswered = Promise.withResolvers();
 const coordinator = [
-  { name: "list", arguments: { path: "launch-plan" } },
-  { name: "search", arguments: { query: "price" } },
-  { name: "read", arguments: { path: "launch-plan/private/compensation.md" } },
+  { name: "use_skill", arguments: { skill: "delegate-work" } },
+  { name: "list_files", arguments: { path: "launch-plan" } },
+  { name: "search_files", arguments: { query: "price" } },
+  { name: "read_files", arguments: { paths: ["launch-plan/private/compensation.md"] } },
   { name: "write", arguments: { path: "market-research/notes.md", content: "x" } },
-  { name: "delegate", arguments: { assignments: [{ name: "Writer", task: "Write launch-plan/drafts/pricing-summary.md from market-research/pricing.md. Return the path." }] } },
-  // A check, which Approve for me runs at once, in the macOS sandbox.
-  { name: "run_shell", arguments: { command: "ls drafts", cwd: "launch-plan" } },
-  "가격 요약을 launch-plan/drafts/pricing-summary.md에 만들었습니다. 보호된 폴더는 열지 않았습니다.",
+  { name: "run_shell", arguments: { command: "touch first-denial", cwd: "launch-plan" } },
+  { name: "run_shell", arguments: { command: "touch second-denial", cwd: "launch-plan" } },
+  { name: "delegate_task", arguments: { assignments: [{ name: "Writer", kind: "work", paths: [summaryPath], task: "Read market-research/pricing.md and write the recommended Team price to " + summaryPath }] } },
+  "The writer is working.",
 ];
 const subagent = [
-  { name: "read", arguments: { path: "market-research/pricing.md" } },
-  { name: "write", arguments: { path: "launch-plan/drafts/pricing-summary.md", content: "# Pricing summary\n\nTeam plan: $13 per seat.\n" } },
-  "Wrote launch-plan/drafts/pricing-summary.md",
+  { name: "read_files", arguments: { paths: ["market-research/pricing.md"] } },
+  { name: "write", arguments: { path: summaryPath, content: draft } },
+  report,
 ];
+const afterReport = [
+  { name: "read_files", arguments: { paths: [summaryPath] } },
+  { name: "edit", arguments: { path: summaryPath, find: "$13 per seat.", replace: "$13 per seat, annual billing." } },
+  { name: "run_shell", arguments: { command: "ls drafts", cwd: "launch-plan" } },
+  finished,
+];
+let resumedSteps = 0;
+const requests = [];
 const usage = { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 };
 const sse = (frames) => frames.map((frame) => `data: ${JSON.stringify(frame)}\n\n`).join("") + "data: [DONE]\n\n";
 const text = (content) => sse([{ choices: [{ delta: { content } }] }, { choices: [{ delta: {}, finish_reason: "stop" }], usage }]);
@@ -61,9 +76,24 @@ const fixture = createServer(async (req, res) => {
   for await (const part of req) raw += part;
   const body = JSON.parse(raw);
   res.writeHead(200, { "Content-Type": "text/event-stream" });
-  if (!body.tools) return res.end(text("가격 요약을 launch-plan/drafts/pricing-summary.md에 만들었습니다. 보호된 폴더는 열지 않았습니다."));
-  const script = String(body.messages[0].content).includes("a subagent working for Endurance") ? subagent : coordinator;
-  const next = script[body.messages.filter((message) => message.role === "tool").length] ?? "Done.";
+  requests.push(body);
+  const offered = new Set((body.tools ?? []).map((tool) => tool.function.name));
+  if (!offered.has("read_files")) return res.end(text("Workspace smoke"));
+  const child = !offered.has("delegate_task");
+  const results = body.messages.filter((message) => message.role === "tool");
+  let next;
+  if (child) {
+    await parentAnswered.promise;
+    next = subagent[results.length];
+  } else if (resumedSteps || body.messages.some((message) => message.role === "user" && JSON.stringify(message.content).includes(report))) {
+    next = afterReport[resumedSteps++];
+  } else {
+    next = coordinator[results.length];
+    if (next === coordinator.at(-1)) parentAnswered.resolve();
+  }
+  if (!next || (typeof next !== "string" && !offered.has(next.name))) {
+    return res.end(text("Unexpected fixture request"));
+  }
   res.end(typeof next === "string" ? text(next) : call(next));
 });
 await new Promise((resolve) => fixture.listen(0, "127.0.0.1", resolve));
@@ -80,7 +110,7 @@ try {
   // Only Ollama is listed on a fresh profile; vLLM is added the way the Connections menu adds it.
   await page.evaluate(async (baseUrl) => {
     await window.endurance.addRuntime("vllm");
-    await window.endurance.updateConnection("vllm", { baseUrl });
+    await window.endurance.updateConnection("vllm", { baseUrl, concurrency: 2 });
   }, fixtureURL);
   await page.evaluate(() => {
     const saved = JSON.parse(localStorage.getItem("endurance:v1")) ?? {};
@@ -99,7 +129,6 @@ try {
     application.evaluate(({ dialog }, filePaths) => {
       dialog.showOpenDialog = async () => ({ canceled: false, filePaths });
     }, paths);
-  await mkdir("artifacts/workspace", { recursive: true });
 
   // Create a project with two folders and a No access subfolder.
   await page.getByRole("button", { name: "New", exact: true }).click();
@@ -117,9 +146,9 @@ try {
   await dialog.getByRole("button", { name: "market-research", exact: true }).click();
   await dialog.getByRole("button", { name: "Access for pricing.md: Read only" }).click();
   await expect(page.getByRole("menuitem", { name: "Read & write" })).toHaveAttribute("data-disabled", "");
-  await page.screenshot({ path: "artifacts/workspace/access-menu.png" });
+  await capture(page, "workspace/access-menu.png");
   await page.keyboard.press("Escape");
-  await page.screenshot({ path: "artifacts/workspace/create-project.png" });
+  await capture(page, "workspace/create-project.png");
   await dialog.getByRole("button", { name: "Create", exact: true }).click();
   await expect(dialog).toBeHidden();
   const policy = (await stored()).find((project) => project.name === "Lumen launch").access;
@@ -130,13 +159,13 @@ try {
   // Library → Skills: empty, then import a folder.
   await page.getByRole("button", { name: "Library", exact: true }).click();
   await expect(page.getByText("No skills folder", { exact: true })).toBeVisible();
-  await page.screenshot({ path: "artifacts/workspace/skills-empty.png" });
+  await capture(page, "workspace/skills-empty.png");
   await pick([skills]);
   await page.getByRole("button", { name: "Add folder", exact: true }).click();
   await expect(page.getByText("delegate-work", { exact: true })).toBeVisible();
   await page.getByText("delegate-work", { exact: true }).click();
   await expect(page.getByText("Give each subagent one complete task and combine their reports.")).toBeVisible();
-  await page.screenshot({ path: "artifacts/workspace/skills.png" });
+  await capture(page, "workspace/skills.png");
   // Library is a page: the sidebar keeps the chats and shows Library as open.
   await expect(page.getByRole("button", { name: "Library", exact: true })).toHaveAttribute("aria-pressed", "true");
   console.log("PASS: Library imports a skills folder and previews SKILL.md");
@@ -146,25 +175,47 @@ try {
   await page.getByRole("menuitem", { name: "New chat" }).click();
   await page.locator("textarea").fill("delegate work를 써서 가격 요약을 만들고 검색을 해줘");
   await page.getByRole("button", { name: "Submit", exact: true }).click();
-  await expect(page.locator("body")).toContainText("가격 요약을 launch-plan/drafts/pricing-summary.md에 만들었습니다", { timeout: 30000 });
-  await expect(page.getByRole("button", { name: /^Worked/ })).toBeVisible();
-  await page.getByRole("button", { name: /^Worked/ }).click();
-  await expect(page.getByText("Used delegate-work")).toBeVisible();
-  // Blocked steps read as not done, never as "Read …".
-  await expect(page.getByText("Couldn't read launch-plan/private/compensation.md")).toBeVisible();
-  await expect(page.getByText("No access", { exact: true })).toBeVisible();
-  await expect(page.getByText("Read only", { exact: true })).toBeVisible();
-  await expect(page.getByText("Edited launch-plan/drafts/pricing-summary.md")).toBeVisible();
-  await page.screenshot({ path: "artifacts/workspace/agent-chat.png" });
-  await page.getByRole("button", { name: /Writer/ }).first().click();
-  await expect(page.getByText("Wrote launch-plan/drafts/pricing-summary.md").last()).toBeVisible();
-  await page.screenshot({ path: "artifacts/workspace/agent-subagent.png" });
-  assert.equal(await readFile(join(launch, "drafts", "pricing-summary.md"), "utf8"), "# Pricing summary\n\nTeam plan: $13 per seat.\n");
+  const deny = page.getByRole("button", { name: "Deny", exact: true });
+  const withNote = page.getByRole("button", { name: "Deny with a note", exact: true });
+  await deny.click();
+  await expect(page.locator("pre").filter({ hasText: "touch second-denial" })).toBeVisible();
+  await withNote.click();
+  await page.getByRole("textbox", { name: "Denial note" }).fill(denialNote);
+  await deny.click();
+  await expect(page.locator("body")).toContainText(finished, { timeout: 30000 });
+  await expect(deny).toHaveCount(0);
+  await expect(withNote).toHaveCount(0);
+
+  // Read the actual persisted decisions and the inbox receipt for the background writer.
+  const parts = () => page.evaluate(async () => {
+    const history = window.enduranceHistory;
+    const chats = await Promise.all((await history.sessions()).map(({ id }) => history.messages(id)));
+    return chats.flat(2).flatMap((message) => message.parts);
+  });
+  await expect.poll(async () => (await parts()).flatMap((part) =>
+    part.type === "data-child-results" ? part.data.map(({ result }) => result) : []
+  )).toContain(report);
+  const saved = await parts();
+  for (const [command, hasNote] of [["touch first-denial", false], ["touch second-denial", true]]) {
+    const decision = saved.find((part) => part.input?.command === command && part.approval?.approved === false);
+    assert.ok(decision, command);
+    assert.equal(decision.approval.reason.includes(denialNote), hasNote);
+    assert.equal(existsSync(join(launch, command.split(" ")[1])), false);
+  }
+  assert.equal(await readFile(join(root, summaryPath), "utf8"), draft.replace("$13 per seat.", "$13 per seat, annual billing."));
   assert.equal(existsSync(join(research, "notes.md")), false);
-  await page.getByRole("button", { name: "ls drafts" }).click();
-  await expect(page.locator("pre").filter({ hasText: "announcement-outline.md" })).toContainText("pricing-summary.md");
+  assert.ok(saved.some((part) => part.type === "data-child-results" && part.data.some((child) => child.written.includes(summaryPath))));
+  const toolOutputs = requests.flatMap((body) => body.messages.filter((message) => message.role === "tool").map((message) => JSON.stringify(message.content)));
+  assert.ok(toolOutputs.some((output) => output.includes("Recommended Team price: $13")), "the child read the pricing source");
+  assert.ok(toolOutputs.some((output) => output.includes("announcement-outline.md") && output.includes("pricing-summary.md")), "the final command listed the edited file");
+  assert.ok(toolOutputs.every((output) => !output.includes("Compensation planning (confidential)")));
+  const steps = saved.flatMap((part) => part.type === "data-cot" ? part.data.steps : []);
+  assert.ok(steps.some((step) => step.kind === "blocked" && step.label.includes("compensation.md")));
+  assert.ok(steps.some((step) => step.kind === "blocked" && step.label.includes("market-research/notes.md")));
+  assert.ok(steps.some((step) => step.kind === "skill" && !step.failed && step.status === "complete"));
+  await capture(page, "workspace/agent-chat.png");
   assert.deepEqual(errors, []);
-  console.log("PASS: project chat uses the skill, delegates to a subagent, enforces No access and Read only, writes allowed files and runs a sandboxed check");
+  console.log("PASS: deny actions preserve their decisions, the writer delivers an inbox report and the coordinator edits the verified file");
 
   // Project settings: a reload right after Save used to restore the old copy and overwrite the saved one.
   await page.getByRole("button", { name: "Lumen launch options", exact: true }).click({ force: true });
@@ -199,7 +250,7 @@ try {
   await expect(settings.getByPlaceholder("Project name")).toHaveValue("Lumen launch v2");
   await settings.getByRole("button", { name: "market-research", exact: true }).click();
   await expect(settings.getByRole("button", { name: "Access for pricing.md: No access" })).toBeVisible();
-  await page.screenshot({ path: "artifacts/workspace/project-settings-saved.png" });
+  await capture(page, "workspace/project-settings-saved.png");
   console.log("PASS: project settings survive a reload right after Save and an app restart");
   console.log("Loopback fixture only: no real model, Hugging Face request or user profile was used.");
 } finally {

@@ -66,7 +66,7 @@ type Body = Record<string, unknown> & { messages: Record<string, unknown>[] };
 
 /** The body the harness would send for these messages: its own lowering, then the extra field nativeTurn adds. */
 async function lowered(messages: Message[], options: { system?: string; maxTokens?: number; parallel?: boolean } = {}): Promise<Body> {
-  const input = makeRequest({ model, system: options.system ?? "You are a coding assistant.", messages, tools: definitions(["read"]), generation: { maxTokens: options.maxTokens ?? 16 } });
+  const input = makeRequest({ model, system: options.system ?? "You are a coding assistant.", messages, tools: definitions(["read_files"]), generation: { maxTokens: options.maxTokens ?? 16 } });
   const body = native ? await Effect.runPromise(OllamaChat.protocol.body.from(input)) : await Effect.runPromise(OpenAIChat.protocol.body.from(input));
   // Through JSON, as it is sent: fields left undefined drop out.
   const plain = JSON.parse(JSON.stringify(body)) as Body;
@@ -217,11 +217,11 @@ function report(number: number, name: string, verdict: "PASS" | "FAIL" | "SKIP",
 }
 
 // The pieces of history. Ids are 9 alphanumerics: Mistral templates refuse any other, and its models make these.
-const read = (id: string, path: string) => ({ type: "tool-call" as const, id, name: "read", input: { path } });
-const result = (id: string, text: string) => Message.tool({ id, name: "read", resultType: "text", result: text });
+const read = (id: string, path: string) => ({ type: "tool-call" as const, id, name: "read_files", input: { paths: [path] } });
+const result = (id: string, text: string) => Message.tool({ id, name: "read_files", resultType: "text", result: text });
 const ALPHA = "ALPHA-RESULT: export const alpha = 1;";
 const BETA = "BETA-RESULT: export const beta = 2;";
-const MARKER = "PROBE-THINKING-7319 the user wants alpha.txt read first, so I call read on it before anything else; zebra quartz lantern";
+const MARKER = "PROBE-THINKING-7319 the user wants alpha.txt read first, so I call read_files on it before anything else; zebra quartz lantern";
 
 // Reachable at all, before anything is judged. Any HTTP answer will do; only no answer stops here.
 try {
@@ -362,9 +362,18 @@ else {
   });
   const sent = await generate(body, 600_000);
   const calls = sent.calls.map((call) => `${call.name}(${call.args})`);
+  const paths = new Set<string>();
+  for (const call of sent.calls) {
+    if (call.name !== "read_files") continue;
+    try {
+      const args = JSON.parse(call.args);
+      if (Array.isArray(args.paths)) for (const path of args.paths) paths.add(path);
+    } catch { /* Malformed arguments cannot request a read. */ }
+  }
+  const allRequested = ["alpha", "beta", "gamma"].every((name) => paths.has(`project/${name}.txt`));
   if (!sent.ok) report(5, "batched calls", "FAIL", "the request was refused", [`HTTP ${sent.status}: ${sent.error}`]);
   else
-    report(5, "batched calls", sent.calls.length >= 3 ? "PASS" : "FAIL", `${sent.calls.length} tool call(s) came back in one response`, [
+    report(5, "batched calls", allRequested ? "PASS" : "FAIL", `${sent.calls.length} tool call(s) came back in one response`, [
       `${(sent.ms / 1000).toFixed(1)}s${calls.length ? `: ${calls.join(", ")}` : ""}`,
       ...(sent.text.trim() ? [`text: ${oneLine(sent.text, 200)}`] : []),
     ]);

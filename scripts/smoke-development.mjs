@@ -1,8 +1,9 @@
 // Exercise the real watch command with a disposable profile, without packaging an app.
+import { capture } from "./fixtures/screenshot.mjs";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createServer } from "node:net";
-import { readFile, writeFile, unlink, utimes, mkdir, mkdtemp } from "node:fs/promises";
+import { readFile, writeFile, unlink, utimes, mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium, expect } from "@playwright/test";
@@ -58,8 +59,7 @@ try {
   for (let index = 0; index < productionFiles.length; index++) assert.deepEqual(await readFile(productionFiles[index]), before[index]);
   await readFile("out-dev/main/index.js");
   await readFile("out-dev/preload/index.cjs");
-  await mkdir("artifacts", { recursive: true });
-  await page.screenshot({ path: "artifacts/development-watch.png" });
+  await capture(page, "development-watch.png");
   console.log("PASS: watch mode uses out-dev and leaves production output untouched");
 } catch (error) {
   console.error(output);
