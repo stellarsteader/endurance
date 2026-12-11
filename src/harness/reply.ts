@@ -14,9 +14,10 @@ import { Stopped, type Watched } from "./loop-guard";
 import { outputPlan, withBody } from "./output";
 import { tuned } from "./sampling";
 import { thinkingRequest } from "./thinking";
-import { continueAnswer } from "./continuation";
+import { continueAnswer, type ContinueOptions } from "./continuation";
 import { explainOverflow, learnOutput, learnRatio, measure } from "./profile/models";
 import type { AppUIMessage } from "../lib/types";
+import { requireContextFit } from "./failure";
 import { wholePrompt } from "./budget";
 
 type FinishUsage = Extract<LLMEvent, { type: "finish" }>["usage"];
@@ -32,7 +33,8 @@ export interface ReplyOptions {
   /** Turns a streamed tool call into an error, for a chat that runs no tools. */
   rejectToolCalls?: string;
   /** Frees room to continue an answer of this many tokens; see ContinueOptions.makeRoom. */
-  makeRoom?: (answerTokens: number) => Promise<Message[] | undefined>;
+  makeRoom?: ContinueOptions["makeRoom"];
+  onRefit?: ContinueOptions["onRefit"];
 }
 
 /** Whether the person wants this model to think: on unless they turned it off for a model that reports it. */
@@ -63,6 +65,7 @@ async function once(options: ReplyOptions, parts: Parts, retry: boolean) {
   const think = !retry;
   const system = retry ? `${options.system}\n\n${DIRECT}` : options.system;
   const measured = await measure(body, system, options.messages, think && thinks(body));
+  requireContextFit(body.compaction?.auto, measured.budget, measured.input);
   const output = outputPlan(body.runtime, measured.budget, measured.input, measured.cap, think && thinks(body), retry, body.connection.managed);
   // Only the sampling the person set for the model is sent; the rest stays the model's own or the runtime's.
   const sent = tuned(body, think && thinks(body), output);
@@ -129,7 +132,8 @@ async function reply(options: ReplyOptions): Promise<FinishReason> {
       onText: (delta) => parts.write("text", delta),
       onUsage: options.onUsage,
       makeRoom: options.makeRoom ?? (async () => undefined),
-    });
+      onRefit: options.onRefit,
+    }).finally(() => parts.close());
     done(end.stopped ?? (end.full ? new Stopped("text", "limit") : undefined));
     return end.finishReason;
   };

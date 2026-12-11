@@ -15,6 +15,13 @@ import { abilitiesOf } from "../model-server/abilities";
 import type { ContextStore } from "../model-server/types";
 import type { RuntimeId } from "./models";
 
+const MIN_CONTEXT_LIMIT = 512;
+const MAX_CONTEXT_LIMIT = 1048576;
+export const CONTEXT_PRESETS = [4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, MAX_CONTEXT_LIMIT];
+
+export const isContextLimit = (value: unknown): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= MIN_CONTEXT_LIMIT && value <= MAX_CONTEXT_LIMIT;
+
 export type WindowSource =
   /** Stored with the model on the runtime (Ollama's Modelfile). */
   | "setting"
@@ -64,7 +71,7 @@ function baseWindow(runtime: RuntimeId, facts: WindowFacts, limit?: number, mana
     return fallback ? { tokens: max ? Math.min(fallback, max) : fallback, source: "default" } : {};
   }
   if (store === "load") {
-    if (loaded) return { tokens: loaded, source: "loaded" };
+    if (loaded) return cap && cap < loaded ? { tokens: cap, source: "limit" } : { tokens: loaded, source: "loaded" };
     if (cap) return { tokens: max ? Math.min(cap, max) : cap, source: "limit" };
     return max ? { tokens: max, source: "max" } : {};
   }

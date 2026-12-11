@@ -1,4 +1,5 @@
 import type { UIMessage } from "ai";
+import type { ResolvedCompactionStart } from "./compaction-settings";
 
 /** "none" turns thinking off, for models that can. */
 export type Effort = "none" | "low" | "medium" | "high" | "xhigh";
@@ -58,7 +59,7 @@ export interface Usage {
   window?: number;
   /**
    * Output the next request on this model keeps free, as the harness planned it when the turn ended (harness/budget):
-   * older turns are summarized once a request passes `window − reserve`.
+   * use ChatMeta.compaction for the automatic compaction start.
    */
   reserve?: number;
   /** The prompt count is the harness's estimate: the runtime's own count left out its cached part (harness/budget). */
@@ -68,7 +69,16 @@ export interface Usage {
 /** The parts of a request's prompt, as the context meter names them. */
 export type ContextSection = "system" | "instructions" | "skills" | "project" | "tools" | "attachments" | "conversation" | "toolResults" | "summary" | "reply";
 
+/** The context plan, available even when the runtime gives no token usage. */
+export interface ChatCompactionPlan extends ResolvedCompactionStart {
+  auto: boolean;
+  window?: number;
+  reserve?: number;
+}
+
 export interface ChatMeta {
+  /** Planned with the effective window and model settings for this turn. */
+  compaction?: ChatCompactionPlan;
   model?: string;
   createdAt?: number;
   durationMs?: number;

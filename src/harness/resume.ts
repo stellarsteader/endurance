@@ -6,15 +6,17 @@
  */
 import { createUIMessageStream, createUIMessageStreamResponse, type FinishReason } from "ai";
 import type { LLMEvent } from "./vendor/llm/schema";
-import { identity, imageNote, plainChatNote, todayNote, toMessages, turnUsage, validate, type ChatRequest } from "./chat";
+import { addSideUsage, identity, imageNote, plainChatNote, plainConversation, thinkingOff, todayNote, toMessages, turnUsage, validate, withSide, type ChatRequest } from "./chat";
 import { APP_NOTE_GUIDE } from "./app-note";
+import { applyStored, compactHistory } from "./compaction";
 import { continueAnswer } from "./continuation";
 import type { CallInfo } from "./guarded";
 import { describeFailure } from "./failure";
 import { fitInstructions } from "./instructions";
 import { chatWaits, runAs } from "./limit";
-import { withLiveWindow } from "./profile/models";
-import type { AppUIMessage } from "../lib/types";
+import { nextCompactionPlan, withLiveWindow } from "./profile/models";
+import type { AppUIMessage, Usage } from "../lib/types";
+import { estimateText } from "../lib/token-estimate";
 
 export async function resumeResponse(request: Request) {
   const raw = (await request.json()) as ChatRequest;
@@ -30,7 +32,7 @@ export async function resumeResponse(request: Request) {
   let call: CallInfo | undefined;
   const stream = createUIMessageStream<AppUIMessage>({
     originalMessages: raw.messages,
-    onError: describeFailure,
+    onError: (error) => describeFailure(error, raw.compaction?.auto),
     execute: ({ writer }) =>
       runAs({ chat: raw.id, kind: "chat", ...chatWaits((part) => writer.write(part)) }, async () => {
         writer.write({ type: "start", messageId: last.id, messageMetadata: { model: raw.model, createdAt: last.metadata?.createdAt ?? started } });
@@ -41,12 +43,17 @@ export async function resumeResponse(request: Request) {
         );
         // The plain chat's own prompt, less the skills list: the answer goes on as it was being written.
         const system = [identity(body), fitInstructions(body.projectInstructions, body.contextWindow).text, plainChatNote(body), APP_NOTE_GUIDE, imageNote(body), todayNote()].filter(Boolean).join("\n\n");
+        const prior = applyStored(body.messages);
+        const stored = { ...prior, rest: prior.rest.slice(0, -1) };
+        const side: Usage = { input: 0, output: 0, reasoning: 0, cached: 0 };
+        let compacted = false;
+        let window = body.contextWindow;
         const id = `text-${crypto.randomUUID()}`;
         let open = false;
         const end = await continueAnswer({
           body,
           system,
-          messages: toMessages(before, { vision: body.visionSupported, window: body.contextWindow }),
+          messages: plainConversation(body, stored),
           answer,
           signal: request.signal,
           onText: (delta) => {
@@ -58,16 +65,34 @@ export async function resumeResponse(request: Request) {
             usage = reported;
             call = info;
           },
-          // The conversation already fit when the reply started; it is not summarized again to go on.
-          makeRoom: async () => undefined,
+          makeRoom: async (added, fit) => {
+            writer.write({ type: "message-metadata", messageMetadata: { compaction: fit.compaction } });
+            if (compacted) return undefined;
+            const active = { ...body, contextWindow: fit.compaction.window };
+            const more = await compactHistory({
+              body: active, messages: body.messages, stored, system: estimateText(system) + added / fit.ratio,
+              start: fit.compaction, input: fit.input, budget: fit.budget, ratio: fit.ratio, signal: request.signal, writer,
+              thinks: Boolean(active.reasoningSupported) && !thinkingOff(active),
+              onUsage: (reported, info) => addSideUsage(side, reported, info),
+            });
+            compacted = Boolean(more.data) || more.skipped === "failed";
+            return more.data ? plainConversation(active, more) : undefined;
+          },
+          onRefit: (fit) => {
+            window = fit.window;
+            writer.write({ type: "data-fit", data: fit });
+          },
+        }).finally(() => {
+          if (open) writer.write({ type: "text-end", id });
         });
-        if (open) writer.write({ type: "text-end", id });
         // Out of room: the reply ends here, with the note that offers a new turn.
         if (end.full) writer.write({ type: "data-loop", data: { part: "text", reason: "limit" } });
         const finishReason: FinishReason = end.finishReason;
         // The count covers only the part written now, not the whole reply in the window, so it is not the reply's own.
-        const counted = usage ? { ...turnUsage(usage, body.contextWindow, call), reply: undefined } : undefined;
-        writer.write({ type: "finish", finishReason, messageMetadata: { model: raw.model, durationMs: Date.now() - started, usage: counted } });
+        const compaction = await nextCompactionPlan({ ...body, contextWindow: window }, Boolean(body.reasoningSupported) && !thinkingOff(body));
+        const counted = usage ? { ...turnUsage(usage, window, call), reply: undefined, reserve: compaction.reserve } : undefined;
+        const total = counted && side.calls ? withSide(counted, side) : counted;
+        writer.write({ type: "finish", finishReason, messageMetadata: { model: raw.model, durationMs: Date.now() - started, usage: total, compaction } });
       }),
   });
   return createUIMessageStreamResponse({ stream });

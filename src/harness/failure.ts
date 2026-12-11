@@ -4,10 +4,12 @@
  * those are recognized by their wording, which is matched broadly and only to choose what the chat offers.
  */
 import { LLMError } from "./vendor/llm/schema";
-import { isContextOverflow } from "./vendor/llm/provider-error";
+import { isContextOverflow, isContextOverflowFailure } from "./vendor/llm/provider-error";
 import { tagFailure, type FailureKind } from "../lib/failure";
 import { HTTPS_REQUIRED } from "../lib/connections";
+import { inputLimit, type Budget } from "./budget";
 import { unsupportedTools } from "./tool-support";
+import { windowFromError } from "./profile/models";
 
 const MEMORY = /requires more system memory|out of memory|insufficient memory|not enough memory|unable to allocate|failed to allocate|\bOOM\b|model is too large/i;
 const MISSING = /model ['"]?[^'"\s]*['"]? not found|not found, try pulling|does not exist|no such model|model not found|The model `[^`]+` does not exist/i;
@@ -17,13 +19,25 @@ const UNREACHABLE = /ECONNREFUSED|ENOTFOUND|EHOSTUNREACH|fetch failed|connect(?:
 
 const messageOf = (error: unknown) => (error instanceof LLMError ? error.reason.message : error instanceof Error ? error.message : String(error));
 
+export class CompactionRequired extends Error {
+  constructor() {
+    super("This chat no longer fits the model's context. Compact it to continue.");
+  }
+}
+
+/** Automatically fitting a chat and rejecting a chat must use the same hard input ceiling. */
+export function requireContextFit(auto: boolean | undefined, budget: Budget, input: number) {
+  if (auto === false && budget.window && input > inputLimit(budget)) throw new CompactionRequired();
+}
+
 export function failureKind(error: unknown): FailureKind {
+  if (error instanceof CompactionRequired) return "compactRequired";
   const message = messageOf(error);
   if (error instanceof Error && error.name === "Silent") return "silent";
   if (message === HTTPS_REQUIRED) return "insecure";
   if (MEMORY.test(message)) return "memory";
   if (unsupportedTools(message)) return "tools";
-  if (isContextOverflow(message) || /context window is \d+ tokens/.test(message)) return "overflow";
+  if (isContextOverflowFailure(error) || isContextOverflow(message) || windowFromError(message)) return "overflow";
   if (NOT_CHAT.test(message)) return "notChat";
   if (MISSING.test(message)) return "missing";
   if (error instanceof LLMError) {
@@ -46,4 +60,8 @@ export function failureKind(error: unknown): FailureKind {
 export const transient = (error: unknown) => /ECONNRESET|socket hang up|EPIPE/i.test(messageOf(error));
 
 /** The message the chat shows, tagged with its kind. */
-export const describeFailure = (error: unknown) => tagFailure(failureKind(error), messageOf(error));
+export function describeFailure(error: unknown, auto?: boolean) {
+  const kind = failureKind(error);
+  if (kind === "overflow" && auto === false) return tagFailure("compactRequired", new CompactionRequired().message);
+  return tagFailure(kind, messageOf(error));
+}

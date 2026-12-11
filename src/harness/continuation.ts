@@ -24,10 +24,11 @@ import type { Stopped } from "./loop-guard";
 import { outputPlan, withBody } from "./output";
 import { tuned } from "./sampling";
 import { thinkingRequest } from "./thinking";
-import { learnRatio, measure } from "./profile/models";
+import { learnRatio, measure, recheckWindow, windowFromError } from "./profile/models";
 import { estimateText } from "../lib/token-estimate";
 import type { RuntimeId } from "../lib/models";
-import { wholePrompt } from "./budget";
+import { failureKind, requireContextFit, CompactionRequired } from "./failure";
+import { messageTokens, wholePrompt } from "./budget";
 
 type FinishUsage = Extract<LLMEvent, { type: "finish" }>["usage"];
 
@@ -62,7 +63,8 @@ export interface ContinueOptions {
   onText: (delta: string) => void;
   onUsage?: (usage: FinishUsage, call?: CallInfo) => void;
   /** Frees room for an answer of this many tokens: the conversation to send now, or undefined to keep it. */
-  makeRoom: (answerTokens: number) => Promise<Message[] | undefined>;
+  makeRoom: (answerTokens: number, plan: Awaited<ReturnType<typeof measure>>) => Promise<Message[] | undefined>;
+  onRefit?: (fit: Awaited<ReturnType<typeof recheckWindow>>) => void;
 }
 
 export interface ContinueEnd {
@@ -73,16 +75,25 @@ export interface ContinueEnd {
 }
 
 export async function continueAnswer(options: ContinueOptions): Promise<ContinueEnd> {
-  const { body, system, signal } = options;
+  const { system, signal } = options;
+  let { body } = options;
   const continuation = abilitiesOf(body.runtime, body.connection.managed).continuation;
   if (!continuation) return { finishReason: "length", full: true };
   const fields = continuation === "explicit" ? { continue_final_message: true, add_generation_prompt: false } : {};
   let answer = options.answer;
   let messages = options.messages;
+  let refitted = false;
   for (let round = 0; round < MAX_ROUNDS; round++) {
-    messages = (await options.makeRoom(estimateText(answer))) ?? messages;
-    const sent = [...messages, Message.assistant(answer)];
-    const measured = await measure(body, system, sent, false);
+    const ending = Message.assistant(answer);
+    let sent = [...messages, ending];
+    let measured = await measure(body, system, sent, false);
+    const fitted = await options.makeRoom(Math.ceil(messageTokens(ending) * measured.ratio), measured);
+    if (fitted) {
+      messages = fitted;
+      sent = [...messages, ending];
+      measured = await measure(body, system, sent, false);
+    }
+    requireContextFit(body.compaction?.auto, measured.budget, measured.input);
     const window = measured.budget.window;
     if (window && window - measured.input < roomNeeded(window)) return { finishReason: "length", full: true };
     const output = outputPlan(body.runtime, measured.budget, measured.input, measured.cap, false);
@@ -132,8 +143,25 @@ export async function continueAnswer(options: ContinueOptions): Promise<Continue
         held += text;
         if (held.length >= HOLD) flush();
       },
+    }).catch(async (error: unknown) => {
+      const named = windowFromError(error instanceof Error ? error.message : String(error));
+      if (signal.aborted || (!named && failureKind(error) !== "overflow")) throw error;
+      flush();
+      if (named && !refitted) {
+        answer += added;
+        refitted = true;
+        const fit = await recheckWindow(body, named);
+        body = { ...body, contextWindow: fit.window };
+        options.onRefit?.(fit);
+        round--;
+        return undefined;
+      }
+      if (body.compaction?.auto === false) throw new CompactionRequired();
+      return null;
     });
+    if (result === undefined) continue;
     flush();
+    if (!result) return { finishReason: "length", full: true };
     answer += added;
     if (result.stopped) return { finishReason: "other", stopped: result.stopped };
     if (result.finishReason !== "length") return { finishReason: result.finishReason };

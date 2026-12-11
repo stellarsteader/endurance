@@ -1,10 +1,10 @@
 /**
  * Compaction, one way for every chat, with or without a project. Nothing is done while a model writes: the window
  * is checked right before each call (before the first, between a task's calls, before an answer cut at the window
- * goes on), and only a request that would not fit beside the output kept free is made smaller. Sizes are the
+ * goes on), and a request is made smaller when it crosses the compaction start. Sizes are the
  * runtime's own counts where there are any (budget.measuredTokens, lib/message-tokens) and estimates otherwise.
  *
- * Two things are summarized, oldest first, by the model the request is for, thinking as the chat does:
+ * Two things are summarized, oldest first, by the chosen summary model or the chat model:
  * - the conversation before this request (compactHistory): everything before the message being answered. The
  *   summary is stored on the reply, so later requests reuse it instead of summarizing again;
  * - a task's own steps (compactSteps), when its tool calls and results fill the window. The summary rides on the
@@ -14,21 +14,24 @@
  *
  * A summary call reads as much as the model's window leaves beside the output kept free, the instructions and the
  * summary so far, cut only between messages, and a message too long for one call between paragraphs or lines. Each
- * piece is folded into the summary so far. A piece the runtime refuses as too long loses its oldest message and is
- * sent again, as Codex does.
+ * piece is folded into the summary so far. A piece the runtime refuses is retried in smaller pieces in order.
  */
 import type { UIMessageStreamWriter } from "ai";
 import { request as makeRequest } from "./vendor/llm/llm";
 import { Message, type ContentPart, type LLMEvent } from "./vendor/llm/schema";
 import type { AppUIMessage, CompactionData } from "../lib/types";
-import type { RuntimeConnection } from "../lib/models";
 import { countedMessageTokens } from "../lib/message-tokens";
 import { applyStored, estimateText, estimateTokens, textOf } from "../lib/token-estimate";
 import { capsFor, guardedStream, type CallInfo } from "./guarded";
-import { budgetFor, charsFor, measuredTokens, RESULT_PREFIX, tokensOf } from "./budget";
+import { budgetFor, charsFor, measuredTokens, requestTokens, RESULT_PREFIX, type Budget } from "./budget";
+import { layer, modelFor, thinkingOff, type ChatRequest } from "./chat";
+import { measure, withLiveWindow } from "./profile/models";
+import { failureKind } from "./failure";
+import { resolveCompactionStart, shouldCompact, type ResolvedCompactionStart } from "../lib/compaction-settings";
+import { compactionPrompt as PROMPT } from "../lib/compaction-instructions";
 import { withBody } from "./output";
-import type { Tuned } from "./sampling";
-import type { ThinkingRequest } from "./thinking";
+import { tuned } from "./sampling";
+import { thinkingRequest } from "./thinking";
 import { appNote } from "./app-note";
 
 export { applyStored, estimateTokens };
@@ -72,34 +75,28 @@ export function carryCounts(sent: readonly Message[], messages: readonly AppUIMe
   }
 }
 
-/** What every summary call needs: the model and runtime it goes to, how it thinks, and where its usage is counted. */
-interface SummaryCall {
-  model: Parameters<typeof makeRequest>[0]["model"];
-  layer: typeof import("./chat").layer;
+interface SummaryOptions {
+  body: ChatRequest;
   signal: AbortSignal;
-  /** The chat's thinking setting, as the runtime takes it. */
-  thinking?: ThinkingRequest;
-  /** Whether that setting thinks, for how the output kept free is shared. */
+  /** The chat model's plan, also used for the size of the ledger that the chat receives. */
+  budget: Budget;
+  ratio: number;
   thinks: boolean;
-  /** Shares the server's request slots with the conversation. */
-  connection?: RuntimeConnection;
-  /** The request fields for an output of at most this many tokens, with the chat's sampling. */
-  tune?: (maxTokens?: number) => Tuned;
-  /** How the runtime's counts compared with the estimate, for what has no count of its own. */
-  ratio?: number;
-  /** Each summary call's usage, for the reply it was made for. */
+  /** The chat model was asked to stop thinking after a loop. */
+  forceThinkingOff?: boolean;
   onUsage?: (usage: FinishUsage, call: CallInfo) => void;
-  /** What the person asked the summary to keep, as `/compact <what to keep>` says it. */
   focus?: string;
 }
 
-interface Options extends SummaryCall {
+interface Options extends SummaryOptions {
   messages: AppUIMessage[];
-  contextWindow?: number;
+  /** An interrupted reply can carry the stored summary and is sent separately as the continuation's prefix. */
+  stored?: ReturnType<typeof applyStored>;
   /** Estimated tokens the request adds besides the conversation: system prompt, tool definitions, run steps. */
   system: number;
-  /** Tokens the next call keeps free for its output (budget.reserve), which a summary call keeps free as well. */
-  reserve?: number;
+  start: ResolvedCompactionStart;
+  /** Input after lowering to the model protocol, when already measured. */
+  input?: number;
   /** Receives the `data-compaction` part; a forced compaction returns it instead. */
   writer?: UIMessageStreamWriter<AppUIMessage>;
   /** Summarize now, as /compact asks, even when the history still fits. */
@@ -108,19 +105,6 @@ interface Options extends SummaryCall {
 
 /** Why a history was left as it was: too little to summarize, small enough, or the summary was unusable. */
 export type CompactSkip = "short" | "fits" | "failed";
-
-const PROMPT = (words: number, focus?: string) =>
-  [
-    "Summarize this conversation so it can continue without the original messages.",
-    // Requests marked done or open: listed bare, a request already carried out read to the next reply as the task at hand.
-    "Use these headings, leaving out any with nothing under it: Requests (each marked done or open), Decisions, Files and what changed, Commands and results, Findings, Still to do.",
-    "Keep names, numbers, file paths and the user's preferences exactly as written.",
-    "When an earlier summary is given, keep its points unless the conversation changed them.",
-    `Write in the conversation's language, in short bullet points, at most about ${words} words.`,
-    focus?.trim() ? `The user asked this summary to keep in particular: ${focus.trim().slice(0, 600)}` : "",
-  ]
-    .filter(Boolean)
-    .join(" ");
 
 // ------------------------------------------------------------------ the ledger
 
@@ -181,62 +165,85 @@ function callLine(name: string, input: unknown) {
 
 // ------------------------------------------------------------------ summarizing
 
-interface Item {
-  text: string;
-  tokens: number;
+/** Cuts at a paragraph or line break in the latter half when possible. */
+function splitAt(text: string, size: number): [string, string] | undefined {
+  const head = text.slice(0, size);
+  const at = head.lastIndexOf("\n") + 1;
+  let cut = at > size / 2 ? at : size;
+  // Do not split a Unicode character between its two UTF-16 code units.
+  if (/[\uD800-\uDBFF]$/.test(text.slice(0, cut)) && /^[\uDC00-\uDFFF]/.test(text.slice(cut))) cut--;
+  return cut > 0 && cut < text.length ? [text.slice(0, cut), text.slice(cut)] : undefined;
 }
 
-/** A text in parts of about `size` characters, cut where a paragraph or a line ends when it can be. */
-function splitLong(text: string, size: number) {
-  const parts: string[] = [];
-  let rest = text;
-  while (rest.length > size) {
-    const head = rest.slice(0, size);
-    const at = Math.max(head.lastIndexOf("\n\n"), head.lastIndexOf("\n"));
-    // A break in the latter half keeps parts near the size; without one the text is cut at the size.
-    const cut = at > size / 2 ? at : size;
-    parts.push(rest.slice(0, cut));
-    rest = rest.slice(cut).replace(/^\n+/, "");
+/** Finds the longest prefix that fits; an unsplittable character fails the summary. */
+function splitToFit(text: string, free: number, cost: (text: string) => number) {
+  let low = 0;
+  let high = text.length;
+  while (low < high) {
+    const middle = Math.ceil((low + high) / 2);
+    if (cost(text.slice(0, middle)) <= free) low = middle;
+    else high = middle - 1;
   }
-  if (rest) parts.push(rest);
-  return parts;
+  return splitAt(text, low);
 }
 
-/** An item in parts of at most `room` tokens, its tokens shared by length. */
-function splitItem(item: Item, room: number): Item[] {
-  const count = Math.ceil(item.tokens / Math.max(1, room));
-  const texts = splitLong(item.text, Math.ceil(item.text.length / count));
-  return texts.map((text) => ({ text, tokens: Math.ceil((item.tokens * text.length) / Math.max(1, item.text.length)) }));
+async function summarize(items: string[], previous: string, call: SummaryOptions) {
+  if (!items.length) return undefined;
+  const target = call.body.summaryModel;
+  if (target?.connection && target.runtimeModelId) {
+    try {
+      const body = await withLiveWindow({
+        ...target,
+        approval: call.body.approval,
+        webSearch: false,
+        messages: [],
+        compaction: call.body.compaction,
+      });
+      const thinks = Boolean(body.reasoningSupported) && !thinkingOff(body);
+      const { budget, ratio } = await measure(body, "", [], thinks);
+      return await foldSummary(items, previous, { ...call, body, thinks, budget, ratio, forceThinkingOff: false });
+    } catch (error) {
+      if (call.signal.aborted || failureKind(error) !== "missing") throw error;
+    }
+  }
+  const { budget, ratio } = await measure(call.body, "", [], call.thinks);
+  return foldSummary(items, previous, { ...call, budget, ratio });
 }
 
-/** A runtime's refusal of a request too long for its window, as the profile reads one (profile/models.windowFromError). */
-const tooLong = (error: unknown) => /context|n_ctx|max_model_len|too long|exceed/i.test(error instanceof Error ? error.message : String(error));
-
-/** Folds the items into the summary so far, as many at a time as the window leaves room for. Undefined when a piece failed. */
-async function summarize(items: Item[], previous: string, contextWindow: number | undefined, reserve: number | undefined, call: SummaryCall) {
-  const window = contextWindow ?? UNKNOWN_WINDOW;
-  const ratio = call.ratio ?? 1;
-  // The output kept free is the one every call of this model keeps; the summary's own length is its share of it.
-  const room = Math.min(window, reserve || budgetFor(window, undefined, call.thinks).reserve);
+/** Folds as many projected text items as fit into each summary call. */
+async function foldSummary(items: string[], previous: string, call: SummaryOptions) {
+  const { body, budget, ratio, signal, thinks } = call;
+  const window = budget.window || UNKNOWN_WINDOW;
+  const room = budget.window ? budget.reserve : window - resolveCompactionStart({
+    window, model: body, reserve: budgetFor(window, undefined, thinks).reserve, auto: false,
+  }).hardCeiling!;
   const length = Math.min(room, Math.floor(window * SUMMARY));
-  // Thinking takes what the summary leaves of the output, so it cannot use the summary's room; thinking off, a model
-  // that thinks anyway is held as any call is (guarded.capsFor).
-  const caps = call.thinks && room > length ? { reasoning: room - length, text: length, total: room } : { ...capsFor(room), text: length };
+  if (!length) return undefined;
+  // Thinking takes what the summary leaves of the output.
+  const caps = thinks && room > length ? { reasoning: room - length, text: length, total: room } : { ...capsFor(room), text: length };
   const words = Math.max(60, Math.floor(length * 0.6));
+  const instructions = body.compaction?.instructions;
+  const prompt = PROMPT(words, typeof instructions === "string" ? instructions : undefined, call.focus);
+  const thinking = await thinkingRequest(body, thinks, call.forceThinkingOff);
+  const sent = tuned(body, thinks, { maxTokens: room });
+  const model = modelFor(body);
+  const cost = (text: string) => Math.ceil(estimateText(`${text}\n\n`) * ratio);
   const queue = [...items];
   let summary = previous;
   while (queue.length) {
-    const head = (text: string) => `${PROMPT(words, call.focus)}\n\n${text ? `Earlier summary:\n${text}\n\n` : ""}Conversation:\n`;
-    const free = window - room - Math.ceil(estimateText(head(summary)) * ratio);
-    if (free <= 0) return undefined;
-    if (queue[0].tokens > free) queue.splice(0, 1, ...splitItem(queue[0], free));
-    const piece: Item[] = [];
+    const prefix = `${summary ? `Earlier summary:\n${summary}\n\n` : ""}Conversation:\n`;
+    const free = window - room - requestTokens(prompt, [Message.user(prefix)], ratio);
+    if (cost(queue[0]) > free) {
+      const parts = splitToFit(queue[0], free, cost);
+      if (!parts) return undefined;
+      queue.splice(0, 1, ...parts);
+    }
+    const piece: string[] = [];
     let used = 0;
-    while (queue.length && used + queue[0].tokens <= free) {
-      used += queue[0].tokens;
+    while (queue.length && used + cost(queue[0]) <= free) {
+      used += cost(queue[0]);
       piece.push(queue.shift()!);
     }
-    const sent = call.tune?.(room) ?? { generation: { maxTokens: room } };
     let response: Awaited<ReturnType<typeof guardedStream>> | undefined;
     while (!response) {
       try {
@@ -244,33 +251,33 @@ async function summarize(items: Item[], previous: string, contextWindow: number 
           input: makeRequest(
             withBody(
               {
-                model: call.model,
-                system: PROMPT(words, call.focus),
-                messages: [Message.user([summary ? `Earlier summary:\n${summary}` : "", `Conversation:\n${piece.map((item) => item.text).join("\n\n")}`].filter(Boolean).join("\n\n"))],
-                ...call.thinking,
+                model,
+                system: prompt,
+                messages: [Message.user(prefix + piece.join("\n\n"))],
+                ...thinking,
                 ...(sent.generation ? { generation: sent.generation } : {}),
               },
               sent.body
             )
           ),
-          layer: call.layer,
-          connection: call.connection,
-          signal: call.signal,
+          layer,
+          connection: body.connection,
+          signal,
           caps,
           onUsage: call.onUsage,
         });
       } catch (error) {
-        // Refused as too long, the piece drops its oldest message and goes again; a single message is halved.
-        if (call.signal.aborted || !tooLong(error) || !piece.length) throw error;
-        if (piece.length > 1) piece.shift();
-        else if (piece[0].tokens > 1) {
-          const [first, ...later] = splitItem(piece[0], Math.ceil(piece[0].tokens / 2));
-          piece.splice(0, 1, first);
-          queue.unshift(...later);
-        } else return undefined;
+        if (signal.aborted || failureKind(error) !== "overflow") throw error;
+        // Retry the oldest prefix and return all of the remainder to the front of the queue.
+        if (piece.length > 1) queue.unshift(...piece.splice(Math.ceil(piece.length / 2)));
+        else {
+          const parts = splitAt(piece[0], Math.floor(piece[0].length / 2));
+          if (!parts) return undefined;
+          piece[0] = parts[0];
+          queue.unshift(parts[1]);
+        }
       }
     }
-    // A summary that looped or ran too long is not used.
     const next = response.stopped ? "" : response.text.trim();
     if (!next) return undefined;
     summary = next;
@@ -301,23 +308,22 @@ const changedIn = (messages: readonly AppUIMessage[]) =>
  * Returns the history to send: the stored or new summary, then the message being answered and what follows it.
  * `data` is set when a new summary was made, and `skipped` says why not otherwise.
  */
-export async function compactHistory({ messages, contextWindow, system, reserve = 0, writer, force, ...call }: Options): Promise<{
+export async function compactHistory({ messages, stored = applyStored(messages), system, start, input, writer, force, ...call }: Options): Promise<{
   summary?: string;
   rest: AppUIMessage[];
   data?: CompactionData;
   skipped?: CompactSkip;
 }> {
-  const stored = applyStored(messages);
-  const ratio = call.ratio ?? 1;
+  const { budget, ratio } = call;
   const counts = countedMessageTokens(messages);
   const tokens = (message: AppUIMessage) => counts.get(message.id) ?? Math.ceil(estimateTokens(message) * ratio);
-  const limit = contextWindow && contextWindow >= 1024 ? contextWindow : undefined;
+  const limit = budget.window;
   const size = (list: AppUIMessage[]) => list.reduce((total, message) => total + tokens(message), 0);
   const summaryTokens = stored.summary ? Math.ceil(estimateText(stored.summary) * ratio) : 0;
   const total = Math.ceil(system * ratio) + summaryTokens + size(stored.rest);
   const unchanged = (skipped: CompactSkip) => ({ summary: stored.summary, rest: stored.rest, skipped });
   if (stored.rest.length < 3) return unchanged("short");
-  if (!force && (!limit || total + reserve <= limit)) return unchanged("fits");
+  if (!force && !shouldCompact(input ?? total, start)) return unchanged("fits");
 
   // Everything before the message being answered is summarized; that message and what follows stay word for word.
   const latest = stored.rest.findLastIndex((message) => message.role === "user");
@@ -326,20 +332,19 @@ export async function compactHistory({ messages, contextWindow, system, reserve 
   if (!older.length) return unchanged("short");
 
   const earlier = splitSummary(stored.summary);
-  const items = older.map((message) => ({ text: conversationLine(message), tokens: tokens(message) }));
-  const prose = await summarize(items, earlier.prose, limit, reserve, call);
+  const prose = await summarize(older.map(conversationLine), earlier.prose, call);
   if (!prose) return unchanged("failed");
   const said = [
-    ...earlier.ledger.said.map((text) => ({ text, tokens: Math.ceil(estimateText(text) * ratio) })),
-    ...older.filter((message) => message.role === "user").map((message) => ({ text: textOf(message), tokens: tokens(message) })),
-  ].filter((item) => item.text.trim());
-  const ledger: Ledger = { said: keepSaid(said, limit ?? UNKNOWN_WINDOW), changed: [...new Set([...earlier.ledger.changed, ...changedIn(older)])] };
+    ...earlier.ledger.said,
+    ...older.filter((message) => message.role === "user").map(textOf),
+  ].filter((text) => text.trim()).map((text) => ({ text, tokens: Math.ceil(estimateText(text) * ratio) }));
+  const ledger: Ledger = { said: keepSaid(said, limit || UNKNOWN_WINDOW), changed: [...new Set([...earlier.ledger.changed, ...changedIn(older)])] };
   const summary = `${prose}${ledgerText(ledger)}`;
   const rest = stored.rest.slice(stored.rest.length - kept);
   const after = Math.ceil(system * ratio) + Math.ceil(estimateText(summary) * ratio) + size(rest);
   // A summary that leaves the request as large as it was would only be made again on the next request.
   if (!force && after >= total) return unchanged("failed");
-  const data: CompactionData = { summary, compacted: older.length, before: total, after, limit: limit ?? 0, upTo: older.at(-1)!.id };
+  const data: CompactionData = { summary, compacted: older.length, before: total, after, limit, upTo: older.at(-1)!.id };
   writer?.write({ type: "data-compaction", id: `compaction-${data.upTo}`, data });
   return { summary, rest, data };
 }
@@ -386,13 +391,10 @@ function stepsNoteOf(message: Message | undefined) {
   return { text, without: Message.make({ ...message, content: message.content.filter((_, at) => at !== index) }) };
 }
 
-interface StepsOptions extends SummaryCall {
+interface StepsOptions extends SummaryOptions {
   history: Message[];
   /** Messages before this index are the conversation; the steps follow. */
   from: number;
-  contextWindow?: number;
-  /** The output kept free (budget.reserve). */
-  reserve?: number;
   /** Files the task changed, kept in the ledger. */
   written: string[];
   /** What the app puts back after the summary: the current state of changed files, the plan and the to-do list. */
@@ -404,21 +406,17 @@ interface StepsOptions extends SummaryCall {
  * message carries the summary from then on. Returns the new history, or undefined when there were no steps or the
  * summary failed.
  */
-export async function compactSteps({ history, from, contextWindow, reserve, written, state, ...call }: StepsOptions): Promise<Message[] | undefined> {
+export async function compactSteps({ history, from, written, state, ...call }: StepsOptions): Promise<Message[] | undefined> {
   const steps = history.slice(from);
   if (!steps.some((message) => message.role === "assistant")) return undefined;
-  const ratio = call.ratio ?? 1;
+  const { budget, ratio } = call;
   const prefix = history.slice(0, from);
   const carried = stepsNoteOf(prefix.at(-1));
   const earlier = splitSummary(carried?.text);
-  const items = steps.flatMap((message) => {
-    const text = stepLine(message);
-    return text ? [{ text, tokens: tokensOf(message, ratio) }] : [];
-  });
-  const prose = await summarize(items, earlier.prose, contextWindow, reserve, call);
+  const prose = await summarize(steps.map(stepLine).filter(Boolean), earlier.prose, call);
   if (!prose) return undefined;
   const said = [...earlier.ledger.said, ...answersIn(steps)].map((text) => ({ text, tokens: Math.ceil(estimateText(text) * ratio) }));
-  const ledger: Ledger = { said: keepSaid(said, contextWindow ?? UNKNOWN_WINDOW), changed: [...new Set([...earlier.ledger.changed, ...written])] };
+  const ledger: Ledger = { said: keepSaid(said, budget.window || UNKNOWN_WINDOW), changed: [...new Set([...earlier.ledger.changed, ...written])] };
   const note = `${STEPS_NOTE} Summary:\n${prose}${ledgerText(ledger)}${state ? `\n\n${state}` : ""}${STEPS_END}`;
   const last = carried?.without ?? prefix.at(-1);
   // Riding on the last user message keeps the roles in turn, as chat templates expect.

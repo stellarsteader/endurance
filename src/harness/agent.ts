@@ -28,7 +28,7 @@ import { Message, ToolCallPart, type ContentPart, type LLMEvent } from "./vendor
 import { request as makeRequest } from "./vendor/llm/llm";
 import { addSideUsage, hasFileText, identity, imageNote, imageRejected, IMAGES_LEFT_OUT, layer, modelFor, rejectedReasoningField, requestText, thinkingOff, todayNote, toMessages, validate, withoutNewImages, type ChatRequest } from "./chat";
 import { thinkingRequest } from "./thinking";
-import { learnOutput, learnRatio, measure, modelProfile, nextReserve, recheckWindow, windowFromError, withLiveWindow } from "./profile/models";
+import { learnOutput, learnRatio, measure, modelProfile, nextCompactionPlan, recheckWindow, windowFromError, withLiveWindow } from "./profile/models";
 import { findSkill, readSkill, skillBudget, skillCatalog } from "./skills";
 import { AccessDenied, Workspace } from "./workspace-tools";
 import { checkOnly, needsApproval, refusedHomePaths, runShell, sandboxed, shellAvailable, TIMEOUT_MS, triedNetwork } from "./shell";
@@ -37,7 +37,7 @@ import { MAX_KEY, commandKeys } from "../lib/command-key";
 import { applyStored, carryCounts, compactHistory, compactSteps, stateNote, summaryMessage, type State } from "./compaction";
 import { earlierState, noteChars, openPlanFromLastReply, planText } from "./earlier";
 import { APP_NOTE_GUIDE, appNote, quoteTags } from "./app-note";
-import { budgetFor, calibrate, charsFor, LEAST_RESULT, clearResults, countedTokens, inputLimit, isCleared, isEstimatedPrompt, measuredTokens, messageTokens, resultRoom, RESULT_PREFIX, wholePrompt, type Anchor, type Budget } from "./budget";
+import { calibrate, charsFor, LEAST_RESULT, clearResults, countedTokens, inputLimit, isCleared, isEstimatedPrompt, measuredTokens, messageTokens, resultRoom, RESULT_PREFIX, wholePrompt, type Anchor } from "./budget";
 import { guardedStream, type CallInfo, type StreamedToolCall } from "./guarded";
 import { outputPlan, withBody } from "./output";
 import { tuned } from "./sampling";
@@ -45,12 +45,13 @@ import { Stopped } from "./loop-guard";
 import { thinkingCall } from "./reasoning";
 import { streamReply } from "./reply";
 import { chatWaits, concurrency, currentCall, runAs } from "./limit";
+import { shouldCompact } from "../lib/compaction-settings";
 import { continueAnswer } from "./continuation";
-import { documentize, hasLarge, makeDocument, pieceTokens, type Document } from "./documents";
+import { documentize, makeDocument, pieceTokens, type Document } from "./documents";
 import { hasAttachments, readAttachments } from "./attachments";
 import { endpoint } from "./runtime";
 import { brokenArguments, markupStart, recoverCalls, singleCallTemplate, unsupportedTools } from "./tool-support";
-import { describeFailure } from "./failure";
+import { CompactionRequired, describeFailure, requireContextFit } from "./failure";
 import { argsOf, definitions, isTool, kindOf, LEAST_TODOS, MAX_QUESTIONS, MAX_SUBAGENTS, mergeTodos, missing, planOf, questionOf, runTool, toolGuide, wording, type Args, type Outcome, type Source, type ToolName } from "./tools";
 import { estimateText, IMAGE_TOKENS } from "../lib/token-estimate";
 import { fitInstructions } from "./instructions";
@@ -529,7 +530,7 @@ interface Env {
    * Makes the request smaller with a summary, oldest first: the conversation before this request, once, then the
    * run's earlier steps. Changes the run's history; false when there was nothing left to summarize.
    */
-  compact?: (run: Run, budget: Budget) => Promise<boolean>;
+  compact?: (run: Run, plan: Awaited<ReturnType<typeof measure>>) => Promise<boolean>;
   /** Runs delegate_task and use_skill, which need the coordinator's state. */
   special?: (call: StreamedToolCall, name: ToolName, args: Args, room: number) => Promise<Outcome>;
   /**
@@ -906,10 +907,11 @@ function clearedResult(run: Run, id: string) {
  * Fits the next request in the window, right before it is sent: old tool results of the run are cleared first,
  * then summaries are made, a few at most per answer, each one required to shrink the request.
  */
-async function makeRoom(run: Run, env: Env, budget: Budget, extra: number, added = 0) {
-  const size = () => countedTokens(run.system, run.history, run.ratio, extra, run.anchor, added);
+async function makeRoom(run: Run, env: Env, system: string, plan: Awaited<ReturnType<typeof measure>>, extra: number, added = 0) {
+  const { budget, compaction } = plan;
+  const size = () => countedTokens(system, run.history, run.ratio, extra, run.anchor, added);
   const fit = () => {
-    const fitted = clearResults(run.system, run.history, run.from, budget, run.ratio, (id) => run.labels.get(id) ?? "A tool ran", extra, run.anchor, added);
+    const fitted = clearResults(system, run.history, run.from, budget, run.ratio, (id) => run.labels.get(id) ?? "A tool ran", extra, run.anchor, added);
     run.history = fitted.history;
     if (fitted.cleared) {
       run.cleared += fitted.cleared;
@@ -919,16 +921,23 @@ async function makeRoom(run: Run, env: Env, budget: Budget, extra: number, added
     return fitted.fits;
   };
   // A request the runtime refused is made smaller even where the estimate says it fits: the estimate was low.
-  let fits = fit() && !(run.overflowed && env.compact);
+  let fits = fit();
+  const refused = run.overflowed && Boolean(env.compact);
   run.overflowed = false;
-  while (!fits && env.compact && run.compactions < MAX_COMPACTIONS) {
+  if (!compaction.auto) {
+    if (!fits) throw new CompactionRequired();
+    return true;
+  }
+  if (refused) fits = false;
+  let needed = !fits || shouldCompact(size(), compaction);
+  while (needed && env.compact && run.compactions < MAX_COMPACTIONS) {
     run.compactions++;
     const before = size();
-    if (!(await env.compact(run, budget))) break;
+    if (!(await env.compact(run, plan))) break;
     run.anchor = undefined;
     fits = fit();
-    // A summary that barely shrank the request would only be followed by another like it.
-    if (!fits && size() > before * SHRINK) break;
+    // Only a hard overflow merits another summary at the same decision site.
+    needed = !fits && size() <= before * SHRINK;
   }
   return fits;
 }
@@ -948,7 +957,9 @@ async function drive(run: Run, env: Env, pending: StreamedToolCall[] = []): Prom
     // The same system prompt on every call of the run, the last one included, so the runtime keeps it cached.
     const system = run.native || !names.length ? run.system : `${run.system}\n\n${jsonGuide(names)}`;
     const plan = await measure(body, system, run.history, thinks, final ? 0 : extra, run.anchor);
-    const fits = await makeRoom(run, env, plan.budget, final ? 0 : extra);
+    if (env.coordinator) env.writer.write({ type: "message-metadata", messageMetadata: { compaction: plan.compaction } });
+    const added = final ? Math.ceil(messageTokens(Message.user(ANSWER_NOW)) * run.ratio) : 0;
+    const fits = await makeRoom(run, env, system, plan, final ? 0 : extra, added);
     const last = final || !fits;
     if (!fits) env.view.blocked?.("Context window full", "Answering with what was found so far");
     run.turn++;
@@ -1311,7 +1322,10 @@ async function nativeTurn(
   run.lastOutput = undefined;
   const history = singleCall.has(toolKey(body)) ? oneCallPerMessage(run.history) : run.history;
   const messages = closing ? [...history, Message.user(closing)] : history;
-  const plan = await measure(body, system, messages, thinks, extra, run.anchor);
+  // The anchor does not include the added closing message or changes to the message shape.
+  const anchor = messages === run.history ? run.anchor : undefined;
+  const plan = await measure(body, system, messages, thinks, extra, anchor);
+  requireContextFit(body.compaction?.auto, plan.budget, plan.input);
   const output = outputPlan(body.runtime, plan.budget, plan.input, plan.cap, thinks, false, body.connection.managed);
   const sent = tuned(body, thinks, output);
   const input = makeRequest(
@@ -1419,7 +1433,8 @@ async function nativeTurn(
         addUsage(run.usage, usage, call);
         run.usage.reply = undefined;
       },
-      makeRoom: (answer) => roomToContinue(run, env, system, answer),
+      makeRoom: (answer, plan) => roomToContinue(run, env, system, answer, plan),
+      onRefit: (fit) => continuationRefit(run, env, fit),
     });
     if (!end.stopped && !end.full) return { kind: "answered", text };
     env.view.note(end.stopped ?? new Stopped("text", "limit"), false);
@@ -1444,10 +1459,16 @@ async function nativeTurn(
 }
 
 /** Room to continue an answer of `answer` tokens: older results cleared, then the conversation summarized once. */
-async function roomToContinue(run: Run, env: Env, system: string, answer: number) {
-  const { budget } = await measure(env.body, system, run.history, false, 0, run.anchor);
-  await makeRoom(run, env, budget, 0, answer);
+async function roomToContinue(run: Run, env: Env, system: string, answer: number, plan: Awaited<ReturnType<typeof measure>>) {
+  if (env.coordinator) env.writer.write({ type: "message-metadata", messageMetadata: { compaction: plan.compaction } });
+  await makeRoom(run, env, system, plan, 0, answer);
   return run.history;
+}
+
+function continuationRefit(run: Run, env: Env, fit: Awaited<ReturnType<typeof recheckWindow>>) {
+  run.usage.window = fit.window;
+  run.anchor = undefined;
+  env.view.refit?.(fit);
 }
 
 /**
@@ -1507,6 +1528,10 @@ async function jsonTurn(run: Run, env: Env, system: string): Promise<"answer" | 
  * prompt, asked for plain text by a last user message rather than a changed prompt.
  */
 async function answerAfterJson(run: Run, env: Env, system: string): Promise<LoopEnd> {
+  const closing = Message.user(WRITE_ANSWER);
+  const thinks = !run.thinkingOff && !thinkingOff(env.body) && Boolean(env.body.reasoningSupported);
+  const plan = await measure(env.body, system, run.history, thinks);
+  await makeRoom(run, env, system, plan, 0, Math.ceil(messageTokens(closing) * run.ratio));
   if (!env.view.text) {
     // A subagent's report is its last call's text; nothing streams to the reply.
     const end = await nativeTurn(run, env, system, undefined, false, 0, WRITE_ANSWER);
@@ -1515,11 +1540,15 @@ async function answerAfterJson(run: Run, env: Env, system: string): Promise<Loop
   await streamReply({
     body: env.body,
     system,
-    messages: [...run.history, Message.user(WRITE_ANSWER)],
+    messages: [...run.history, closing],
     writer: env.writer,
     signal: env.signal,
     onUsage: (usage, call) => addUsage(run.usage, usage, call),
-    makeRoom: (answer) => roomToContinue(run, env, system, answer),
+    makeRoom: async (answer, plan) => [
+      ...await roomToContinue(run, env, system, answer + Math.ceil(messageTokens(closing) * plan.ratio), plan),
+      closing,
+    ],
+    onRefit: (fit) => continuationRefit(run, env, fit),
   });
   return { kind: "answered", text: "" };
 }
@@ -1745,7 +1774,7 @@ export async function agentResponse(request: Request) {
 
   const stream = createUIMessageStream<AppUIMessage>({
     originalMessages: raw.messages,
-    onError: describeFailure,
+    onError: (error) => describeFailure(error, raw.compaction?.auto),
     execute: ({ writer }) =>
       runAs({ chat: chatId, kind: "chat", ...chatWaits((part) => writer.write(part)) }, async () => {
       const started = resumed?.run.started ?? Date.now();
@@ -1848,21 +1877,20 @@ export async function agentResponse(request: Request) {
           const label = `Opened ${document.name.replace(/^The /, "the ")} as a document`;
           cot.steps.push({ id: `document-${document.id}`, kind: "read", label, doneLabel: label, status: "complete", note: `${document.pieces.length} pieces` });
         }
-        const ratio = (await modelProfile(body)).ratio;
+        const names = toolsFor(abilities, true);
+        const stored = applyStored(readable);
+        const history = [
+          ...(stored.summary ? [summaryMessage(stored.summary, names.length > 0)] : []),
+          ...toMessages(stored.rest, { vision: body.visionSupported, window: body.contextWindow }),
+        ];
+        carryCounts(history, body.messages);
+        const initialSystem = native || !names.length ? system : `${system}\n\n${jsonGuide(names)}`;
+        const extra = estimateText(JSON.stringify(definitions(names, (body.skillCatalog ?? []).map((skill) => skill.name))));
+        const { budget, ratio, compaction, input } = await measure(body, initialSystem, history, thinks, extra);
+        writer.write({ type: "message-metadata", messageMetadata: { compaction } });
         const compacted = await compactHistory({
-          messages: readable,
-          contextWindow: body.contextWindow,
-          system: estimateText(system) + estimateText(JSON.stringify(definitions(toolsFor(abilities, true)))),
-          reserve: plan.budget.reserve,
-          model: modelFor(body),
-          layer,
-          signal: request.signal,
-          writer,
-          thinking: await thinkingRequest(body, thinks),
-          thinks,
-          ratio,
-          connection: body.connection,
-          tune: (maxTokens) => tuned(body, thinks, { maxTokens }),
+          body, messages: readable, system: estimateText(initialSystem) + extra,
+          start: compaction, budget, ratio, input, thinks, signal: request.signal, writer,
           onUsage: (reported, call) => addSideUsage(usage, reported, call),
         });
         // A summary comes with the current state of what it covered, read now rather than remembered.
@@ -2047,18 +2075,16 @@ export async function agentResponse(request: Request) {
         coordinator: true,
         maxTurns: MAX_TURNS,
         view,
-        compact: async (run, budget) => {
+        compact: async (run, { budget, compaction }) => {
           // A summary made for this answer counts in what the answer took; the window stays the answer's own.
           const thinks = !run.thinkingOff && !thinkingOff(body) && Boolean(body.reasoningSupported);
           const call = {
-            model: modelFor(body),
-            layer,
+            body,
             signal: request.signal,
-            thinking: await thinkingRequest(body, thinks, run.thinkingOff),
             thinks,
+            forceThinkingOff: run.thinkingOff,
             ratio: run.ratio,
-            connection: body.connection,
-            tune: (maxTokens?: number) => tuned(body, thinks, { maxTokens }),
+            budget,
             onUsage: (reported: Parameters<typeof addSideUsage>[1], info: Parameters<typeof addSideUsage>[2]) => addSideUsage(run.usage, reported, info),
           };
           const earlier = earlierState(body.messages);
@@ -2074,7 +2100,7 @@ export async function agentResponse(request: Request) {
           // The conversation before this request is the oldest part, so it goes first, once.
           if (!run.conversationCompacted) {
             run.conversationCompacted = true;
-            const result = await compactHistory({ ...call, messages: body.messages, contextWindow: body.contextWindow, system: estimateText(run.system), reserve: budget.reserve, writer: env.writer, force: true });
+            const result = await compactHistory({ ...call, messages: body.messages, system: estimateText(run.system), start: compaction, writer: env.writer, force: true });
             if (result.data) {
               const conversation = [summaryMessage([result.summary!, await state()].filter(Boolean).join("\n\n"), true), ...toMessages(result.rest, { vision: body.visionSupported, window: body.contextWindow })];
               carryCounts(conversation, body.messages);
@@ -2084,7 +2110,7 @@ export async function agentResponse(request: Request) {
             }
           }
           // Then the run's own steps, as Codex keeps only the user's messages.
-          const history = await compactSteps({ ...call, history: run.history, from: run.from, contextWindow: body.contextWindow, reserve: budget.reserve, written: run.written, state: await state() });
+          const history = await compactSteps({ ...call, history: run.history, from: run.from, written: run.written, state: await state() });
           if (!history) return false;
           run.history = history;
           const label = "Summarized earlier steps to make room";
@@ -2195,8 +2221,9 @@ export async function agentResponse(request: Request) {
         run.history[at] = toMessages(withoutNewImages([last!]), { vision: body.visionSupported })[0];
         writer.write({ type: "data-toast", data: { message: IMAGES_LEFT_OUT }, transient: true });
         end = await drive(run, env, pending);
+      } finally {
+        closeText();
       }
-      closeText();
       // What the latest main call's prompt held, part by part, with the tools it was offered.
       const partsOf = (text: string) => {
         const tools = estimateText(JSON.stringify(definitions(toolsFor(abilities, true), (body.skillCatalog ?? []).map((skill) => skill.name))));
@@ -2215,20 +2242,20 @@ export async function agentResponse(request: Request) {
       if (cot.steps.length) publish();
       const breakdown = partsOf(end.text);
       // Where the meter warns that older turns will be summarized, as the next request will plan it.
-      const reserve = await nextReserve(body, !thinkingOff(body) && Boolean(body.reasoningSupported));
-      if (reserve) usage.reserve = reserve;
-      writer.write({ type: "finish", finishReason, messageMetadata: { model: body.model, durationMs: Date.now() - started, usage, ...(breakdown ? { breakdown } : {}) } });
+      const compaction = await nextCompactionPlan(body, !run.thinkingOff && !thinkingOff(body) && Boolean(body.reasoningSupported));
+      if (compaction.reserve !== undefined) usage.reserve = compaction.reserve;
+      writer.write({ type: "finish", finishReason, messageMetadata: { model: body.model, durationMs: Date.now() - started, usage, compaction, ...(breakdown ? { breakdown } : {}) } });
     }),
   });
   return createUIMessageStreamResponse({ stream });
 }
 
+/** Large messages also use the agent, after chatResponse measures the live budget. */
 export const usesAgent = (body: Partial<AgentRequest>) =>
   Boolean(
     body.runtime &&
       (body.webSearch ||
       (body.workspace?.folders?.length ?? 0) > 0 ||
       (body.skills?.length ?? 0) > 0 ||
-      hasAttachments(body.messages ?? []) ||
-      hasLarge(body.messages ?? [], budgetFor(body.contextWindow, undefined, false)))
+      hasAttachments(body.messages ?? []))
   );

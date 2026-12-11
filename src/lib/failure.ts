@@ -13,6 +13,8 @@ export type FailureKind =
   | "memory"
   /** The request did not fit the model's context window. */
   | "overflow"
+  /** Automatic compaction is disabled; offer manual compaction. */
+  | "compactRequired"
   /** The runtime cannot take this model's tool calls. */
   | "tools"
   /** The model stopped sending output, or never started. */
@@ -27,7 +29,11 @@ export type FailureKind =
   | "insecure"
   | "other";
 
-const KINDS: readonly FailureKind[] = ["unreachable", "missing", "memory", "overflow", "tools", "silent", "busy", "auth", "notChat", "insecure", "other"];
+const KINDS: readonly FailureKind[] = ["unreachable", "missing", "memory", "overflow", "compactRequired", "tools", "silent", "busy", "auth", "notChat", "insecure", "other"];
+
+export type ChatFailure =
+  | { kind: "compactRequired"; message: string; action: "compact" }
+  | { kind: Exclude<FailureKind, "compactRequired">; message: string };
 
 export const tagFailure = (kind: FailureKind, message: string) => `[[${kind}]] ${message}`;
 
@@ -35,8 +41,12 @@ export const tagFailure = (kind: FailureKind, message: string) => `[[${kind}]] $
  * The kind and the readable message of a failure as the chat received it. Untagged text is "other", except
  * the HTTPS refusal, which the main process gives before a request reaches the chat worker.
  */
-export function readFailure(text: string): { kind: FailureKind; message: string } {
+export function readFailure(text: string): ChatFailure {
   const match = /^\[\[(\w+)\]\] ([\s\S]*)$/.exec(text);
-  if (match && KINDS.includes(match[1] as FailureKind)) return { kind: match[1] as FailureKind, message: match[2] };
+  if (match) {
+    const kind = match[1] as FailureKind;
+    if (kind === "compactRequired") return { kind, message: match[2], action: "compact" };
+    if (KINDS.includes(kind)) return { kind, message: match[2] };
+  }
   return { kind: text === HTTPS_REQUIRED ? "insecure" : "other", message: text };
 }

@@ -19,6 +19,7 @@ import { explainOverflow, learnOutput, learnRatio, measure } from "./profile/mod
 import { Stopped } from "./loop-guard";
 import { thinkingRequest } from "./thinking";
 import { wholePrompt } from "./budget";
+import { requireContextFit } from "./failure";
 
 export type ThinkMode = "together" | "separate" | "off";
 const MODES: ThinkMode[] = ["together", "separate", "off"];
@@ -71,6 +72,7 @@ async function guardedCall(call: Call) {
   // Only the sampling the person set for the model is sent; the rest stays the model's own or the runtime's.
   const thinks = call.think && wantsThinking(call.body) && Boolean(call.body.reasoningSupported);
   const measured = await measure(call.body, call.system, call.messages, thinks);
+  requireContextFit(call.body.compaction?.auto, measured.budget, measured.input);
   const output = outputPlan(call.body.runtime, measured.budget, measured.input, measured.cap, thinks, false, call.body.connection.managed);
   const sent = tuned(call.body, thinks, output);
   const input = makeRequest(

@@ -10,16 +10,14 @@ import { OllamaChat } from "./ollama-chat";
 import { Message, type ContentPart, type LLMEvent } from "./vendor/llm/schema";
 import type { ModelReasoningField } from "./vendor/llm/schema/options";
 import { endpoint } from "./runtime";
-import { carryCounts, compactHistory, summaryMessage } from "./compaction";
+import { applyStored, carryCounts, compactHistory, summaryMessage } from "./compaction";
 import { skillCatalog, type SkillEntry } from "./skills";
 import { streamReply } from "./reply";
-import { thinkingRequest } from "./thinking";
-import { measure, modelProfile, nextReserve, recheckWindow, windowFromError, withLiveWindow } from "./profile/models";
-import { budgetFor, isEstimatedPrompt } from "./budget";
+import { measure, nextCompactionPlan, recheckWindow, windowFromError, withLiveWindow } from "./profile/models";
+import { isEstimatedPrompt } from "./budget";
 import { hasLarge } from "./documents";
 import { hasAttachments, type Reader } from "./attachments";
 import { attachmentId, documentFormat, imageFormat, SENT_IMAGE_FORMATS } from "../lib/attachments";
-import { tuned } from "./sampling";
 import { describeFailure } from "./failure";
 import { chatWaits, runAs } from "./limit";
 import type { AppUIMessage, Approval, ChatSettings, Usage } from "../lib/types";
@@ -30,6 +28,7 @@ import { breakdownOf } from "./breakdown";
 import type { CallInfo } from "./guarded";
 import type { ThinkingSwitchChoice } from "../lib/thinking-switch";
 import type { SamplingSets } from "../lib/sampling";
+import type { CompactionSettings, ModelCompactionPreferences } from "../lib/compaction-settings";
 import { runtimeName, type RuntimeConnection, type RuntimeId, type ServerLocation } from "../lib/models";
 import { noteChars, replyNote } from "./earlier";
 import { APP_NOTE_GUIDE, appNote, builtPart, isBuilt, quoteTags } from "./app-note";
@@ -39,7 +38,7 @@ import { FILE_CONTENT_NOTE, fromFile } from "./untrusted";
 export const hasFileText = (messages: AppUIMessage[]) =>
   messages.some((message) => message.parts.some((part) => part.type === "file" && !part.mediaType.startsWith("image/") && !part.mediaType.startsWith("audio/")));
 
-export interface ChatRequest extends Omit<ChatSettings, "defaultApproval"> {
+export interface ChatRequest extends Omit<ChatSettings, "defaultApproval">, ModelCompactionPreferences {
   /** The chat's ID; a side chat has its own. Requests for the chat on screen go first (see ./limit). */
   id?: string;
   /** This chat's approval mode. */
@@ -72,6 +71,10 @@ export interface ChatRequest extends Omit<ChatSettings, "defaultApproval"> {
   thinkingSwitch?: ThinkingSwitchChoice;
   /** What the person set for this model's sampling in Models settings (lib/sampling); unset is the model's own. */
   sampling?: SamplingSets;
+  /** General preferences copied at send time. */
+  compaction?: Omit<CompactionSettings, "referenceWindow">;
+  /** Optional summary model, resolved from a saved connection by the main process. */
+  summaryModel?: SummaryModelTarget;
   /** The model that reads pages that are images in attached documents, with its connection set by the main process. */
   reader?: Reader;
   /** Enabled skills from Library, set by the main process. Paths stay in the harness. */
@@ -83,6 +86,10 @@ export interface ChatRequest extends Omit<ChatSettings, "defaultApproval"> {
   /** The chat's project, by name; the renderer sends it with the project's ID. */
   projectName?: string;
 }
+
+export type SummaryModelTarget = Pick<ChatRequest, "runtime" | "runtimeModelId" | "connection" | "connectionId" |
+  "model" | "modelName" | "reasoningSupported" | "thinking" | "effort" | "thinkingSwitch" | "sampling" |
+  "contextWindow" | "contextLimit" | "replyReserve">;
 
 /**
  * What a plain chat cannot do, said as facts. A chat with no project folders, no Internet Access
@@ -113,7 +120,7 @@ export function plainChatNote(body: Pick<ChatRequest, "projectName">) {
  * up; the window is what the later call saw; and since neither call wrote the whole reply, its own count is unknown.
  */
 /** The answer's usage with the summaries made for it added to its totals; the window stays the answer's. */
-const withSide = (answer: Usage, side: Usage): Usage => ({
+export const withSide = (answer: Usage, side: Usage): Usage => ({
   ...answer,
   input: answer.input + side.input,
   output: answer.output + side.output,
@@ -341,14 +348,23 @@ export function toMessages(input: AppUIMessage[], options: { vision?: boolean; w
     return Message.make({ id: message.id, role: message.role, content });
   });
 }
+/** Lowers the conversation sent beside a plain reply or its continuation. */
+export function plainConversation(body: ChatRequest, history: ReturnType<typeof applyStored>) {
+  const messages = [
+    ...(history.summary ? [summaryMessage(history.summary)] : []),
+    ...toMessages(history.rest, { vision: body.visionSupported, window: body.contextWindow }),
+  ];
+  carryCounts(messages, body.messages);
+  return messages;
+}
+
 export async function chatResponse(request: Request) {
   const raw = await request.json() as ChatRequest;
   validate(raw);
   // Converting first reports unsupported history (old demo tool results, images for a text-only model) before streaming.
   toMessages(raw.messages, { vision: raw.visionSupported });
   // Attached documents and text too long to send whole are read by the agent, which can read them in pieces.
-  const window = hasAttachments(raw.messages) ? undefined : ((await modelProfile(raw)).window ?? raw.contextWindow);
-  if (hasAttachments(raw.messages) || hasLarge(raw.messages, budgetFor(window, undefined, false))) {
+  if (hasAttachments(raw.messages) || hasLarge(raw.messages, (await measure(raw, "", [], false)).budget)) {
     const { agentResponse } = await import("./agent");
     return agentResponse(new Request(request.url, { method: "POST", body: JSON.stringify(raw), signal: request.signal }));
   }
@@ -360,7 +376,7 @@ export async function chatResponse(request: Request) {
   const side: Usage = { input: 0, output: 0, reasoning: 0, cached: 0 };
   const stream = createUIMessageStream<AppUIMessage>({
     originalMessages: raw.messages,
-    onError: describeFailure,
+    onError: (error) => describeFailure(error, raw.compaction?.auto),
     execute: ({ writer }) =>
       runAs({ chat: raw.id, kind: "chat", ...chatWaits((part) => writer.write(part)) }, async () => {
       writer.write({ type: "start", messageMetadata: { model: raw.model, createdAt: started } });
@@ -370,7 +386,6 @@ export async function chatResponse(request: Request) {
         () => writer.write({ type: "data-status", data: { state: "loading" }, transient: true }),
         (window) => writer.write({ type: "data-window", data: { window }, transient: true }),
       );
-      const model = modelFor(body);
       // A plain chat cannot load a skill itself: naming one sends the request through the agent, which can.
       const skills = skillCatalog(
         body.skillCatalog,
@@ -383,37 +398,44 @@ export async function chatResponse(request: Request) {
       const system = [identity(body), instructions.text, plainChatNote(body), APP_NOTE_GUIDE, imageNote(body), hasFileText(body.messages) ? FILE_CONTENT_NOTE : "", skills, todayNote()].filter(Boolean).join("\n\n");
       // What the request sent, for the context meter's parts (./breakdown).
       let sent: { messages: Message[]; summary?: Message } = { messages: [] };
-      const send = async (window: number | undefined) => {
-        // Summarized only when the conversation and the room this model's answers take would not fit.
-        const fitted = { ...body, contextWindow: window };
+      let window = body.contextWindow;
+      const send = async (sendWindow: number | undefined) => {
+        const fitted = { ...body, contextWindow: sendWindow };
         const thinks = Boolean(body.reasoningSupported) && !thinkingOff(body);
-        const { budget, ratio } = await measure(fitted, system, [], thinks);
-        // A summary thinks as the chat does, within the output every call of this model keeps free.
-        const compact = async (extra: number) => compactHistory({ messages: body.messages, contextWindow: budget.window || window, system: estimateText(system) + extra, reserve: budget.reserve, model, layer, signal: request.signal, writer, thinking: await thinkingRequest(body, thinks), thinks, ratio, connection: body.connection, tune: (maxTokens) => tuned(body, thinks, { maxTokens }), onUsage: (usage, call) => addSideUsage(side, usage, call) });
-        const conversation = (history: Awaited<ReturnType<typeof compact>>) => {
-          const sent = [...(history.summary ? [summaryMessage(history.summary)] : []), ...toMessages(history.rest, { vision: body.visionSupported, window: budget.window || window })];
-          carryCounts(sent, body.messages);
-          return sent;
-        };
-        const history = await compact(0);
-        // Older turns are summarized at most once per request, so a summary is never summarized again.
+        const stored = applyStored(body.messages);
+        const before = plainConversation(fitted, stored);
+        const plan = await measure(fitted, system, before, thinks);
+        writer.write({ type: "message-metadata", messageMetadata: { compaction: plan.compaction } });
+        const compact = (fit: typeof plan, extra = 0) => compactHistory({
+          body: fitted, messages: body.messages, system: estimateText(system) + extra, budget: fit.budget,
+          start: fit.compaction, input: fit.input, ratio: fit.ratio, thinks, signal: request.signal, writer,
+          onUsage: (usage, call) => addSideUsage(side, usage, call),
+        });
+        const history = await compact(plan);
+        // Older turns are summarized at most once per request.
         let compacted = Boolean(history.data);
-        const messages = conversation(history);
+        const messages = history.data ? plainConversation(fitted, history) : before;
         sent = { messages, summary: history.summary ? messages[0] : undefined };
         return streamReply({
           body: fitted, system, messages, writer, signal: request.signal,
           onUsage: (usage, call) => { if (usage) reported.push({ usage, call }); },
           rejectToolCalls: "Tool execution has not been connected to the local harness yet.",
-          // An answer that filled the window needs room beside the conversation to go on.
-          makeRoom: async (answer) => {
+          makeRoom: async (answer, fit) => {
+            writer.write({ type: "message-metadata", messageMetadata: { compaction: fit.compaction } });
             if (compacted) return undefined;
-            compacted = true;
-            const more = await compact(answer);
-            return more.data ? conversation(more) : undefined;
+            const more = await compact(fit, answer / fit.ratio);
+            compacted = Boolean(more.data) || more.skipped === "failed";
+            if (!more.data) return undefined;
+            const messages = plainConversation({ ...fitted, contextWindow: fit.compaction.window }, more);
+            sent = { messages, summary: messages[0] };
+            return messages;
+          },
+          onRefit: (fit) => {
+            window = fit.window;
+            writer.write({ type: "data-fit", data: fit });
           },
         });
       };
-      let window = body.contextWindow;
       const attempt = async () => {
         try {
           return await send(window);
@@ -440,11 +462,11 @@ export async function chatResponse(request: Request) {
       const answered = reported.length ? reported.map((item) => turnUsage(item.usage, window, item.call)).reduce(joinUsage) : undefined;
       const joined = answered && side.calls ? withSide(answered, side) : answered;
       // Where the meter warns that older turns will be summarized, as the next request will plan it.
-      const reserve = joined ? await nextReserve(body, Boolean(body.reasoningSupported) && !thinkingOff(body)) : undefined;
-      const usage = joined && reserve ? { ...joined, reserve } : joined;
+      const compaction = await nextCompactionPlan({ ...body, contextWindow: window }, Boolean(body.reasoningSupported) && !thinkingOff(body));
+      const usage = joined && compaction.reserve !== undefined ? { ...joined, reserve: compaction.reserve } : joined;
       const breakdown = breakdownOf({ system: [identity(body), plainChatNote(body), APP_NOTE_GUIDE, imageNote(body), hasFileText(body.messages) ? FILE_CONTENT_NOTE : "", todayNote()].filter(Boolean).join("\n\n"), instructions: instructions.text, skills }, 0, sent.messages, sent.messages.length, sent.summary);
       if (usage?.output) breakdown.reply = usage.output;
-      writer.write({ type: "finish", finishReason, messageMetadata: { model: body.model, durationMs: Date.now() - started, usage, breakdown } });
+      writer.write({ type: "finish", finishReason, messageMetadata: { model: body.model, durationMs: Date.now() - started, usage, breakdown, compaction } });
     }),
   });
   return createUIMessageStreamResponse({ stream });
@@ -459,26 +481,21 @@ export async function compactChat(raw: ChatRequest & { focus?: string }, signal:
   const focus = typeof raw.focus === "string" && raw.focus.trim() ? raw.focus : undefined;
   const body = await withLiveWindow(raw);
   const thinks = Boolean(body.reasoningSupported) && !thinkingOff(body);
-  const thinking = await thinkingRequest(body, thinks);
-  const { budget, ratio } = await measure(body, identity(body), [], thinks);
+  const { budget, ratio, compaction } = await measure(body, identity(body), [], thinks);
   // Asked for in the chat, so it waits in line as that chat. What it took is kept with the summary (CompactionData.usage).
   const usage: Usage = { input: 0, output: 0, reasoning: 0, cached: 0 };
   const result = await runAs({ chat: raw.id, kind: "chat" }, () => compactHistory({
     messages: body.messages,
-    contextWindow: body.contextWindow,
+    body,
+    start: compaction,
     // The same estimate before and after, so the saving shown is the history's own.
     system: estimateText(identity(body)),
-    model: modelFor(body),
-    layer,
     signal,
     force: true,
     focus,
-    thinking,
     thinks,
     ratio,
-    reserve: budget.reserve,
-    connection: body.connection,
-    tune: (maxTokens) => tuned(body, thinks, { maxTokens }),
+    budget,
     onUsage: (reported, call) => addSideUsage(usage, reported, call),
   }));
   return result.data ? { data: { ...result.data, ...(usage.calls ? { usage } : {}) } } : { skipped: result.skipped === "failed" ? "failed" : "short" };

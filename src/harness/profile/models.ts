@@ -12,6 +12,8 @@ import type { ModelFacts, ModelServer } from "../../model-server/types";
 import { observedDefault, resolveWindow, type WindowSource } from "../../lib/context-window";
 import { knobNamed, thinkingKnob, type Knob } from "./template";
 import { budgetFor, countedTokens, outputCap, requestTokens, type Anchor } from "../budget";
+import { resolveCompactionStart } from "../../lib/compaction-settings";
+import type { ChatCompactionPlan } from "../../lib/types";
 import type { Message } from "../vendor/llm/schema";
 
 /** How long runtime facts are reused: long enough for one turn's calls, short enough to see a reload. */
@@ -227,21 +229,35 @@ export async function measure(body: ChatRequest, system: string, messages: reado
   // The estimate alone is what the runtime's count teaches the ratio from; the input uses its counts where there are any.
   const estimated = requestTokens(system, messages, 1, extra);
   const input = countedTokens(system, messages, profile.ratio, extra, anchor);
-  const budget = budgetOf(body, profile, thinking);
-  return { estimated, input, budget, cap: outputCap(budget, input), ratio: profile.ratio };
+  const { budget, compaction } = budgetOf(body, profile, thinking);
+  return { estimated, input, budget, compaction, cap: outputCap(budget, input), ratio: profile.ratio };
 }
 
-// The profile's window already takes in one the runtime named when a request did not fit.
-const budgetOf = (body: ChatRequest, profile: ModelProfile, thinking: boolean) =>
-  budgetFor(profile.window ?? body.contextWindow, observedOutput(body, thinking), thinking);
+function budgetOf(body: ChatRequest, profile: ModelProfile, thinking: boolean) {
+  const window = profile.window ?? body.contextWindow;
+  const adaptive = budgetFor(window, observedOutput(body, thinking), thinking);
+  const auto = body.compaction?.auto !== false;
+  const start = resolveCompactionStart({
+    general: body.compaction?.start,
+    model: body,
+    window,
+    reserve: adaptive.reserve,
+    auto,
+  });
+  const budget = window && start.hardCeiling !== undefined
+    ? { window, reserve: window - start.hardCeiling }
+    : adaptive;
+  const compaction: ChatCompactionPlan = {
+    ...start,
+    auto,
+    ...(budget.window ? { window: budget.window, reserve: budget.reserve } : {}),
+  };
+  return { budget, compaction };
+}
 
-/**
- * The output the next request on this model keeps free, with what this turn's calls taught it: the context meter
- * draws the line where older turns are summarized at the window less this. Undefined without a window.
- */
-export async function nextReserve(body: ChatRequest, thinking: boolean) {
-  const budget = budgetOf(body, await modelProfile(body), thinking);
-  return budget.window ? budget.reserve : undefined;
+/** The next call's plan, updated with what this turn taught the adaptive reserve. */
+export async function nextCompactionPlan(body: ChatRequest, thinking: boolean) {
+  return budgetOf(body, await modelProfile(body), thinking).compaction;
 }
 
 /**
