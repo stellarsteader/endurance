@@ -130,8 +130,8 @@ export function ReplyWebLink({ href, children, ...props }: ComponentProps<"a">) 
   const { thread, openWorkspace } = useSession();
   const destination = href && URL.parse(href);
   if (!destination || !["http:", "https:"].includes(destination.protocol)) {
-    if (destination && ["mailto:", "tel:", "irc:", "ircs:", "xmpp:"].includes(destination.protocol)) return <a href={href} target="_blank" rel="noreferrer" {...props}>{children}</a>;
-    return <span className={props.className}>{children}</span>;
+    // Only http(s) opens from a reply, so other destinations read as inline code instead of a dead link.
+    return <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-sm" data-streamdown="inline-code">{children}</code>;
   }
   const url = destination.href;
   const inBrowser = () => {
