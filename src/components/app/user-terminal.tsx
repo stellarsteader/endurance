@@ -13,10 +13,12 @@ import { MAX_TERMINALS, MAX_WRITE, type TerminalBlock, type TerminalEvent, type 
 import { cn } from "@/lib/utils";
 import { folderName } from "@/lib/workspace-policy";
 import { FitAddon } from "@xterm/addon-fit";
-import { Terminal as Xterm, type ITheme } from "@xterm/xterm";
+import { SearchAddon } from "@xterm/addon-search";
+import { WebLinksAddon } from "@xterm/addon-web-links";
+import { Terminal as Xterm, type ILink, type ITheme } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
-import { FolderIcon, PlusIcon, ShieldAlertIcon, ShieldCheckIcon, ShieldOffIcon, SquareTerminalIcon, XIcon } from "lucide-react";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { ChevronDownIcon, ChevronUpIcon, EraserIcon, FolderIcon, PlusIcon, SearchIcon, ShieldAlertIcon, ShieldCheckIcon, ShieldOffIcon, SquareTerminalIcon, XIcon } from "lucide-react";
+import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { toast } from "sonner";
 import { useSession } from "./session-context";
 
@@ -83,8 +85,98 @@ function Note({ icon, title, hint, children }: { icon: ReactNode; title: string;
   );
 }
 
+function openWebLink(_event: MouseEvent, uri: string) {
+  const url = URL.parse(uri);
+  if (url?.protocol !== "https:" && url?.protocol !== "http:") return;
+  const link = document.createElement("a");
+  link.href = url.href;
+  link.target = "_blank";
+  link.rel = "noopener noreferrer";
+  link.click();
+}
+
+function revealPath(cwd: string, file: string) {
+  const windows = window.endurance?.platform === "win32";
+  const base = windows ? cwd.replaceAll("\\", "/") : cwd;
+  const path = windows ? file.replaceAll("\\", "/") : file;
+  const root = windows ? /^(?:[a-z]:|\/\/[^/]+\/[^/]+)/i : undefined;
+  const volume = root && (path.match(root)?.[0] ?? base.match(root)?.[0]);
+  const local = root ? path.replace(root, "") : path;
+  const absolute = local.startsWith("/") ? local : `${root ? base.replace(root, "") : base}/${local}`;
+  const parts: string[] = [];
+  for (const part of absolute.split("/")) {
+    if (part === "..") parts.pop();
+    else if (part && part !== ".") parts.push(part);
+  }
+  let target = `${volume ?? ""}/${parts.join("/")}`;
+  if (windows) {
+    // Workspace grants retain the native folder spelling and use "/" at the descendant boundary.
+    const prefix = base.endsWith("/") ? base : `${base}/`;
+    target = target.toLowerCase().startsWith(prefix.toLowerCase())
+      ? `${cwd}/${target.slice(prefix.length)}`
+      : target.replaceAll("/", "\\");
+  }
+  void window.enduranceWorkspace?.revealFolder(target).catch((error: Error) => toast.error(ipcMessage(error)));
+}
+
+function fileLinks(term: Xterm, cwd: string, y: number): ILink[] {
+  const buffer = term.buffer.active;
+  let first = y - 1;
+  // Skip exceptionally long unbroken output so hovering a minified file stays cheap.
+  const maxRows = Math.ceil(16384 / term.cols);
+  while (first > 0 && buffer.getLine(first)?.isWrapped) {
+    if (y - first > maxRows) return [];
+    first--;
+  }
+
+  // String offsets and terminal columns differ for wide glyphs and combining characters.
+  let text = "";
+  const cells: { x: number; y: number; width: number }[] = [];
+  const cell = buffer.getNullCell();
+  for (let row = first; row === first || buffer.getLine(row)?.isWrapped; row++) {
+    if (row - first >= maxRows) return [];
+    const line = buffer.getLine(row);
+    if (!line) break;
+    for (let column = 0; column < line.length; column++) {
+      line.getCell(column, cell);
+      const width = cell.getWidth();
+      if (!width) continue;
+      if (column === line.length - 1 && !cell.getChars()) {
+        const next = buffer.getLine(row + 1);
+        if (next?.isWrapped && next.getCell(0)?.getWidth() === 2) continue;
+      }
+      const chars = cell.getChars() || " ";
+      text += chars;
+      const position = { x: column + 1, y: row + 1, width };
+      for (let i = 0; i < chars.length; i++) cells.push(position);
+    }
+  }
+
+  const links: ILink[] = [];
+  const tokens = /(?<![^\s("'\x60[=])((?:[a-z]:[\\/])?[\p{L}\p{M}\p{N}_.@+\\/-]+)(?::\d+(?::\d+)?)?(?=$|[\s:)"'\x60\],;])/giu;
+  for (const match of text.matchAll(tokens)) {
+    const file = match[1];
+    if (/^[\\/]+$|[\\/]$/.test(file) || (!/[\\/]/.test(file) && !/\.\w+$/.test(file))) continue;
+    const start = cells[match.index];
+    const end = cells[match.index + match[0].length - 1];
+    if (start.y > y || end.y < y) continue;
+    links.push({
+      text: match[0],
+      range: { start, end: { x: end.x + end.width - 1, y: end.y } },
+      activate: (event) => {
+        if (window.endurance?.platform === "darwin" ? event.metaKey : event.ctrlKey) revealPath(cwd, file);
+      },
+    });
+  }
+  return links;
+}
+
 /** One terminal on screen: its kept output first, then what arrives; drawn output is acknowledged so the shell runs on. */
-function TerminalScreen({ id }: { id: string }) {
+function TerminalScreen({ id, cwd, screen: screenRef }: { id: string; cwd: string; screen: RefObject<Xterm | null> }) {
+  const search = useRef<SearchAddon | null>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const [finding, setFinding] = useState(false);
+  const [query, setQuery] = useState("");
   const ref = useRef<HTMLDivElement>(null);
   const [failed, setFailed] = useState<string>();
   useEffect(() => {
@@ -100,7 +192,34 @@ function TerminalScreen({ id }: { id: string }) {
       theme: themeOf(element),
     });
     const fit = new FitAddon();
+    screenRef.current = term;
+    search.current = new SearchAddon();
     term.loadAddon(fit);
+    term.loadAddon(search.current);
+    term.loadAddon(new WebLinksAddon(openWebLink));
+    term.registerLinkProvider({ provideLinks: (y, callback) => callback(fileLinks(term, cwd, y)) });
+    const mac = window.endurance?.platform === "darwin";
+    term.attachCustomKeyEventHandler((event) => {
+      const key = event.key.toLowerCase();
+      const command = mac && event.metaKey && !event.ctrlKey && !event.shiftKey;
+      const find = key === "f" && (command || (!mac && event.ctrlKey && event.shiftKey && !event.metaKey));
+      const clear = key === "k" && command;
+      if (!event.altKey && (find || clear)) {
+        event.stopPropagation();
+        event.preventDefault();
+        if (event.type === "keydown") {
+          if (clear) term.clear();
+          else {
+            setFinding(true);
+            inputRef.current?.focus();
+            inputRef.current?.select();
+          }
+        }
+        return false;
+      }
+      if (!mac && event.ctrlKey && !event.shiftKey && !event.altKey && (key === "f" || key === "k")) event.stopPropagation();
+      return true;
+    });
     term.open(element);
     const resize = () => {
       try {
@@ -169,11 +288,66 @@ function TerminalScreen({ id }: { id: string }) {
       observer.disconnect();
       themes.disconnect();
       api.detach(id);
+      screenRef.current = null;
+      search.current = null;
       term.dispose();
     };
-  }, [id]);
+  }, [id, cwd, screenRef]);
   if (failed) return <Note hint={failed} icon={<SquareTerminalIcon className="size-6" />} title="This terminal is closed" />;
-  return <div className="min-h-0 flex-1 bg-background px-2 pt-1.5 font-mono" ref={ref} />;
+  const closeFind = () => {
+    setFinding(false);
+    setQuery("");
+    screenRef.current?.clearSelection();
+    screenRef.current?.focus();
+  };
+  const step = (previous: boolean) => {
+    if (previous) search.current?.findPrevious(query);
+    else search.current?.findNext(query);
+  };
+  return (
+    <>
+      {finding && (
+        <div
+          className="flex shrink-0 items-center gap-1 border-b bg-popover px-2 py-1 text-popover-foreground"
+          role="search"
+          onKeyDown={(event) => {
+            if (event.key === "Escape") {
+              event.preventDefault();
+              event.stopPropagation();
+              closeFind();
+            }
+          }}
+        >
+          <SearchIcon className="size-3.5 shrink-0 text-muted-foreground" />
+          <input
+            aria-label="Find in terminal"
+            autoFocus
+            className="h-6 min-w-0 flex-1 bg-transparent text-[12px] outline-none placeholder:text-muted-foreground"
+            onChange={(event) => {
+              const value = event.target.value;
+              setQuery(value);
+              if (value) search.current?.findNext(value, { incremental: true });
+              else screenRef.current?.clearSelection();
+            }}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+                event.preventDefault();
+                step(event.shiftKey);
+              }
+            }}
+            placeholder="Find in terminal"
+            ref={inputRef}
+            spellCheck={false}
+            value={query}
+          />
+          <Button aria-label="Previous match" disabled={!query} onClick={() => step(true)} size="icon-xs" title="Previous match" variant="ghost"><ChevronUpIcon /></Button>
+          <Button aria-label="Next match" disabled={!query} onClick={() => step(false)} size="icon-xs" title="Next match" variant="ghost"><ChevronDownIcon /></Button>
+          <Button aria-label="Close find" onClick={closeFind} size="icon-xs" title="Close find" variant="ghost"><XIcon /></Button>
+        </div>
+      )}
+      <div className="min-h-0 flex-1 bg-background px-2 pt-1.5 font-mono" ref={ref} />
+    </>
+  );
 }
 
 function ModeLabel({ info }: { info: TerminalInfo }) {
@@ -195,6 +369,7 @@ function ModeLabel({ info }: { info: TerminalInfo }) {
 }
 
 function ProjectShells({ projectId, network, visible }: { projectId: string; network: boolean; visible: boolean }) {
+  const screen = useRef<Xterm | null>(null);
   const [terminals, setTerminals] = useState<TerminalInfo[]>();
   const [selected, setSelected] = useState<string>();
   const [opening, setOpening] = useState(false);
@@ -290,6 +465,19 @@ function ProjectShells({ projectId, network, visible }: { projectId: string; net
         >
           <PlusIcon className="size-3.5" />
         </Button>
+        <Button
+          aria-label="Clear"
+          className="size-6 rounded-[4px]"
+          onClick={() => {
+            screen.current?.clear();
+            screen.current?.focus();
+          }}
+          size="icon"
+          title="Clear"
+          variant="ghost"
+        >
+          <EraserIcon className="size-3.5" />
+        </Button>
         <div className="ml-auto flex min-w-0 items-center gap-2.5 text-[11px] text-muted-foreground">
           <span className="flex min-w-0 items-center gap-1" title={current.cwd}>
             <FolderIcon className="size-3.5 shrink-0" />
@@ -305,7 +493,7 @@ function ProjectShells({ projectId, network, visible }: { projectId: string; net
           projectId={projectId}
         />
       )}
-      {visible && <TerminalScreen id={current.id} key={current.id} />}
+      {visible && <TerminalScreen cwd={current.cwd} id={current.id} key={current.id} screen={screen} />}
     </div>
   );
 }
@@ -346,7 +534,7 @@ function Refused({ blocked, projectId, onDismiss }: { blocked: TerminalBlock; pr
 /** The Shell view: the chat's project terminals, or what is needed for one. */
 export function ShellView() {
   const { thread, active } = useSession();
-  const { projects, settings } = useStore();
+  const { projects, settings, openProjectSettings } = useStore();
   const project = projects.find((item) => item.id === thread.projectId);
   if (!project || !startFolder(project)) {
     return (
@@ -354,7 +542,13 @@ export function ShellView() {
         hint={project ? "Add a folder to this project in its settings to open a terminal there." : "Move this chat into a project with a folder to open a terminal there."}
         icon={<SquareTerminalIcon className="size-6" />}
         title="The terminal needs a project folder"
-      />
+      >
+        {project && (
+          <Button className="mt-1 h-7 rounded-[6px] text-[12px]" onClick={() => openProjectSettings(project.id)} variant="outline">
+            Project settings
+          </Button>
+        )}
+      </Note>
     );
   }
   // Only the chat on screen draws the terminal; chats in the background stay mounted.
