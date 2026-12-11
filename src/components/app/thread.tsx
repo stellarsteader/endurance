@@ -45,7 +45,6 @@ import { ImageGallery } from "./image-viewer";
 import { MessageParts } from "./message-parts";
 import { useSession } from "./session-context";
 import { RewindCheckpoint } from "./undo-edits";
-import { Welcome } from "./welcome";
 
 function IconButton({
   tooltip,
@@ -347,7 +346,7 @@ export function ThreadView({ empty, compact = false }: { empty?: ReactNode; comp
         className={cn("mx-auto w-full max-w-(--chat-width) gap-6 pt-6 pb-10", compact ? "px-4" : "px-6")}
       >
         {chat.messages.length === 0 ? (
-          (empty ?? <Welcome />)
+          empty
         ) : (
           <ThreadPrimitive.Messages>
             {({ message }) =>
