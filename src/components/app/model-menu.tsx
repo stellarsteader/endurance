@@ -59,7 +59,7 @@ const row =
 const windowLabel = (m: ModelInfo) => {
   if (!m.runtime) return formatContext(m.context);
   const tokens = runtimeContext(m).tokens;
-  return tokens ? formatContext(tokens) : m.runtime && abilitiesOf(m.runtime).contextStore === "runtime" ? "Auto context" : "Context unknown";
+  return tokens ? formatContext(tokens) : m.runtime && abilitiesOf(m.runtime).contextStore === "runtime" ? "Auto" : "Context unknown";
 };
 
 /** Thinking as the trigger and list name it: "Thinking", "Thinking off", or "Thinking High" for a level. */
