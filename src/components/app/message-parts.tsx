@@ -18,7 +18,8 @@ import { Sources, SourcesContent, SourcesTrigger } from "@/components/ai-element
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { APPROVAL_EXPIRED, CANNOT_RESUME, QUESTION_ANSWER_LENGTH, denialNote, denialReason, pendingApprovalOf } from "@/lib/approval-checkpoint";
+import { APPROVAL_EXPIRED, CANNOT_RESUME, denialNote, denialReason, pendingApprovalOf } from "@/lib/approval-checkpoint";
+import { QUESTION_ANSWER_LENGTH, questionAnswers, questionPanelId, questionSet } from "@/lib/questions";
 import { commandKeys, commandKeysApply } from "@/lib/command-key";
 import { isToolPart, legacySubagent, toolNameOf, type ToolPartLike } from "@/lib/derive";
 import { todoListId } from "@/lib/todos";
@@ -47,7 +48,6 @@ import {
   BookOpenIcon,
   BrainIcon,
   CheckCircle2Icon,
-  CheckIcon,
   ChevronDownIcon,
   ChevronRightIcon,
   CircleAlertIcon,
@@ -770,130 +770,43 @@ function EditFileRow({ part }: { part: ToolPartLike }) {
 /** Changed lines up to which an edit's diff shows open. */
 const SMALL_CHANGE = 20;
 
-/**
- * A question the agent asked (ask_user): pick an option or write an answer, or skip. The answer goes back as the
- * approval's reason and the run goes on in the same reply. A question nobody can answer any more shows as expired.
- */
 function QuestionCard({ part, expired }: { part: ToolPartLike; expired: boolean }) {
   const { chat } = useSession();
-  const asked = (part.input ?? {}) as { question?: string; options?: string[]; multiple?: boolean };
-  const options = asked.options ?? [];
-  // Several options may be ticked together, as Claude Code's multiSelect; the person's own words are added to them.
-  const multiple = Boolean(asked.multiple);
-  const [picked, setPicked] = useState<string[]>([]);
   const approval = "approval" in part ? part.approval : undefined;
   const asking = part.state === "approval-requested" && !expired && pendingApprovalOf(chat.messages)?.part.toolCallId === part.toolCallId;
-  const [choice, setChoice] = useState<string>();
-  const [own, setOwn] = useState("");
-  const output = part.state === "output-available" ? (part.output as { answer?: string; skipped?: boolean } | undefined) : undefined;
-  const given = output?.answer ?? (part.state !== "output-error" && approval?.approved ? approval.reason : undefined);
-  // Skipped with its button, or passed over by a message sent instead (chat-session declines it).
-  const skipped = output?.skipped || approval?.approved === false || part.state === "output-denied";
-  const answer = multiple ? [...options.filter((option) => picked.includes(option)), own.trim()].filter(Boolean).join("\n") : own.trim() || choice;
-  const respond = (approved: boolean, reason?: string) => approval && chat.addToolApprovalResponse({ id: approval.id, approved, reason });
+  if (asking && approval) return (
+    <button className="flex h-7 w-full items-center gap-2 rounded-[6px] px-1 text-left text-[13px] hover:bg-muted/50" type="button"
+      onClick={() => document.getElementById(questionPanelId(approval.id))?.focus()}>
+      <MessageCircleQuestionIcon className="size-[15px] text-muted-foreground" /> Waiting for your answer
+    </button>
+  );
+  const set = questionSet(part.input);
+  const output = part.state === "output-available" ? part.output as { answer?: string; answers?: unknown } | undefined : undefined;
+  const answers = questionAnswers(set, output?.answer !== undefined || approval?.approved === true, output?.answer ?? approval?.reason, output?.answers);
   const status = part.errorText === CANNOT_RESUME ? "Cannot continue"
     : part.errorText === APPROVAL_EXPIRED || (expired && part.state === "approval-requested") ? "Expired"
-    : approval?.reason === "Stopped" ? "Stopped"
-    : given ? undefined : skipped ? "Skipped" : undefined;
+    : approval?.reason === "Stopped" ? "Stopped" : undefined;
   return (
-    <div className="rounded-[12px] border bg-card p-4" role="group" aria-label="Question from the agent">
-      <div className="mb-1 flex items-center justify-between gap-3">
-        <div className="flex items-center gap-1.5 font-medium text-sky-600 text-xs uppercase tracking-wide dark:text-sky-300">
-          <MessageCircleQuestionIcon className="size-3.5" /> Question
-        </div>
-        {status && <span className="text-[12px] text-muted-foreground">{status}</span>}
-      </div>
-      <div className="text-[15px] leading-[1.45]">{asked.question}</div>
-      {part.errorText && <p className="mt-2 text-[12px] text-destructive">{part.errorText}</p>}
-      {given ? (
-        <ul className="mt-3 flex flex-col gap-1 text-[13px] leading-[1.4]">
-          {given.split("\n").map((line, index) => (
-            <li className="flex items-start gap-2" key={index}>
-              <CheckCircle2Icon className="mt-[2px] size-3.5 shrink-0 text-emerald-500" />
-              <span>{line}</span>
-            </li>
-          ))}
-        </ul>
-      ) : asking ? (
-        <form
-          className="mt-3 flex flex-col gap-2"
-          onSubmit={(event) => {
-            event.preventDefault();
-            if (answer) respond(true, answer);
-          }}
-        >
-          {options.length > 0 && multiple && (
-            <div className="flex flex-col gap-1" role="group" aria-label="Answers, choose any">
-              {options.map((option) => {
-                const on = picked.includes(option);
-                return (
-                  <button
-                    aria-checked={on}
-                    className={cn(
-                      "flex min-h-8 items-center gap-2 rounded-[6px] border px-2.5 py-1.5 text-left text-[13px] leading-[1.4] outline-none transition-colors hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring",
-                      on && "border-foreground/40 bg-muted/60"
-                    )}
-                    key={option}
-                    onClick={() => setPicked((list) => (on ? list.filter((item) => item !== option) : [...list, option]))}
-                    role="checkbox"
-                    type="button"
-                  >
-                    <span className={cn("flex size-3 shrink-0 items-center justify-center rounded-[3px] border", on && "border-foreground bg-foreground text-background")}>
-                      {on && <CheckIcon className="size-2.5" strokeWidth={3} />}
-                    </span>
-                    {option}
-                  </button>
-                );
-              })}
-              <span className="px-0.5 text-[11.5px] text-muted-foreground">Choose any that apply.</span>
-            </div>
-          )}
-          {options.length > 0 && !multiple && (
-            <div className="flex flex-col gap-1" role="radiogroup" aria-label="Answers">
-              {options.map((option) => (
-                <button
-                  aria-checked={choice === option && !own.trim()}
-                  className={cn(
-                    "flex min-h-8 items-center gap-2 rounded-[6px] border px-2.5 py-1.5 text-left text-[13px] leading-[1.4] outline-none transition-colors hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring",
-                    choice === option && !own.trim() && "border-foreground/40 bg-muted/60"
-                  )}
-                  key={option}
-                  onClick={() => {
-                    setChoice(option);
-                    setOwn("");
-                  }}
-                  role="radio"
-                  type="button"
-                >
-                  <span className={cn("size-3 shrink-0 rounded-full border", choice === option && !own.trim() && "border-[4px] border-foreground")} />
-                  {option}
-                </button>
-              ))}
-            </div>
-          )}
-          <Textarea
-            aria-label="Your own answer"
-            className="min-h-10 text-[13px]"
-            onChange={(event) => setOwn(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && answer) {
-                event.preventDefault();
-                respond(true, answer);
-              }
-            }}
-            placeholder={options.length ? (multiple ? "Add anything in your own words…" : "Or answer in your own words…") : "Your answer…"}
-            value={own}
-          />
-          <div className="flex justify-end gap-2">
-            <Button className="h-7 rounded-[6px] text-[12px]" onClick={() => respond(false, "skip")} type="button" variant="ghost">
-              Skip
-            </Button>
-            <Button className="h-7 rounded-[6px] text-[12px]" disabled={!answer} type="submit">
-              Answer
-            </Button>
+    <div className="space-y-1.5 px-1 py-1 text-[13px]" role="group" aria-label="Questions from the agent">
+      {status && <p className="text-xs text-muted-foreground">{status}</p>}
+      {part.errorText && <p className="text-xs text-destructive">{part.errorText}</p>}
+      {set.questions.map(({ question }, index) => {
+        const answer = answers[index];
+        return (
+          <div key={index}>
+            <p className="font-medium">{question}</p>
+            {answer ? (
+              <div className="text-muted-foreground">
+                {answer.labels.length > 0 && <p>{answer.labels.join(", ")}</p>}
+                {answer.text && <p className="whitespace-pre-wrap break-words">{answer.text}</p>}
+                {answer.files.map((file, position) => file.mediaType.startsWith("image/") ? (
+                  <SafeImage alt={file.filename ?? "Image"} className="mt-1 size-12 rounded-md object-cover" key={position} src={file.url} />
+                ) : <p key={position}>{file.filename ?? "Attachment"}</p>)}
+              </div>
+            ) : !status && <p className="text-muted-foreground">Skipped</p>}
           </div>
-        </form>
-      ) : null}
+        );
+      })}
     </div>
   );
 }

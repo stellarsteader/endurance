@@ -12,12 +12,14 @@ import {
   PromptInputButton,
   PromptInputFooter,
   PromptInputHeader,
+  PromptInputProvider,
   PromptInputSubmit,
   PromptInputTextarea,
   PromptInputTools,
   usePromptInputAttachments,
   usePromptInputController,
   type PromptInputMessage,
+  type PromptInputProps,
 } from "@/components/ai-elements/prompt-input";
 import {
   DropdownMenu,
@@ -31,6 +33,11 @@ import {
   DropdownMenuShortcut,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import type { FileUIPart } from "ai";
+import { Button } from "@/components/ui/button";
+import { draftFor, dropDraft } from "@/lib/drafts";
+import { encodeQuestionAnswers, hasQuestionAnswer, QUESTION_ANSWER_LENGTH, questionPanelId, questionSet, type Question, type QuestionAnswer } from "@/lib/questions";
+import { pendingApprovalOf } from "@/lib/approval-checkpoint";
 import { ipcMessage } from "@/lib/desktop";
 import { attachableImage, attachmentUrl, claimedImageFormat, documentFormat, MAC_IMAGE_FORMATS } from "@/lib/attachments";
 import { ImageError, prepareImage } from "@/lib/prepare-image";
@@ -75,7 +82,7 @@ import { ComposerQueue } from "./composer-queue";
 import { ServerNotice } from "./server-notice";
 import { useSession } from "./session-context";
 import { ModelEffortMenu, POPUP_GAP } from "./model-menu";
-import { RecordingBar, useVoiceRecording } from "./voice-recorder";
+import { openMicrophoneSettings, RecordingBar, useVoiceRecording } from "./voice-recorder";
 
 interface MenuItem {
   id: string;
@@ -281,7 +288,7 @@ const previewable = (file: { mediaType?: string; filename?: string }) => {
   return isImage(file) && !(format && MAC_IMAGE_FORMATS.has(format));
 };
 
-function AttachmentChips() {
+function AttachmentChips({ imageWarning = false }: { imageWarning?: boolean }) {
   const attachments = usePromptInputAttachments();
   const images = attachments.files.filter(previewable).map((file) => ({ id: file.id, url: file.url, name: file.filename }));
   const { open, viewer } = useImageViewer(images);
@@ -291,7 +298,7 @@ function AttachmentChips() {
       <Attachments className="items-end" variant="inline">
         {attachments.files.map((file) =>
           previewable(file) ? (
-            <div className="group relative size-14 shrink-0" key={file.id}>
+            <div className="flex flex-wrap items-center gap-2" key={file.id}><div className="group relative size-14 shrink-0">
               <button
                 aria-label={`Preview ${file.filename ?? "image"}`}
                 className="size-full cursor-zoom-in overflow-hidden rounded-[10px] bg-muted outline-none ring-1 ring-foreground/10 transition hover:ring-foreground/25 focus-visible:ring-2 focus-visible:ring-ring"
@@ -308,8 +315,9 @@ function AttachmentChips() {
               >
                 <XIcon className="size-3" strokeWidth={2.5} />
               </button>
-            </div>
+            </div>{imageWarning && <span className="text-xs text-muted-foreground">This model can't see images. Add a description.</span>}</div>
           ) : (
+            <div className="flex flex-wrap items-center gap-2" key={file.id}>
             <Attachment className="h-14 rounded-[10px] px-2.5" data={file} key={file.id} onRemove={() => attachments.remove(file.id)}>
               {isImage(file) ? (
                 <div className="flex size-8 shrink-0 items-center justify-center rounded-[6px] bg-muted">
@@ -321,6 +329,8 @@ function AttachmentChips() {
               <AttachmentInfo className="max-w-40 text-[13px]" showMediaType />
               <AttachmentRemove />
             </Attachment>
+            {imageWarning && (isImage(file) || claimedImageFormat(file.mediaType, file.filename)) && <span className="text-xs text-muted-foreground">This model can't see images. Add a description.</span>}
+            </div>
           )
         )}
       </Attachments>
@@ -465,6 +475,174 @@ function useTriggerMenu(value: string, runtime: boolean, isSide: boolean, projec
   }, [value, runtime, mention, files]);
 }
 
+async function prepareComposerFiles(files: FileUIPart[]) {
+  // Images are made ready for the model first, and the chat keeps what was sent (src/lib/prepare-image).
+  const desktop = window.endurance;
+  const convert = desktop?.platform === "darwin" ? (bytes: Uint8Array) => desktop.convertImage(bytes) : undefined;
+  const prepared = await Promise.all(
+    files.map(async (file) => {
+      if (!claimedImageFormat(file.mediaType, file.filename) && !file.mediaType.startsWith("image/")) return file;
+      try {
+        return await prepareImage(file, convert);
+      } catch (error) {
+        toast.error(error instanceof ImageError ? error.message : `Could not attach ${file.filename ?? "the image"}.`);
+        throw error;
+      }
+    })
+  );
+  // Documents are kept once in the app's data folder; the message names them, so history stays small.
+  return await Promise.all(
+    prepared.map(async (file) => {
+      if (!documentFormat(file.mediaType, file.filename) || !file.url.startsWith("blob:") || !window.endurance) return file;
+      try {
+        const data = await (await fetch(file.url)).arrayBuffer();
+        const saved = await window.endurance.saveAttachment(file.filename ?? "Document", file.mediaType, data);
+        return { ...file, url: attachmentUrl(saved.id) };
+      } catch (error) {
+        toast.error(error instanceof Error ? ipcMessage(error) : `Could not attach ${file.filename ?? "the document"}.`);
+        throw error;
+      }
+    })
+  );
+}
+
+function ComposerInput(props: PromptInputProps) {
+  return (
+    <PromptInput
+        className="relative z-10 rounded-[16px] bg-background shadow-sm [&_[data-slot=input-group]]:rounded-[16px] [&_[data-slot=input-group]]:bg-background"
+        globalDrop
+        // Only images that can be made ready (HEIC and TIFF on macOS only) and the documents the chat worker reads can be
+        // sent; anything else is refused here, by name.
+        acceptFile={(file) => attachableImage(file.type, file.name, window.endurance?.platform) || Boolean(documentFormat(file.type, file.name))}
+        keepBlob={(file) => Boolean(documentFormat(file.mediaType, file.filename))}
+        maxFileSize={200 * 1024 * 1024}
+        multiple
+        onError={(err) => toast.error(err.message, err.code === "accept" ? { description: "Attach images, or PDF, Word, Excel, CSV or text files." } : undefined)}
+        {...props}
+    />
+  );
+}
+
+const questionDraftKey = (id: string, index: number) => `${id}:question:${index}`;
+const QUESTION_BUTTON = "h-7 rounded-[6px] text-[12px]";
+
+function QuestionStep({ question, panelId, index, count, selected, select, back, advance, steer, submitting, vision, shortcut }: {
+  question: Question; panelId: string; index: number; count: number;
+  selected: string[]; select: (label: string) => void; back: () => void;
+  advance: (skip?: boolean) => void; steer: () => void; submitting: boolean; vision: boolean; shortcut: string;
+}) {
+  const { textInput, attachments } = usePromptInputController();
+  const box = useRef<HTMLTextAreaElement>(null);
+  useEffect(() => { box.current?.focus(); }, [index]);
+  const ready = hasQuestionAnswer({ labels: selected, text: textInput.value, files: attachments.files });
+  const next = index + 1 < count;
+  const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing || event.keyCode === 229) return;
+    event.preventDefault();
+    if (submitting) return;
+    if (event.metaKey || event.ctrlKey) {
+      if (textInput.value.trim() || attachments.files.length) steer();
+    } else if (ready) advance();
+  };
+  return (
+    <div className="space-y-2 rounded-[16px] border bg-card p-3">
+      <fieldset disabled={submitting}>
+        <legend className="text-[15px] font-medium">{question.question}</legend>
+        {count > 1 && <p className="mb-1 text-xs text-muted-foreground" aria-live="polite">{index + 1} of {count}</p>}
+        {question.options.map(({ label, description }) => (
+          <label className="flex cursor-pointer items-start gap-2 rounded-md px-2 py-1.5 text-sm hover:bg-muted/50" key={label}>
+            <input checked={selected.includes(label)} className="mt-0.5" name={panelId} onChange={() => select(label)} type={question.multiple ? "checkbox" : "radio"} />
+            <span>{label}{description && <span className="block text-xs text-muted-foreground">{description}</span>}</span>
+          </label>
+        ))}
+        <ComposerInput onSubmit={() => { if (ready && !submitting) advance(); else throw new Error("No answer"); }}>
+          <AttachmentChips imageWarning={!vision} />
+          <PromptInputTextarea aria-label="Your answer" className="min-h-12 px-3.5 pt-3 text-[15px] md:text-[15px]"
+            id={panelId} maxLength={QUESTION_ANSWER_LENGTH} onKeyDown={onKeyDown} placeholder="Your answer…" ref={box} />
+        </ComposerInput>
+      </fieldset>
+      {textInput.value.length >= QUESTION_ANSWER_LENGTH && <p className="text-xs text-muted-foreground">Answer limit reached.</p>}
+      <div className="flex flex-wrap items-center gap-2">
+        <Button className={QUESTION_BUTTON} disabled={submitting} onClick={() => attachments.openFileDialog()} type="button" variant="ghost"><PaperclipIcon /> Attach files</Button>
+        <div className="ml-auto flex gap-2">
+          {index > 0 && <Button className={QUESTION_BUTTON} disabled={submitting} onClick={back} type="button" variant="ghost">Back</Button>}
+          <Button className={QUESTION_BUTTON} disabled={submitting} onClick={() => advance(true)} type="button" variant="ghost">Skip</Button>
+          <Button className={QUESTION_BUTTON} disabled={submitting || !ready} onClick={() => advance()} type="button">{next ? "Next" : "Answer"}</Button>
+        </div>
+      </div>
+      <p className="text-xs text-muted-foreground">Enter to {next ? "go to the next question" : "answer"}. {shortcut} sends a new message and closes the questions.</p>
+    </div>
+  );
+}
+
+// T3 Code keeps composer attachment drafts per pending request and question.
+function QuestionPanel({ approvalId }: { approvalId: string }) {
+  const { chat, enqueue, model } = useSession();
+  const set = questionSet(pendingApprovalOf(chat.messages)?.part.input);
+  const count = set.questions.length;
+  const [index, setIndex] = useState(0);
+  const [picks, setPicks] = useState<Record<number, string[]>>({});
+  const [skips, setSkips] = useState<Record<number, boolean>>({});
+  const [submitting, setSubmitting] = useState(false);
+  const locked = useRef(false);
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      for (let i = 0; i < count; i++) dropDraft(questionDraftKey(approvalId, i));
+    };
+  }, [approvalId, count]);
+  const question = set.questions[index];
+  if (!question) return null;
+  const selected = picks[index] ?? [];
+  const select = (label: string) => setPicks((current) => ({
+    ...current, [index]: question.multiple ? selected.includes(label) ? selected.filter((item) => item !== label) : [...selected, label] : [label],
+  }));
+  const draft = (at: number) => {
+    const saved = draftFor(questionDraftKey(approvalId, at));
+    return { labels: picks[at] ?? [], text: saved?.text.trim() ?? "", files: saved?.files.map(({ type, url, mediaType, filename }) => ({ type, url, mediaType, filename })) ?? [] };
+  };
+  const submit = async (skip: boolean, steer: boolean) => {
+    if (locked.current) return;
+    if (!steer && index + 1 < count) {
+      setSkips((current) => ({ ...current, [index]: skip }));
+      setIndex(index + 1);
+      return;
+    }
+    locked.current = true;
+    setSubmitting(true);
+    try {
+      if (steer) {
+        const { text, files } = draft(index);
+        const prepared = await prepareComposerFiles(files);
+        if (mounted.current) enqueue({ text, files: prepared }, true);
+      } else {
+        const answers = await Promise.all(set.questions.map(async (_, at): Promise<QuestionAnswer | null> => {
+          if (at === index ? skip : skips[at]) return null;
+          const answer = draft(at);
+          return hasQuestionAnswer(answer) ? { ...answer, files: await prepareComposerFiles(answer.files) } : null;
+        }));
+        if (mounted.current) await chat.addToolApprovalResponse({ id: approvalId, approved: true, reason: encodeQuestionAnswers(answers) });
+      }
+    } catch {
+      if (mounted.current) toast.error("Could not send your answer. Try again.");
+    } finally {
+      locked.current = false;
+      if (mounted.current) setSubmitting(false);
+    }
+  };
+  const key = questionDraftKey(approvalId, index);
+  return (
+    <PromptInputProvider draftKey={key} key={key}>
+      <QuestionStep question={question} panelId={questionPanelId(approvalId)} index={index} count={count}
+        selected={selected} select={select} back={() => setIndex(index - 1)} advance={(skip = false) => void submit(skip, false)}
+        steer={() => void submit(false, true)} submitting={submitting}
+        vision={model.capabilities.includes("vision")} shortcut={window.endurance?.platform === "darwin" ? "Cmd+Enter" : "Ctrl+Enter"} />
+    </PromptInputProvider>
+  );
+}
+
 export function Composer() {
   const { general, settings, setSettings, setModelPickerOpen, newThread, setSettingsSection } = useStore();
   const { chat, busy, pendingApproval, enqueue, send, compact, thread, openSideChat, isSide, active, model, childrenActive, stopChildren } = useSession();
@@ -494,13 +672,14 @@ export function Composer() {
     }
   };
   const waiting = busy || pendingApproval;
-  const asked = !busy && Boolean(waitingQuestion(chat.messages));
+  const asked = !busy ? waitingQuestion(chat.messages) : undefined;
   const sendsNow = busy && general.enterWhileBusy === "send";
   const modifiedEnter = window.endurance && window.endurance.platform !== "darwin" ? "Ctrl+Enter" : "⌘↵";
-  const answersQuestion = asked && attachments.files.length === 0;
-  const submitLabel = answersQuestion ? "Answer question" : sendsNow ? "Send now" : "Queue message";
+  const submitLabel = sendsNow ? "Send now" : "Queue message";
   const getText = useCallback(() => value, [value]);
-  const onVoiceError = useCallback((message: string) => toast.error(message), []);
+  const onVoiceError = useCallback((message: string, settings?: boolean) => toast.error(message, settings ? {
+    action: { label: "Open System Settings", onClick: () => void openMicrophoneSettings() },
+  } : undefined), []);
   const voice = useVoiceRecording({ getText, setText: setInput, onError: onVoiceError });
 
   // Stopping transcribes, then sends when asked to; a cancelled or failed transcription leaves the text as it was.
@@ -516,7 +695,7 @@ export function Composer() {
 
   useEffect(() => {
     textareaRef.current?.focus();
-  }, [thread.id]);
+  }, [thread.id, asked]);
 
   const runCommand = useCallback(
     (id: string, argument?: string) => {
@@ -569,42 +748,9 @@ export function Composer() {
       if (!text && message.files.length === 0) return;
       const alternate = Boolean(alternateSubmitRef.current) && (event.nativeEvent as SubmitEvent).submitter === alternateSubmitRef.current;
       const steer = waiting && sendsNow !== alternate;
-      // Images are made ready for the model first, and the chat keeps what was sent (src/lib/prepare-image).
-      const desktop = window.endurance;
-      const convert = desktop?.platform === "darwin" ? (bytes: Uint8Array) => desktop.convertImage(bytes) : undefined;
-      const prepared = await Promise.all(
-        message.files.map(async (file) => {
-          if (!claimedImageFormat(file.mediaType, file.filename) && !file.mediaType.startsWith("image/")) return file;
-          try {
-            return await prepareImage(file, convert);
-          } catch (error) {
-            toast.error(error instanceof ImageError ? error.message : `Could not attach ${file.filename ?? "the image"}.`);
-            throw error;
-          }
-        })
-      );
-      // Documents are kept once in the app's data folder; the message names them, so history stays small.
-      const files = await Promise.all(
-        prepared.map(async (file) => {
-          if (!documentFormat(file.mediaType, file.filename) || !file.url.startsWith("blob:") || !window.endurance) return file;
-          try {
-            const data = await (await fetch(file.url)).arrayBuffer();
-            const saved = await window.endurance.saveAttachment(file.filename ?? "Document", file.mediaType, data);
-            return { ...file, url: attachmentUrl(saved.id) };
-          } catch (error) {
-            toast.error(error instanceof Error ? ipcMessage(error) : `Could not attach ${file.filename ?? "the document"}.`);
-            throw error;
-          }
-        })
-      );
-      // A question from the agent is waiting: what is typed here is the answer, and the reply goes on.
-      const question = busy || steer ? undefined : waitingQuestion(chat.messages);
+      const files = await prepareComposerFiles(message.files);
       // Once a message goes, the box lets go of the keyboard; typing again starts with a click.
       const release = () => textareaRef.current?.blur();
-      if (question && text && files.length === 0) {
-        chat.addToolApprovalResponse({ id: question, approved: true, reason: text });
-        return release();
-      }
       if (waiting) {
         enqueue({ text, files }, steer);
         if (steer) {
@@ -690,7 +836,7 @@ export function Composer() {
 
   return (
     <div className="@container/composer relative mx-auto w-full max-w-(--chat-width) px-3 pb-1.5">
-      {menuOpen && menu && (
+      {!asked && menuOpen && menu && (
         <div className="absolute right-3 bottom-full left-3 z-30 mb-2 overflow-hidden rounded-2xl border bg-popover p-1.5 shadow-lg">
           {menu.items.map((item, i) => (
             <button
@@ -728,18 +874,7 @@ export function Composer() {
       <ServerNotice />
       <ComposerQueue />
 
-      <PromptInput
-        className="relative z-10 rounded-[16px] bg-background shadow-sm [&_[data-slot=input-group]]:rounded-[16px] [&_[data-slot=input-group]]:bg-background"
-        globalDrop
-        // Only images that can be made ready (HEIC and TIFF on macOS only) and the documents the chat worker reads can be
-        // sent; anything else is refused here, by name.
-        acceptFile={(file) => attachableImage(file.type, file.name, window.endurance?.platform) || Boolean(documentFormat(file.type, file.name))}
-        keepBlob={(file) => Boolean(documentFormat(file.mediaType, file.filename))}
-        maxFileSize={200 * 1024 * 1024}
-        multiple
-        onError={(err) => toast.error(err.message, err.code === "accept" ? { description: "Attach images, or PDF, Word, Excel, CSV or text files." } : undefined)}
-        onSubmit={handleSubmit}
-      >
+      {asked ? <QuestionPanel key={asked} approvalId={asked} /> : <ComposerInput onSubmit={handleSubmit}>
         <AttachmentChips />
         <PromptInputTextarea
           className="min-h-12 px-3.5 pt-3 text-[15px] leading-[1.6] md:text-[15px]"
@@ -747,13 +882,11 @@ export function Composer() {
           placeholder={
             voice.active
               ? voice.transcribing ? "Transcribing…" : "Listening…"
-              : asked
-                ? "Answer the agent's question…"
-                : waiting
-                  ? sendsNow
-                    ? `Send a follow-up now…  (${modifiedEnter} to queue)`
-                    : `Queue a follow-up…  (${modifiedEnter} to steer now)`
-                  : "Ask anything…  (/ for commands, @ for files)"
+              : waiting
+                ? sendsNow
+                  ? `Send a follow-up now…  (${modifiedEnter} to queue)`
+                  : `Queue a follow-up…  (${modifiedEnter} to steer now)`
+                : "Ask anything…  (/ for commands, @ for files)"
           }
           ref={textareaRef}
         />
@@ -796,7 +929,7 @@ export function Composer() {
                     type="submit"
                     variant="default"
                   >
-                    {sendsNow || answersQuestion ? <ArrowUpIcon className="size-4" /> : <ListPlusIcon className="size-4" />}
+                    {sendsNow ? <ArrowUpIcon className="size-4" /> : <ListPlusIcon className="size-4" />}
                   </PromptInputButton>
                 ) : (
                   <PromptInputSubmit className="size-7 rounded-full" onStop={stop} size="icon-sm" status={submitStatus}>
@@ -809,7 +942,7 @@ export function Composer() {
         </PromptInputFooter>
         {/* The submitter keeps the shortcut's action attached to the form event while files are prepared. */}
         <button hidden ref={alternateSubmitRef} type="submit" />
-      </PromptInput>
+      </ComposerInput>}
       <div className="mt-1 flex h-7 items-center justify-between px-[5px]">
         {isSide ? (
           <span className="px-2 text-muted-foreground text-xs">Side chat · not saved</span>

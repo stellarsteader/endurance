@@ -7,6 +7,7 @@
  */
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
+import { MAC_FOLDER_DENIED, MAC_TERMINAL_PERMISSIONS } from "@/lib/os-permissions";
 import { ipcMessage } from "@/lib/desktop";
 import { useStore, type Project } from "@/lib/store";
 import { MAX_TERMINALS, MAX_WRITE, type TerminalBlock, type TerminalEvent, type TerminalInfo, type TerminalMode } from "@/lib/terminal-api";
@@ -511,7 +512,7 @@ function Refused({ blocked, projectId, onDismiss }: { blocked: TerminalBlock; pr
       <span className="min-w-0 flex-1">
         {blocked.kind === "network"
           ? "The sandbox kept this terminal offline. Turn on Internet Access, then open a new terminal."
-          : `The sandbox blocked ${blocked.path}. Project settings can open it to new terminals.`}
+          : blocked.kind === "os" ? MAC_FOLDER_DENIED : `The sandbox blocked ${blocked.path}.`}
       </span>
       {blocked.kind === "path" && (
         <Button className="h-6 rounded-[4px] px-2 text-[12px]" onClick={() => openProjectSettings(projectId)} variant="ghost">
@@ -584,6 +585,7 @@ export function TerminalAccessSetting({ projectId }: { projectId: string }) {
         <div className="mt-1 text-[12px] leading-[1.35] text-muted-foreground">
           Off, the terminal is sandboxed like the agent&apos;s commands. On, it can reach ~/.ssh, the network and everything your
           account can. Applies right away, to terminals opened after.
+          {window.endurance?.platform === "darwin" && ` ${MAC_TERMINAL_PERMISSIONS}`}
         </div>
       </div>
       <Switch

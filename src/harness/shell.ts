@@ -18,7 +18,8 @@ import { existsSync } from "node:fs";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import distribution from "../../distribution.json";
+import { protectedPaths, protectedRealpath, protectedRoots } from "./protected-paths";
+export { protectedRoots as privateFolders } from "./protected-paths";
 import { bwrapArgs, findCovers, linuxSandbox, makePlaceholders, releasePlaceholders } from "./bwrap";
 import { secretFiles } from "./secret-files";
 import { SECRET_PATTERNS } from "./workspace-tools";
@@ -105,46 +106,6 @@ function patternRegex(root: string, pattern: string) {
   return `^${escapeRegex(root)}/(.*/)?${body}${folder ? "/" : "$"}`;
 }
 
-const APP_NAMES = [distribution.name, distribution.development.name];
-
-/** The person's credentials and other apps' data, which no sandboxed command reads (macOS and Linux). */
-export function privateFolders(home: string, platform: NodeJS.Platform = process.platform, env: NodeJS.ProcessEnv = process.env) {
-  const join = path.posix.join;
-  const inHome = (items: string[]) => items.map((item) => join(home, item));
-  const shared = inHome([".ssh", ".aws", ".gnupg", ".config/gh", ".kube", ".docker"]);
-  if (platform === "darwin")
-    return [
-      ...shared,
-      ...inHome([
-        "Library/Keychains",
-        "Library/Cookies",
-        ...APP_NAMES.map((name) => `Library/Application Support/${name}`),
-        "Library/Application Support/Google/Chrome",
-        "Library/Application Support/Firefox",
-        "Library/Safari",
-      ]),
-    ];
-  const folder = (value: string | undefined, fallback: string) => (value && path.posix.isAbsolute(value) ? value : join(home, fallback));
-  const config = folder(env.XDG_CONFIG_HOME, ".config");
-  const data = folder(env.XDG_DATA_HOME, ".local/share");
-  return [
-    ...shared,
-    ...APP_NAMES.map((name) => join(config, name)),
-    join(data, "keyrings"),
-    join(home, ".pki"),
-    join(config, "google-chrome"),
-    join(config, "chromium"),
-    join(config, "microsoft-edge"),
-    join(config, "BraveSoftware"),
-    join(home, ".mozilla"),
-    join(home, "snap/firefox"),
-    join(home, "snap/chromium"),
-    join(home, ".var/app/org.mozilla.firefox"),
-    join(home, ".var/app/com.google.Chrome"),
-    join(home, ".var/app/org.chromium.Chromium"),
-  ];
-}
-
 export interface SandboxPaths {
   /** The project's folders, whatever their access (real paths); secrets files inside them are not read. */
   projects: string[];
@@ -172,7 +133,7 @@ export interface SandboxPaths {
 /**
  * What an agent's command may still read in a closed home folder: the login shell's startup files (commands run in
  * one), git's settings, and the toolchains builds use. Grows as projects need more; a refused read names its path
- * (refusedHomePaths).
+ * (filesystemRefusals).
  */
 const HOME_READABLE = {
   files: [".zshrc", ".zprofile", ".zshenv", ".zlogin", ".profile", ".bashrc", ".bash_profile", ".bash_login", ".gitconfig"],
@@ -186,7 +147,12 @@ export function sandboxProfile(paths: SandboxPaths) {
   const regexes = (patterns: string[]) => paths.projects.flatMap((root) => patterns.map((item) => `(regex ${quote(patternRegex(root, item))})`)).join(" ");
   const secrets = regexes(SECRET_PATTERNS.filter((item) => !item.startsWith("!")));
   const exceptions = regexes(SECRET_PATTERNS.filter((item) => item.startsWith("!")).map((item) => item.slice(1)));
-  const privateDirs = privateFolders(paths.home, "darwin");
+  const protection = protectedPaths(paths.projects.filter((project) => !paths.blocked.some((root) => within(root, project))), paths.home, "darwin");
+  // Codex Seatbelt uses a negated subpath filter to keep exceptions local to the restricted root.
+  const protectedFilters = protection.roots.map((root) => {
+    const exceptions = protection.exceptionsFor(root);
+    return exceptions.length ? `(require-all (subpath ${quote(root)}) (require-not (require-any ${subpaths(exceptions)})))` : `(subpath ${quote(root)})`;
+  }).join(" ");
   // Codex read-only Seatbelt policy (Apache-2.0): grant writes only to explicit exceptions.
   const writes = paths.planning || paths.writeScope !== undefined
     ? `(allow file-write* ${subpaths([...(paths.planning ? [] : paths.writeScope ?? []), paths.tmp])})\n(allow file-write-data (require-all (literal "/dev/null") (vnode-type CHARACTER-DEVICE)))`
@@ -205,10 +171,13 @@ export function sandboxProfile(paths: SandboxPaths) {
       : "",
     // file-read-data is named as well as file-read*: an allow for that one operation (above) outranks a later rule
     // for file-read* (checked with sandbox-exec on macOS 26), and No access folders inside the project must stay shut.
-    `(deny file-read* file-read-data file-write* ${secrets} ${subpaths([...paths.blocked, ...privateDirs])})`,
+    `(deny file-read* file-read-data file-write* ${secrets} ${subpaths(paths.blocked)})`,
     exceptions ? `(allow file-read* file-read-data ${exceptions})` : "",
     // Only reads come back: the secrets rule above still refuses writes, so the bundle stays what was checked.
     paths.certificates?.length ? `(allow file-read* file-read-data ${paths.certificates.map((file) => `(literal ${quote(file)})`).join(" ")})` : "",
+    `(deny file-read* file-read-data file-write* ${protectedFilters} ${subpaths(paths.blocked)})`,
+    // Codex Seatbelt prevents renames that would move protected contents outside their matched paths.
+    `(deny file-write-unlink ${[...protection.parents].map((item) => `(literal ${quote(item)})`).join(" ")})`,
     paths.network ? "" : '(deny network-outbound (remote ip "*:*"))',
     // Name lookups go through the system's DNS service, which the rule above leaves open and a name can carry data.
     paths.network ? "" : '(deny network-outbound (literal "/private/var/run/mDNSResponder"))',
@@ -247,11 +216,11 @@ export interface RunOptions {
   timeoutMs?: number;
 }
 
-const real = (value: string) => realpath(value).catch(() => value);
-
 /** The project's folder access as real paths, which is what the sandbox matches. Also used by the person's terminal. */
 export async function realAccess(policy: WorkspacePolicy) {
   const access = pathsOf(policy);
+  const protection = protectedPaths(policy.folders.filter(({ access }) => access !== "none").map(({ path }) => path));
+  const real = (item: string) => (protection.roots.length ? protectedRealpath(item, protection) : realpath(item)).catch(() => item);
   return {
     projects: await Promise.all(access.projects.map(real)),
     writable: await Promise.all(access.writable.map(real)),
@@ -311,6 +280,7 @@ export function stopAllShells() {
 }
 
 interface CommandLaunch {
+  permissions?: SandboxPaths;
   file: string;
   args: string[];
   env: NodeJS.ProcessEnv;
@@ -348,15 +318,16 @@ async function commandLaunch(options: RunOptions, tmp: string, terminal: boolean
   if (process.platform === "linux") {
     const bwrap = await linuxSandbox();
     const readable = homeReadable(home);
-    const { covers, certificates } = await findCovers(paths, privateFolders(home), readable);
+    const { covers, certificates } = await findCovers(paths, protectedRoots(home), readable);
     const args = bwrapArgs({ ...paths, homeReadable: readable, covers, certificates, placeholders: await makePlaceholders(tmp), cwd: options.cwd });
-    return { file: bwrap, args: [...args, "--", linuxShell(), "-lc", options.command], env };
+    return { file: bwrap, args: [...args, "--", linuxShell(), "-lc", options.command], env, permissions: { ...paths, certificates } };
   }
-  const { certificates } = await secretFiles(paths.projects, paths.blocked);
-  return { file: "/usr/bin/sandbox-exec", args: ["-p", sandboxProfile({ ...paths, certificates, agentTty: terminal }), "/bin/zsh", "-lc", options.command], env };
+  const { certificates } = await secretFiles(paths.projects, paths.blocked, protectedPaths(paths.projects.filter((root) => !paths.blocked.some((blocked) => within(blocked, root))), home));
+  return { file: "/usr/bin/sandbox-exec", args: ["-p", sandboxProfile({ ...paths, certificates, agentTty: terminal }), "/bin/zsh", "-lc", options.command], env, permissions: { ...paths, certificates } };
 }
 
 export interface ShellProcess {
+  permissions?: SandboxPaths;
   snapshot(): { output: string; characters: number };
   done: Promise<ShellResult>;
   write(input: string): Promise<void>;
@@ -467,6 +438,7 @@ export async function launchShell(options: RunOptions, interactive = false): Pro
       killTimer.unref();
     };
     return {
+      permissions: launch.permissions,
       snapshot: () => ({ output, characters }),
       done,
       write: async (input) => {
@@ -498,18 +470,64 @@ export async function runShell(options: RunOptions): Promise<ShellResult> {
 export const PLANNING_SHELL_UNAVAILABLE = "Not run: Windows has no read-only shell sandbox. Put commands that need to run in the plan.";
 export const PLANNING_SHELL_READ_ONLY = "The planning sandbox is read-only outside its temporary directory. Put steps that write files in the plan.";
 
-/** On Linux a covered path fails with "Permission denied" (./bwrap). */
-const REFUSED = process.platform === "linux" ? /not permitted|permission denied/i : /not permitted/i;
+const PERMISSION = /operation not permitted|permission denied|access denied|read-only file system|\bEPERM\b|\bEACCES\b/i;
+export const permissionErrorLine = (output: string) => PERMISSION.test(output);
+const WRITE_OPERATIONS = new Set(["touch", "mkdir", "rmdir", "rm", "mv", "chmod", "chown", "unlink", "rename", "truncate", "write", "tee"]);
+const READ_OPERATIONS = new Set(["cat", "ls", "stat", "find", "read", "readdir", "scandir"]);
+const UNLINK_OPERATIONS = new Set(["rmdir", "rm", "mv", "unlink", "rename"]);
 
-/**
- * Paths in the home folder a command was refused, from its error lines, so the model can tell a closed folder from a
- * missing file and say what it needs.
- */
-export function refusedHomePaths(output: string, home: string) {
-  const inHome = new RegExp(`${escapeRegex(home)}/[^\\s:'"]+`, "g");
-  const found = new Set<string>();
-  for (const line of output.split("\n")) if (REFUSED.test(line)) for (const match of line.match(inHome) ?? []) found.add(match);
-  return [...found].slice(0, 5);
+type PermissionScope = Pick<SandboxPaths, "home" | "projects" | "blocked" | "writable" | "readOnly" | "planning" | "writeScope" | "closeHome" | "certificates"> & { tmp?: string };
+export interface FilesystemRefusal { path: string; kind: "path" | "os"; operation?: "read" | "write" }
+
+function permissionPaths(output: string) {
+  return output.split(/\r?\n/).flatMap((line) => {
+    const match = PERMISSION.exec(line);
+    if (!match) return [];
+    const quoted = [...line.matchAll(/['"]((?:\/|~\/)[^'"]+)['"]/g)];
+    if (quoted.length > 1) return [];
+    const suffix = line.slice(match.index + match[0].length);
+    const named = quoted[0]?.[1] ??
+      line.slice(0, match.index).match(/((?:\/|~\/)[^:\r\n]+):\s*$/)?.[1] ??
+      suffix.match(/(?:^|[: ,])((?:\/|~\/)[^:\r\n]+)$/)?.[1];
+    if (!named || /\s(?:to|->)\s(?:\/|~\/)/.test(named)) return [];
+    const command = line.match(/^(?:[^:\s]*\/)?([\w.-]+):/)?.[1];
+    const syscall = suffix.match(/, ([a-z]+)\b/i)?.[1];
+    const verb = syscall ?? command ?? "";
+    const readOnly = /read-only file system/i.test(match[0]);
+    const operation = readOnly || WRITE_OPERATIONS.has(verb) ? "write" as const
+      : READ_OPERATIONS.has(verb) ? "read" as const : undefined;
+    return [{ path: named.trim(), operation, readOnly, unlink: UNLINK_OPERATIONS.has(verb) }];
+  });
+}
+
+export function filesystemRefusals(output: string, scope: PermissionScope, platform = process.platform): FilesystemRefusal[] {
+  if (platform !== "darwin" && platform !== "linux") return [];
+  const paths = permissionPaths(output);
+  if (!paths.length) return [];
+  const protection = protectedPaths(scope.projects.filter((project) => !scope.blocked.some((root) => within(root, project))), scope.home, platform);
+  const inside = (roots: string[], item: string) => roots.some((root) => within(root, item));
+  const results = new Map<string, FilesystemRefusal>();
+  const compile = (exceptions: boolean) => scope.projects.flatMap((root) => SECRET_PATTERNS
+    .filter((pattern) => pattern.startsWith("!") === exceptions)
+    .map((pattern) => new RegExp(patternRegex(root, exceptions ? pattern.slice(1) : pattern))));
+  const secrets = compile(false);
+  const exceptions = compile(true);
+  for (const refusal of paths) {
+    const item = path.normalize(refusal.path.startsWith("~/") ? path.join(scope.home, refusal.path.slice(2)) : refusal.path);
+    const readDenied = protection.denies(item) || inside(scope.blocked, item) ||
+      Boolean(scope.closeHome && within(scope.home, item) && !inside(scope.projects, item) && !inside(homeReadable(scope.home), item));
+    const writeDenied = !(scope.tmp && within(scope.tmp, item)) && Boolean(scope.planning || !inside(scope.writeScope ?? scope.writable, item) || inside(scope.readOnly, item));
+    const secret = secrets.some((pattern) => pattern.test(item));
+    const readableException = scope.certificates?.includes(item) || exceptions.some((pattern) => pattern.test(item));
+    const deniedRead = readDenied || (secret && !readableException);
+    const deniedWrite = readDenied || secret || writeDenied;
+    const anchor = platform === "darwin" && refusal.unlink && protection.parents.has(item);
+    const provenSandbox = deniedRead || anchor || (refusal.operation === "write" && (secret || Boolean(scope.tmp && writeDenied)));
+    if (provenSandbox) results.set(item, { kind: "path", path: item, operation: refusal.operation });
+    else if (platform === "darwin" && !refusal.readOnly && (refusal.operation === "read" || !deniedWrite))
+      results.set(item, { kind: "os", path: item, operation: refusal.operation });
+  }
+  return [...results.values()];
 }
 
 /** Error lines of a command that tried to go online without the network. */

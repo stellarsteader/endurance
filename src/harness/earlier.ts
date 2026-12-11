@@ -1,3 +1,4 @@
+import { questionAnswers, questionSet } from "../lib/questions";
 /**
  * What earlier replies did, read back from the parts the chat keeps. The conversation sent to the model holds each
  * reply's text only, not its tool calls and results, so without this a model would not know on the next message
@@ -115,9 +116,15 @@ export function replyNote(reply: AppUIMessage, chars = noteChars(undefined)): st
       const end = output.timedOut ? "timed out" : typeof output.exitCode === "number" ? `exit code ${output.exitCode}` : "stopped";
       commands.push(`\`${clip(input.command.replace(/\s+/g, " "), 160)}\` (${end})`);
     }
-    if (part.toolName === "user_question" && typeof input.question === "string" && ("answer" in output || output.skipped)) {
-      const answer = typeof output.answer === "string" && output.answer.trim() ? `they answered: ${clip(output.answer.trim(), 600)}` : "they skipped it";
-      questions.push(`${clip(input.question, 300)} — ${answer}`);
+    if (part.toolName === "user_question" && ("answer" in output || Array.isArray(output.answers) || output.skipped)) {
+      const set = questionSet(part.input);
+      const supplied = typeof output.answer === "string" ? output.answer : part.approval?.reason;
+      const answers = questionAnswers(set, !output.skipped, supplied, output.answers);
+      set.questions.forEach(({ question }, index) => {
+        const answer = answers[index];
+        const given = answer ? [...answer.labels, answer.text, ...answer.files.map((file) => `Attached ${file.filename ?? "a file"}`)].filter(Boolean).join("\n") : "";
+        questions.push(`${clip(question, 300)} — ${given ? `they answered: ${clip(given, 600)}` : "they skipped it"}`);
+      });
     }
     const proposal = approvedPlan(part);
     if (proposal) plan = planText(proposal);

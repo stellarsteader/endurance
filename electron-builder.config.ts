@@ -48,7 +48,20 @@ const config: Configuration = {
     identity: null,
     entitlements: "resources/entitlements.mac.plist",
     entitlementsInherit: "resources/entitlements.mac.plist",
-    extendInfo: { NSUserNotificationAlertStyle: "alert", NSMicrophoneUsageDescription: `Record voice messages in ${distribution.name}.` },
+    extendInfo: {
+      NSUserNotificationAlertStyle: "alert",
+      NSMicrophoneUsageDescription: `Record voice messages in ${distribution.name}.`,
+      NSLocalNetworkUsageDescription: "Endurance connects to model servers on your local network.",
+      NSDocumentsFolderUsageDescription: "The agent and terminal read and change files in Documents folders you add to a project.",
+      NSDesktopFolderUsageDescription: "The agent and terminal read and change files in Desktop folders you add to a project.",
+      NSDownloadsFolderUsageDescription: "The agent and terminal read and change files in Downloads folders you add to a project.",
+      NSRemovableVolumesUsageDescription: "The agent and terminal read and change files in removable drive folders you add to a project.",
+      NSNetworkVolumesUsageDescription: "The agent and terminal read and change files in network drive folders you add to a project.",
+      // electron-builder drops null plist keys after merging extendInfo, before signing.
+      NSCameraUsageDescription: null,
+      NSBluetoothAlwaysUsageDescription: null,
+      NSBluetoothPeripheralUsageDescription: null,
+    },
   },
   dmg: {
     title: distribution.name,

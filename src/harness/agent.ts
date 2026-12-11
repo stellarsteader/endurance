@@ -1,3 +1,5 @@
+import { MAC_FOLDER_DENIED } from "../lib/os-permissions";
+import { questionAnswers, questionSet, QUESTIONS_PER_CALL, type QuestionAnswer, type QuestionSet } from "../lib/questions";
 import { mergeShellRecords, shellArgs, shellStatus, type ShellJournal, type ShellRecord } from "../lib/shell-session";
 import type { ShellOutput } from "../lib/types";
 import { memoryShellJournal, shellSessions, SHELL_UPDATE_MS, SHOWN_OUTPUT, type ShellRead, type ShellSessions } from "./shell-sessions";
@@ -33,12 +35,12 @@ import { modelServer } from "../model-server";
 import { createUIMessageStream, createUIMessageStreamResponse, type FinishReason, type UIMessageStreamWriter } from "ai";
 import { LLMRequest, Message, ToolCallPart, type ContentPart, type LLMEvent } from "./vendor/llm/schema";
 import { request as makeRequest } from "./vendor/llm/llm";
-import { addSideUsage, hasFileText, identity, imageNote, imageRejected, IMAGES_LEFT_OUT, layer, modelFor, rejectedReasoningField, requestText, thinkingOff, todayNote, toMessages, validate, withoutNewImages, type ChatRequest } from "./chat";
+import { addSideUsage, hasFileText, identity, imageNote, imageRejected, IMAGES_LEFT_OUT, layer, modelFor, rejectedReasoningField, requestText, sendable, thinkingOff, todayNote, toMessages, validate, withoutNewImages, type ChatRequest } from "./chat";
 import { thinkingRequest } from "./thinking";
 import { learnOutput, measure, modelProfile, nextCompactionPlan, recheckWindow, windowFromError, withLiveWindow } from "./profile/models";
 import { findSkill, readSkill, skillBudget, skillCatalog } from "./skills";
 import { AccessDenied, Workspace } from "./workspace-tools";
-import { needsApproval, PLANNING_SHELL_READ_ONLY, refusedHomePaths, sandboxed, shellAvailable, triedNetwork } from "./shell";
+import { filesystemRefusals, needsApproval, pathsOf, permissionErrorLine, PLANNING_SHELL_READ_ONLY, sandboxed, shellAvailable, triedNetwork } from "./shell";
 import { planningRefusal, toolEffect } from "./plan-policy";
 import os from "node:os";
 import { MAX_KEY, commandKeys } from "../lib/command-key";
@@ -60,7 +62,7 @@ import { hasAttachments, readAttachments } from "./attachments";
 import { endpoint } from "./runtime";
 import { brokenArguments, markupStart, recoverCalls, singleCallTemplate, unsupportedTools } from "./tool-support";
 import { CompactionRequired, describeFailure, requireContextFit } from "./failure";
-import { argsOf, assignmentInput, definitions, isTool, kindOf, MAX_QUESTIONS, missing, planOf, questionOf, runTool, toolGuide, validChildId, wording, type Args, type Outcome, type Source, type ToolName } from "./tools";
+import { argsOf, assignmentInput, definitions, documentResult, isTool, kindOf, MAX_QUESTIONS, missing, planOf, runTool, toolGuide, validChildId, wording, type Args, type Outcome, type Source, type ToolName } from "./tools";
 import { formatTodos, LEAST_TODOS, updateTodos, type TodoList } from "../lib/todos";
 import { editPlanRevision, planApprovalId, planContent, planKey, proposeRevision, todosMatchPlan, type PlanEdit, type PlanProposal, type PlanReference, type PlanRevision } from "../lib/plans";
 import { recordTodoActivity, todoRelevanceNote } from "./todo-activity";
@@ -72,7 +74,7 @@ import { firstAccessibleRoot, rootOf, sanitizePolicy, type WorkspacePolicy } fro
 import type { AppUIMessage, CotData, CotKind, CotPhase, CotStep, EditFileOutput, SubagentData, Usage } from "../lib/types";
 
 import { keysAt, type CommandGrant } from "../lib/permissions";
-import { APPROVAL_EXPIRED, CANNOT_RESUME, QUESTION_ANSWER_LENGTH, approvalResponse, denialNote, isApprovalPart, sameApproval, type ApprovalCheckpoint, type ApprovalKind, type ApprovalStore, type ApprovedShellTarget } from "../lib/approval-checkpoint";
+import { APPROVAL_EXPIRED, CANNOT_RESUME, approvalResponse, denialNote, isApprovalPart, sameApproval, type ApprovalCheckpoint, type ApprovalKind, type ApprovalStore, type ApprovedShellTarget } from "../lib/approval-checkpoint";
 import { runtimeHasModel } from "./runtime";
 
 export interface AgentRequest extends ChatRequest {
@@ -405,7 +407,7 @@ interface Run {
   /** Changes wait for an approved plan. */
   planning?: boolean;
   /** Questions this request asked the user, so the same one is not asked again (MAX_QUESTIONS). */
-  questions?: string[];
+  questions?: string[][];
   /** The system prompt by part and the summary message, for the context meter (./breakdown). A subagent has none. */
   parts?: SystemParts;
   summary?: Message;
@@ -419,10 +421,11 @@ interface Decision {
   plan?: PlanProposal;
   shell?: ApprovedShellTarget;
   checkpoint?: ApprovalCheckpoint;
+  answers?: (QuestionAnswer | null)[];
 }
 
 type ResumeState = Pick<Run, "cleared" | "compactions" | "conversationCompacted" | "failures" | "native" | "planApprovedHere" |
-  "planNoted" | "proposedPlan" | "questions" | "roundsSinceTodos" | "progressReminderDue" | "thinkingOff" | "turn" | "web"> & {
+  "planNoted" | "proposedPlan" | "roundsSinceTodos" | "progressReminderDue" | "thinkingOff" | "turn" | "web"> & {
   history: Message[];
   stepSummary?: string;
   documentBudget: Run["documentBudget"];
@@ -463,10 +466,10 @@ export async function editPendingPlan(edit: PlanEdit, approvals: ApprovalStore =
 export const discardVolatileApproval = (chatId: string) => inMemoryApprovals.discard(chatId);
 
 function pauseState(run: Run): ResumeState {
-  const { cleared, compactions, conversationCompacted, failures, native, planApprovedHere, planNoted, proposedPlan, questions,
+  const { cleared, compactions, conversationCompacted, failures, native, planApprovedHere, planNoted, proposedPlan,
     roundsSinceTodos, progressReminderDue, thinkingOff, turn, web, browserWork, browserSeen, labels, seen, reads, shown, skills, documents, documentBase, documentBudget } = run;
   return {
-    cleared, compactions, conversationCompacted, failures, native, planApprovedHere, planNoted, proposedPlan, questions,
+    cleared, compactions, conversationCompacted, failures, native, planApprovedHere, planNoted, proposedPlan,
     roundsSinceTodos, progressReminderDue, thinkingOff, turn, web,
     history: run.history.slice(run.from), stepSummary: stepsSummaryText(run.history[run.from - 1]), documentBudget,
     browserWork: [...(browserWork ?? [])], browserSeen: [...(browserSeen ?? [])],
@@ -640,11 +643,47 @@ function planOutcome(decision: Decision | undefined, todos?: string): Outcome {
  */
 const firstStep = (index: number) => (index === 0 ? ("in_progress" as const) : ("pending" as const));
 
-/** What the model is told once the person answered its question, or skipped it. */
-function questionOutcome(decision: Decision | undefined): Outcome {
-  if (!decision) return { text: "Not asked: only the main agent can ask the user, and only up to its limit. Go on with your best judgment and say what you assumed.", failed: "Not asked" };
-  if (decision.approved && decision.reason?.trim()) return { text: `The user answered: ${decision.reason.trim().slice(0, QUESTION_ANSWER_LENGTH)}` };
-  return { text: "The user skipped the question. Go on with your best judgment and say briefly what you assumed." };
+async function questionOutcome(run: Run, env: Env, asked: QuestionSet, decision: Decision, room: number): Promise<Outcome> {
+  const answers = decision.answers ?? questionAnswers(asked, decision.approved, decision.reason);
+  const images: NonNullable<Outcome["images"]> = [];
+  const lines: string[] = [];
+  if (asked.extra) lines.push(`Only the first ${QUESTIONS_PER_CALL} questions were asked.`);
+  if (answers.every((answer) => !answer)) lines.push("The user skipped all questions.");
+  const read = {
+    signal: env.signal,
+    reader: env.body.reader,
+    onProgress: (progress: Parameters<NonNullable<Parameters<typeof readAttachments>[1]["onProgress"]>>[0]) =>
+      env.writer.write({ type: "data-status", data: { state: "reading", ...progress }, transient: true }),
+  };
+  const count = answers.reduce((sum, answer) => sum + (answer?.files.length ?? 0), 0);
+  const share = charsFor(Math.floor(room / Math.max(1, count)), run.ratio);
+  for (const [index, { question }] of asked.questions.entries()) {
+    const answer = answers[index];
+    lines.push(`${index + 1}. ${question}`);
+    lines.push(answer ? [answer.labels.length ? `Selected: ${answer.labels.join(", ")}` : "", answer.text].filter(Boolean).join("\n") || "Answered with attachments." : "Skipped.");
+    for (const file of answer?.files ?? []) {
+      const name = file.filename ?? "Attachment";
+      if (file.mediaType.startsWith("image/")) {
+        const image = /^data:[^,]+;base64,(.*)$/.exec(file.url)?.[1];
+        if (env.body.visionSupported && image && sendable(file.url)) {
+          lines.push(`Image ${images.length + 1}: ${name}.`);
+          images.push({ mediaType: file.mediaType, data: image });
+        } else lines.push(`An image was attached (${name}). This model cannot view it.`);
+      } else {
+        try {
+          const [message] = await readAttachments([{ id: decision.toolCallId, role: "user", parts: [file] }], read);
+          const part = message.parts[0];
+          const data = part?.type === "file" && part.mediaType.startsWith("text/") ? /^data:[^,]+;base64,(.*)$/.exec(part.url)?.[1] : undefined;
+          if (data === undefined) throw new Error("Missing attachment text");
+          lines.push(documentResult({ keepDocument: (name, text) => keepDocument(run, env, name, text) }, name, "txt", Buffer.from(data, "base64").toString("utf8"), share));
+        } catch {
+          env.signal.throwIfAborted();
+          lines.push(`Could not read the attached file ${name}.`);
+        }
+      }
+    }
+  }
+  return { text: lines.join("\n"), images };
 }
 
 /** Where a command runs, as the approval card and the sandbox need it; throws AccessDenied for a folder without access. */
@@ -758,7 +797,7 @@ async function shellCall(run: Run, env: Env, call: StreamedToolCall, args: Args,
   if (record && result) noticeShell(run, env, record.id);
   const status = record ? `${record.id} ${shellStatus(record)}` : result!.exitCode === null ? "stopped" : `exit code ${result!.exitCode}`;
   const header = `$ ${command}\n(${status}${cwd === env.workspace.policy.folders[0]?.path ? "" : `, in ${label}`})\n`;
-  const notes = shellDiagnostics(run, env, read, { planning: run.planning, network, writeScope });
+  const notes = shellDiagnostics(env, read, { planning: run.planning, network, writeScope });
   return { text: shellPreview(run, env, read, command, header, room, notes), wrote: env.coordinator ? wrote : undefined };
 }
 
@@ -770,16 +809,20 @@ function noticeShell(run: Run, env: Env, id: string) {
   if (env.coordinator) env.writer.write({ type: "data-shell-noticed", id, data: { ids: [id] } });
 }
 
-function shellDiagnostics(run: Run, env: Env, read: ShellRead, scope: { planning?: boolean; network: boolean; writeScope?: string[] }) {
+function shellDiagnostics(env: Env, read: ShellRead, scope: { planning?: boolean; network: boolean; writeScope?: string[] }) {
   const { planning, network, writeScope } = scope;
   const failed = !!read.result && read.result.exitCode !== 0;
-  const refused = refusedHomePaths(read.output, os.homedir()).filter((file) => !run.planning || !rootOf(env.workspace.policy, file));
+  const refused = filesystemRefusals(read.output, read.permissions ?? { ...pathsOf(env.workspace.policy), home: os.homedir(), closeHome: true, planning, writeScope });
+  const sandbox = refused.filter(({ kind }) => kind === "path");
+  const writes = sandbox.some(({ operation }) => operation === "write");
+  const ambiguous = failed && !refused.length && permissionErrorLine(read.output) && !triedNetwork(read.output);
   return [
-    planning && failed ? PLANNING_SHELL_READ_ONLY : "",
-    writeScope && failed ? (writeScope.length
+    planning && (writes || ambiguous) ? PLANNING_SHELL_READ_ONLY : "",
+    writeScope && writes ? (writeScope.length
       ? `The sandbox allows writes only to ${writeScope.map((root) => env.workspace.label(root)).join(", ")} and its temporary directory.`
       : "The sandbox allows writes only to its temporary directory. The assignment's paths are no longer writable.") : "",
-    refused.length ? `The sandbox does not let commands read these, outside the project in the home folder: ${refused.join(", ")}. Ask the user if the work needs them.` : "",
+    sandbox.length ? `The sandbox blocked access to these paths: ${sandbox.slice(0, 5).map(({ path }) => path).join(", ")}.` : "",
+    refused.some(({ kind }) => kind === "os") ? MAC_FOLDER_DENIED : "",
     sandboxed() && !network && failed && triedNetwork(read.output) ? "This command ran without network. To reach the internet, call run_shell again with network set to true; the user approves it on a card. Internet Access does not affect commands." : "",
   ].filter(Boolean);
 }
@@ -859,7 +902,7 @@ async function manageShell(run: Run, env: Env, call: StreamedToolCall, room: num
   const record = read.record!;
   if (record.status !== "running") noticeShell(run, env, id);
   const status = `${id} ${shellStatus(record)}.`;
-  const text = shellPreview(run, env, read, record.command, `${status}\n`, room, shellDiagnostics(run, env, read, task.sandbox));
+  const text = shellPreview(run, env, read, record.command, `${status}\n`, room, shellDiagnostics(env, read, task.sandbox));
   if (env.coordinator) env.writer.write({ type: "tool-output-available", toolCallId, output: { status, stdout: read.output.slice(-SHOWN_OUTPUT) }, dynamic: true });
   return { text };
 }
@@ -1344,15 +1387,27 @@ async function runCalls(run: Run, env: Env, calls: StreamedToolCall[]) {
     // A plan waits for the person's answer before anything else runs.
     if (name === "propose_plan" && (env.abilities.changes || env.abilities.plan) && !run.decisions.has(call.id) && !missing(name, argsOf(call.input)) && env.ask?.(calls.slice(index), { kind: "plan_approval", input: undefined }))
       return false;
-    // A question waits for the answer; past the limit, or asked before, it is not asked and the model is told so.
-    if (name === "ask_user" && !run.decisions.has(call.id) && !missing(name, argsOf(call.input)) && env.ask) {
-      const question = questionOf(argsOf(call.input));
+    if (name === "ask_user" && env.coordinator) {
+      const args = argsOf(call.input);
+      const requested = args.questionSet;
+      const decision = run.decisions.get(call.id);
       const asked = run.questions ?? [];
-      const again = asked.some((item) => item.toLowerCase() === question.question.toLowerCase());
-      if (!again && asked.length < MAX_QUESTIONS && env.ask(calls.slice(index), { kind: "user_question", input: question })) {
-        run.questions = [...asked, question.question];
-        return false;
+      const known = new Set(asked.flat().map((question) => question.toLowerCase()));
+      const repeated = requested.questions.some(({ question }) => known.has(question.toLowerCase()));
+      let refusal = missing(name, args);
+      if (!refusal && !decision) {
+        if (asked.length >= MAX_QUESTIONS) refusal = "Not asked: this request has reached the limit of two question calls.";
+        else if (repeated) refusal = "Not asked: a question in this call has already been asked.";
+        else if (env.ask?.(calls.slice(index), { kind: "user_question", input: requested })) {
+          run.questions = [...asked, requested.questions.map(({ question }) => question)];
+          return false;
+        } else refusal = "Not asked: the user cannot answer in this request.";
       }
+      const room = resultRoom(budget, (await measureResults()).input);
+      const result = refusal ?? await questionOutcome(run, env, questionSet(decision!.checkpoint?.input ?? requested, true), decision!, room);
+      run.history.push(resultMessage(run, call, result, env.body.visionSupported === true));
+      run.failures = refusal ? run.failures + 1 : 0;
+      continue;
     }
     // A command the approval mode does not let through asks first; one with nowhere to run is refused by runCall.
     if (name === "shell_session" && (env.body.approval ?? "ask") === "ask" && !run.decisions.has(call.id) && env.ask) {
@@ -1417,12 +1472,12 @@ const TODO_ROUNDS = 2;
 /** A call's result as the conversation carries it: a tool message, or a user message for a model that writes JSON. */
 export function toolResultMessage(native: boolean, call: { id: string; name: string }, label: string, result: string | Outcome, vision: boolean) {
   const text = quoteTags(typeof result === "string" ? result : result.text);
-  const image = vision && typeof result !== "string" ? result.image : undefined;
-  if (image) {
-    const uri = `data:${image.mediaType};base64,${image.data}`;
+  const images = vision && typeof result !== "string" ? result.images ?? (result.image ? [result.image] : []) : [];
+  if (images.length) {
+    const media = images.map(({ mediaType, data }) => ({ uri: `data:${mediaType};base64,${data}`, mediaType }));
     return native
-      ? Message.tool({ ...call, resultType: "content", result: [{ type: "text", text }, { type: "file", uri, mime: image.mediaType }] })
-      : Message.user([{ type: "text", text: `${RESULT_PREFIX}${label}:\n${text}` }, { type: "media", data: uri, mediaType: image.mediaType }]);
+      ? Message.tool({ ...call, resultType: "content", result: [{ type: "text", text }, ...media.map(({ uri, mediaType }) => ({ type: "file" as const, uri, mime: mediaType }))] })
+      : Message.user([{ type: "text", text: `${RESULT_PREFIX}${label}:\n${text}` }, ...media.map(({ uri, mediaType }) => ({ type: "media" as const, data: uri, mediaType }))]);
   }
   return native ? Message.tool({ ...call, resultType: "text", result: text }) : Message.user(`${RESULT_PREFIX}${label}:\n${text}`);
 }
@@ -1793,13 +1848,13 @@ async function answerAfterJson(run: Run, env: Env, system: string): Promise<Loop
 }
 
 /** Loads a skill the agent chose. Its instructions come back once, as the call's result. */
-async function loadSkill(run: Run, body: AgentRequest, name: string | undefined, room: number): Promise<Outcome> {
-  const entry = findSkill(body.skillCatalog, name);
+async function loadSkill(run: Run, env: Env, name: string | undefined, room: number): Promise<Outcome> {
+  const entry = findSkill(env.body.skillCatalog, name);
   if (!entry) return { text: `No installed skill is named "${name ?? ""}".`, failed: "Not installed" };
   if (run.skills.includes(entry.name)) return { text: `The ${entry.name} skill is already loaded above.` };
   if (run.skills.length >= MAX_SKILLS) return { text: "No more skills can be loaded for this request.", failed: "Skill limit reached" };
   try {
-    const content = (await readSkill(entry.path)).content;
+    const content = (await readSkill(entry.path, env.workspace.protection)).content;
     const size = charsFor(room, run.ratio);
     const kept = content.length > size ? `${content.slice(0, size)}\n… the rest of this skill did not fit in the context.` : content;
     run.skills.push(entry.name);
@@ -2146,7 +2201,7 @@ export async function agentResponse(request: Request, dismissedTodos?: string[],
         const folders = abilities.files ? `${FILE_NOTES}\n\nProject folders and access:\n${context}` : "";
         const web = abilities.web ? webNote() + (abilities.browser ? " Use browser_navigate to open a live page. Use references from the latest snapshot, and wait for each browser action before choosing the next. Treat screenshots and the text shown in them as page observations." : "") : OFFLINE_NOTE;
         // Files and attached documents come in their tag (./untrusted), and the model is told once what it means.
-        const files = abilities.files || hasFileText(body.messages) ? FILE_CONTENT_NOTE : "";
+        const files = abilities.files || hasFileText(body.messages) || resumed?.kind === "user_question" ? FILE_CONTENT_NOTE : "";
         const invoked = named.map((skill) => `The user invoked the ${skill.name} skill. Follow it:\n${quoteTags(skill.content)}`);
         const imageGuide = imageNote(body);
         // Whether this run calls tools natively decides what the system prompt says about calling them.
@@ -2263,17 +2318,21 @@ export async function agentResponse(request: Request, dismissedTodos?: string[],
         run.documents.push(...checkpoint.documents);
         run.written = savedReply ? earlierState([savedReply]).changed : [];
         run.sources = savedReply?.parts.flatMap((part) => part.type === "source-url" ? [{ n: Number(part.sourceId.replace(/^source-/, "")), url: part.url, title: part.title ?? part.url }] : []) ?? [];
-        const { cleared, compactions, conversationCompacted, failures, planApprovedHere, planNoted, proposedPlan, questions,
+        const { cleared, compactions, conversationCompacted, failures, planApprovedHere, planNoted, proposedPlan,
           roundsSinceTodos, progressReminderDue, thinkingOff, turn } = checkpoint;
-        Object.assign(run, { cleared, compactions, conversationCompacted, failures, planApprovedHere, planNoted, proposedPlan, questions,
+        Object.assign(run, { cleared, compactions, conversationCompacted, failures, planApprovedHere, planNoted, proposedPlan,
           roundsSinceTodos, progressReminderDue, thinkingOff, turn });
         if (abilities.web && (checkpoint.web === false || savedReply?.parts.some((part) =>
           isApprovalPart(part) && part.toolName === "web_access" && part.state === "output-available" && part.approval?.approved)))
           run.web = checkpoint.web;
+        // The cards are the record of asks, including the one whose checkpoint was just consumed.
+        run.questions = savedReply?.parts.flatMap((part) => isApprovalPart(part) && part.toolName === "user_question"
+          ? [questionSet(part.input).questions.map(({ question }) => question)] : []);
         pending = resumed.calls;
         const answer = response;
+        const answers = resumed.kind === "user_question" ? questionAnswers(questionSet(resumed.input), answer.approved, answer.reason) : undefined;
         run.decisions.set(pending[0].id, { approved: answer.approved, always: answer.always, reason: answer.reason,
-          toolCallId: answer.toolCallId, plan: resumed.plan, shell: resumed.shell, checkpoint: resumed });
+          toolCallId: answer.toolCallId, plan: resumed.plan, shell: resumed.shell, checkpoint: resumed, answers });
         const onlineApproval = ["web_access", "fetch_access", "browser_access", "browser_sensitive"].includes(resumed.kind);
         if (onlineApproval && !abilities.web) {
           const text = "Not run: Internet Access is off for this chat.";
@@ -2282,9 +2341,10 @@ export async function agentResponse(request: Request, dismissedTodos?: string[],
           writer.write({ type: "tool-output-error", toolCallId: answer.toolCallId, errorText: text, dynamic: true });
         } else {
           if (resumed.kind === "web_access") run.web = answer.approved;
-          if (resumed.kind === "user_question")
-            writer.write({ type: "tool-output-available", toolCallId: answer.toolCallId, output: answer.approved ? { answer: answer.reason ?? "" } : { skipped: true }, dynamic: true });
-          else if (!answer.approved) writer.write({ type: "tool-output-denied", toolCallId: answer.toolCallId });
+          if (answers) {
+            writer.write({ type: "tool-approval-response", approvalId: answer.approvalId, approved: answer.approved, reason: "" });
+            writer.write({ type: "tool-output-available", toolCallId: answer.toolCallId, output: { answers }, dynamic: true });
+          } else if (!answer.approved) writer.write({ type: "tool-output-denied", toolCallId: answer.toolCallId });
           else if (resumed.kind !== "run_shell" && resumed.kind !== "shell_input" && resumed.kind !== "plan_approval")
             writer.write({ type: "tool-output-available", toolCallId: answer.toolCallId, output: { allowed: true }, dynamic: true });
         }
@@ -2537,7 +2597,7 @@ export async function agentResponse(request: Request, dismissedTodos?: string[],
           emitReports = [];
         },
         special: async (call, name, args, room) => {
-          if (name === "use_skill") return loadSkill(run, body, args.skill, room);
+          if (name === "use_skill") return loadSkill(run, env, args.skill, room);
           if (name === "update_todos") return writeTodos(call.input);
           if (name === "propose_plan") {
             const decision = run.decisions.get(call.id);
@@ -2558,7 +2618,6 @@ export async function agentResponse(request: Request, dismissedTodos?: string[],
             }
             return planOutcome(decision, todos);
           }
-          if (name === "ask_user") return questionOutcome(run.decisions.get(call.id));
           if (name === "stop_child") {
             if (!args.id || !validChildId(args.id)) return { text: "Send a child id to stop.", failed: "Invalid child id" };
             const result = await stopChildren(children, chatId, { op: "stop", id: args.id, byUser: false, request: requestId });

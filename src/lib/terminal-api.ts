@@ -27,11 +27,8 @@ export interface TerminalInfo {
   blocked?: TerminalBlock;
 }
 
-/**
- * What the sandbox refused a sandboxed terminal: a path in the home folder (shown from ~), or the network when
- * Internet Access was off as it opened. Read from error lines, the way the agent's commands are (harness/shell).
- */
-export type TerminalBlock = { kind: "path"; path: string } | { kind: "network" };
+/** A refusal identified from the terminal's output and its launch policy. */
+export type TerminalBlock = { kind: "path" | "os"; path: string } | { kind: "network" };
 
 export type TerminalEvent =
   /** Output, with its size in bytes; the renderer acknowledges those bytes once they are drawn. */

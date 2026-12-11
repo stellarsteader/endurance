@@ -13,7 +13,7 @@ import { VOICE_LANGUAGES } from "@/lib/voice-api";
 import { LoaderCircleIcon, MicIcon, SquareIcon } from "lucide-react";
 import { useState } from "react";
 import { SettingsCard, SettingsPage, SettingsRow } from "./settings-layout";
-import { useVoiceRecording } from "./voice-recorder";
+import { openMicrophoneSettings, useVoiceRecording } from "./voice-recorder";
 
 const trigger = "h-7 w-full rounded-[6px] text-sm";
 const button = "h-7 shrink-0 rounded-[6px] px-2.5 text-(length:--settings-text-small)";
@@ -21,10 +21,13 @@ const button = "h-7 shrink-0 rounded-[6px] px-2.5 text-(length:--settings-text-s
 /** Records a few words and shows what the chosen model heard, through the same path as the composer. */
 function TestRecording({ ready }: { ready: boolean }) {
   const [heard, setHeard] = useState<string>();
-  const [error, setError] = useState<string>();
-  const voice = useVoiceRecording({ getText: () => "", setText: setHeard, onError: setError });
+  const [error, setError] = useState<{ message: string; settings?: boolean }>();
+  const voice = useVoiceRecording({ getText: () => "", setText: setHeard, onError: (message, settings) => setError({ message, settings }) });
   const hint = error ? (
-    <span className="text-destructive">{error}</span>
+    <>
+      <span className="text-destructive">{error.message}</span>
+      {error.settings && <Button className={button} onClick={() => void openMicrophoneSettings()} variant="ghost">Open System Settings</Button>}
+    </>
   ) : heard ? (
     <span className="text-foreground">{heard}</span>
   ) : voice.state === "recording" ? (

@@ -4,6 +4,7 @@
  */
 import { promises as fs } from "node:fs";
 import path from "node:path";
+import { protectedPaths, protectedRealpath, type ProtectedPaths } from "./protected-paths";
 import { IGNORED } from "./workspace-tools";
 
 export interface SkillInfo {
@@ -38,15 +39,16 @@ export function skillBody(text: string) {
   return text.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, "").trim();
 }
 
-export async function scanSkills(root: string, limit = 200): Promise<SkillInfo[]> {
+export async function scanSkills(root: string, limit = 200, protection = protectedPaths([])): Promise<SkillInfo[]> {
   const found: SkillInfo[] = [];
   const walk = async (directory: string, depth: number) => {
-    if (depth > 4 || found.length >= limit) return;
+    if (depth > 4 || found.length >= limit || protection.denies(directory)) return;
     const items = await fs.readdir(directory, { withFileTypes: true }).catch(() => []);
     for (const item of items) {
       if (found.length >= limit) return;
       if (IGNORED.has(item.name) || item.isSymbolicLink()) continue;
       const child = path.join(directory, item.name);
+      if (protection.denies(child)) continue;
       if (item.isDirectory()) await walk(child, depth + 1);
       else if (item.isFile() && item.name === "SKILL.md") {
         const stat = await fs.stat(child);
@@ -62,14 +64,16 @@ export async function scanSkills(root: string, limit = 200): Promise<SkillInfo[]
       }
     }
   };
-  await walk(root, 0);
+  const directory = protection.roots.length ? await protectedRealpath(root, protection).catch(() => undefined) : root;
+  if (directory) await walk(directory, 0);
   return found.sort((a, b) => a.name.localeCompare(b.name));
 }
 
-export async function readSkill(file: string): Promise<SkillContent> {
-  const stat = await fs.stat(file);
+export async function readSkill(file: string, protection: ProtectedPaths = protectedPaths([])): Promise<SkillContent> {
+  const resolved = protection.roots.length ? await protectedRealpath(file, protection) : file;
+  const stat = await fs.stat(resolved);
   if (stat.size > MAX_SKILL_BYTES) throw new Error("Skill file is too large.");
-  const text = await fs.readFile(file, "utf8");
+  const text = await fs.readFile(resolved, "utf8");
   return { ...parseSkill(text, file), content: skillBody(text) };
 }
 

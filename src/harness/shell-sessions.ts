@@ -1,5 +1,5 @@
 import { changeShellState, emptyShellState, type ShellJournal, type ShellRecord, type ShellState } from "../lib/shell-session";
-import { launchShell, type RunOptions, type ShellProcess, type ShellResult } from "./shell";
+import { launchShell, type RunOptions, type ShellProcess, type ShellResult, type SandboxPaths } from "./shell";
 
 // Codex unified exec (Apache-2.0) uses a 10s launch yield, a 5s empty-read floor, and 250ms after input.
 export const SHELL_YIELDS = { start: 10_000, read: 5_000, input: 250 };
@@ -38,6 +38,7 @@ interface Active extends Target {
   ready?: () => void;
 }
 export interface ShellRead {
+  permissions?: SandboxPaths;
   output: string;
   full: string;
   dropped: boolean;
@@ -148,7 +149,7 @@ export class ShellSessions {
       const result = await wait(task.settled, this.yields.start, options.signal);
       if (result || task.result) {
         const done = result ?? await task.settled;
-        return { output: done.output, full: done.output, dropped: false, result: done };
+        return { permissions: task.process?.permissions, output: done.output, full: done.output, dropped: false, result: done };
       }
       opening = journal.change(chatId, { op: "allocate", record: {
         callId, owner, command: options.command, stdout: task.process!.snapshot().output.slice(-SHOWN_OUTPUT), status: "running", running: true,
@@ -178,7 +179,7 @@ export class ShellSessions {
     const dropped = task.cursor < availableFrom;
     const output = full.slice(Math.max(0, task.cursor - availableFrom));
     task.cursor = characters;
-    return { output, full, dropped, record: task.record, result: task.result };
+    return { permissions: task.process?.permissions, output, full, dropped, record: task.record, result: task.result };
   }
 
   async manage(task: Active, signal: AbortSignal, input?: string, stop?: boolean) {

@@ -1,3 +1,4 @@
+import { questionSet, QUESTION_OPTIONS, QUESTIONS_PER_CALL, type QuestionSet } from "../lib/questions";
 /**
  * The agent's tools: their definitions for native tool calling (the same definitions are written out for models
  * without it), how each call reads in the trace, and running file and web calls. A result is sized to the room
@@ -28,7 +29,6 @@ export const isTool = (value: unknown): value is ToolName => TOOL_NAMES.includes
 export const MAX_SUBAGENTS = 3;
 /** Questions one request may ask the user; past that the agent goes on with its best judgment. */
 export const MAX_QUESTIONS = 2;
-const MOST_OPTIONS = 4;
 const text = (description: string) => ({ type: "string", description });
 const object = (properties: Record<string, object>, required: string[]) => ({ type: "object", properties, required });
 const PATH = "Path as listed, starting with the folder name.";
@@ -147,15 +147,16 @@ const SPECS: Record<ToolName, { description: string; parameters: object }> = {
   },
   ask_user: {
     description:
-      "Ask the user one question and wait for the answer, only when you cannot go on without their choice and it is not in the conversation or the files. Not to confirm, not for what you can find out yourself, never the same question twice. Give 2 to 4 short options, the one you recommend first, and set multiple when several of them may be chosen together; the user may also answer in their own words.",
-    parameters: object(
-      {
-        question: text("The question, in the user's language."),
-        options: { type: "array", minItems: 2, maxItems: MOST_OPTIONS, items: { type: "string" }, description: "Short answers to choose from." },
-        multiple: { type: "boolean", description: "True when the user may choose several options." },
-      },
-      ["question"]
-    ),
+      "Ask 1–4 questions and wait only when you cannot continue without the user's choice. Use the conversation and files first. Do not ask for confirmation or repeat a question. Put the recommended option first. The user can choose, type, or attach files.",
+    parameters: object({
+      questions: { type: "array", minItems: 1, maxItems: QUESTIONS_PER_CALL, items: object({
+        question: text("The question in the user's language."),
+        options: { type: "array", minItems: 2, maxItems: QUESTION_OPTIONS, items: {
+          anyOf: [{ type: "string" }, object({ label: { type: "string" }, description: { type: "string" } }, ["label"])],
+        } },
+        multiple: { type: "boolean", description: "True when several options can be chosen." },
+      }, ["question"]) },
+    }, ["questions"]),
   },
   use_skill: {
     description: "Load the full instructions of an installed skill when the request matches its description.",
@@ -266,9 +267,7 @@ export interface Args {
   command?: string;
   network?: boolean;
   cwd?: string;
-  question?: string;
-  options?: string[];
-  multiple?: boolean;
+  questionSet?: QuestionSet;
 }
 
 const string = (value: unknown) => (typeof value === "string" ? value : typeof value === "number" ? String(value) : undefined);
@@ -278,7 +277,7 @@ const whole = (value: unknown) => {
 };
 
 /** A call's arguments, read leniently: a JSON string is parsed, numbers written as text are numbers. */
-export function argsOf(input: unknown): Args {
+export function argsOf(input: unknown): Args & { questionSet: QuestionSet } {
   let value = input;
   if (typeof value === "string") {
     try {
@@ -327,12 +326,7 @@ export function argsOf(input: unknown): Args {
     command: string(raw.command)?.trim(),
     cwd: string(raw.cwd)?.trim(),
     network: raw.network === true || raw.network === "true",
-    question: string(raw.question)?.trim(),
-    // Small models write options as objects or a single string; each becomes a short line of text.
-    options: (Array.isArray(raw.options) ? raw.options : typeof raw.options === "string" ? raw.options.split(/\n|;/) : [])
-      .map((item) => string(item && typeof item === "object" ? (item as Record<string, unknown>).label : item)?.trim())
-      .filter((item): item is string => Boolean(item)),
-    multiple: raw.multiple === true || raw.multiple === "true",
+    questionSet: questionSet(raw),
   };
 }
 
@@ -356,7 +350,7 @@ export function missing(name: ToolName, args: Args, web = false) {
   if (name === "run_shell" && !args.command) return "Not run: run_shell needs a command.";
   if (name === "use_skill" && !args.skill) return "Not run: use_skill needs a skill name from the skills list.";
   if (name === "propose_plan" && !(args.steps ?? []).some((step) => step.title)) return "Not run: a plan needs its steps.";
-  if (name === "ask_user" && !args.question) return "Not asked: ask_user needs the question.";
+  if (name === "ask_user" && !args.questionSet?.questions.length) return "Not asked: ask_user needs at least one question.";
   return undefined;
 }
 
@@ -392,7 +386,7 @@ function subject(name: ToolName, args: Args) {
   if (name === "run_shell") return `\`${(args.command ?? "").replace(/\s+/g, " ").slice(0, 80)}\``;
   if (name === "update_todos") return "the to-do list";
   if (name === "propose_plan") return args.title ? `a plan: ${args.title}` : "a plan";
-  if (name === "ask_user") return `you: “${(args.question ?? "").replace(/\s+/g, " ").slice(0, 80)}”`;
+  if (name === "ask_user") return `you: “${(args.questionSet?.questions[0]?.question ?? "").replace(/\s+/g, " ").slice(0, 80)}”`;
   if (name === "read_document") return `${args.document || "the document"}${args.piece && args.piece > 1 ? ` from piece ${args.piece}` : ""}`;
   if (name === "search_document") return `${args.document || "the documents"} for “${args.query ?? ""}”`;
   if (name === "delegate_task") return (args.assignments ?? []).map((item) => item.id || item.name).filter(Boolean).join(", ") || "subagents";
@@ -472,7 +466,7 @@ async function documentText(context: ToolContext, path: string, format: string) 
  * A document's text in this result's share: whole when it fits, else kept as a document whose list of pieces and
  * first pieces are shown, as a long attachment stands in the conversation (documents standIn).
  */
-function documentResult(context: ToolContext, path: string, format: string, text: string, share: number) {
+export function documentResult(context: Pick<ToolContext, "keepDocument">, path: string, format: string, text: string, share: number) {
   const kind = KIND[format] ?? "document";
   if (!text.trim()) return `${path} is a ${kind} with no text in it.`;
   const head = `${path} (text of the ${kind}):`;
@@ -487,6 +481,7 @@ export interface Outcome {
   /** What goes back to the model. */
   text: string;
   image?: { mediaType: string; data: string };
+  images?: { mediaType: string; data: string }[];
   /** Short names for the trace. */
   files?: string[];
   /** Files a read showed from first line to last, which a write may then replace (agent seesFile). */
@@ -542,13 +537,6 @@ export const planOf = (args: Args) => ({
   summary: (args.summary ?? "").slice(0, PLAN_DETAIL_LENGTH),
   steps: (args.steps ?? []).filter((step) => step.title).slice(0, MAX_PLAN_STEPS).map((step) => ({ title: step.title!.slice(0, PLAN_TITLE_LENGTH), detail: (step.detail ?? "").slice(0, PLAN_DETAIL_LENGTH) })),
 });
-
-/** A question as its card shows it: one question and up to MOST_OPTIONS distinct answers, a lone option dropped. */
-export function questionOf(args: Args) {
-  const options = [...new Set((args.options ?? []).map((option) => option.slice(0, 160)))].slice(0, MOST_OPTIONS);
-  const offered = options.length >= 2 ? options : [];
-  return { question: (args.question ?? "").slice(0, 600), options: offered, ...(args.multiple && offered.length ? { multiple: true } : {}) };
-}
 
 const mb = (bytes: number) => `${Math.ceil(bytes / 1024 / 1024)} MB`;
 
@@ -667,14 +655,16 @@ export async function runTool(context: ToolContext, name: ToolName, args: Args):
     }
     if (name === "search_files") {
       const found = await workspace.search(args.query ?? "", args.path || undefined);
-      if (!found.files.length) return { text: `No project file contains any of: ${found.terms.join(", ")}. This searched the project's files, not the internet.` };
+      const skipped = found.skipped.length ? `Skipped folders: ${found.skipped.join(", ")}. ${found.unreadable}\n` : "";
+      if (!found.files.length) return { text: skipped ? `${skipped}No readable project file contains any of: ${found.terms.join(", ")}.`
+        : `No project file contains any of: ${found.terms.join(", ")}. This searched the project's files, not the internet.` };
       const blocks = found.files.map((file) =>
         [`${file.path}${file.count ? ` (${file.count} matching line${file.count === 1 ? "" : "s"})` : " (name matches)"}`, ...file.lines.map((line) => `  ${line.line}: ${line.text}`)].join("\n")
       );
       const words = found.terms.length > 1 && found.partial ? `No file has all of: ${found.terms.join(", ")}. Files with the most of them:\n` : "";
       const total = found.total - found.files.length;
-      const listed = fitBlocks(blocks, size - words.length, (left) => `… ${left + total} more files.`);
-      return { text: `${words}${fromFile(listed)}${total && !listed.includes("more files") ? `\n… ${total} more files.` : ""}`, files: found.files.map((file) => file.path).slice(0, 8) };
+      const listed = fitBlocks(blocks, size - words.length - skipped.length, (left) => `… ${left + total} more files.`);
+      return { text: `${skipped}${words}${fromFile(listed)}${total && !listed.includes("more files") ? `\n… ${total} more files.` : ""}`, files: found.files.map((file) => file.path).slice(0, 8) };
     }
     if (name === "read_files") {
       // Each file gets an equal share of the result's room; `line` continues one long file.

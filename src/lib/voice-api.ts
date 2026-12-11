@@ -1,3 +1,5 @@
+import type { MicrophoneStatus } from "./os-permissions";
+
 /**
  * Voice input: the renderer records and converts to 16 kHz mono 16-bit WAV, the main process names the
  * connection, and the chat worker sends the audio to the model's OpenAI-compatible /audio/transcriptions, or on
@@ -41,6 +43,8 @@ export interface VoiceChoice {
 export type TranscribeEvent = { id: string; type: "transcribed"; text: string };
 
 export interface VoiceAPI {
+  microphoneStatus(): Promise<MicrophoneStatus>;
+  openSystemSettings(pane: "microphone"): Promise<boolean>;
   /** The recording's text. `id` names the request so it can be cancelled; `audio` is a 16 kHz mono WAV. */
   transcribe(id: string, choice: VoiceChoice, audio: ArrayBuffer): Promise<string>;
   /** Stops a transcription; its promise rejects and no text arrives. */

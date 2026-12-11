@@ -12,6 +12,7 @@ import { chmodSync } from "node:fs";
 import { chmod, lstat, mkdir, readdir, realpath, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { protectedPaths } from "./protected-paths";
 import { secretFiles } from "./secret-files";
 import { within } from "../lib/workspace-policy";
 import type { SandboxPaths } from "./shell";
@@ -113,9 +114,21 @@ export async function findCovers(paths: SandboxPaths, privateDirs: string[], hom
   const roots = [...paths.projects, ...readable, paths.tmp];
   const shown = (item: string) => !paths.closeHome || !within(paths.home, item) || roots.some((root) => within(root, item));
   const session = [process.env.XDG_RUNTIME_DIR, `/run/user/${os.userInfo().uid}`].filter((item): item is string => Boolean(item && path.isAbsolute(item)));
-  const named = [...paths.blocked, ...privateDirs, ...session, ...(paths.network ? [] : NAME_SERVICES)];
-  const covers = (await Promise.all(named.map(coverOf))).filter((cover): cover is Cover => Boolean(cover && shown(cover.path)));
-  const { secrets, certificates } = await secretFiles(paths.projects, paths.blocked);
+  const protectedAccess = protectedPaths(paths.projects.filter((project) => !paths.blocked.some((root) => within(root, project))), paths.home, "linux");
+  const named = [...paths.blocked, ...session, ...(paths.network ? [] : NAME_SERVICES)];
+  const privateCovers = async (item: string, grants: string[]): Promise<Cover[]> => {
+    if (grants.some((root) => within(root, item))) return [];
+    if (!grants.some((root) => within(item, root))) {
+      const cover = await coverOf(item);
+      return cover && !grants.some((root) => within(root, cover.path)) ? [cover] : [];
+    }
+    const entries = await readdir(item, { withFileTypes: true });
+    return (await Promise.all(entries.map((entry) => privateCovers(path.join(item, entry.name), grants)))).flat();
+  };
+  const privateCoverList = await Promise.all(privateDirs.map((item) => privateCovers(item, protectedAccess.exceptionsFor(item))));
+  const covers = [...await Promise.all(named.map(coverOf)), ...privateCoverList.flat()]
+    .filter((cover): cover is Cover => Boolean(cover && shown(cover.path)));
+  const { secrets, certificates } = await secretFiles(paths.projects, paths.blocked, protectedAccess);
   covers.push(...secrets);
   if (paths.closeHome) {
     const items = await readdir(paths.home, { withFileTypes: true }).catch(() => []);

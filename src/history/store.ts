@@ -1,3 +1,4 @@
+import { questionAnswers, questionSet } from "../lib/questions";
 import { changeShellState, closeShellState, emptyShellState, type ShellOperation, type ShellState } from "../lib/shell-session";
 import { changeChildren, childView, emptyChildren, type ChildOperation, type ChildState } from "../lib/children";
 /**
@@ -819,8 +820,14 @@ export class HistoryStore {
 
       const names = new Set<string>();
       const seen = new Map<string, Set<string>>();
-      for (const message of messages) for (const part of message.parts) {
-        if (part.type !== "file") continue;
+      const files = messages.flatMap((message) => message.parts.flatMap((part) => {
+        if (part.type === "file") return [part];
+        if (part.type !== "dynamic-tool" || part.toolName !== "user_question" || part.state !== "output-available") return [];
+        const output = part.output as { answers?: unknown } | undefined;
+        return questionAnswers(questionSet(part.input), part.approval?.approved === true, part.approval?.reason, output?.answers)
+          .flatMap((answer) => answer?.files ?? []);
+      }));
+      for (const part of files) {
         const id = attachmentId(part.url);
         const prefix = INLINE_ATTACHMENT.exec(part.url)?.[0];
         if (!id && !prefix) continue;

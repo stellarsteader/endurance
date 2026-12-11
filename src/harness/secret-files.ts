@@ -7,6 +7,7 @@ import { open, readdir, stat } from "node:fs/promises";
 import path from "node:path";
 import ignore from "ignore";
 import { SECRET_PATTERNS } from "./workspace-tools";
+import { protectedPaths, protectedRealpath, type ProtectedPaths } from "./protected-paths";
 import { within } from "../lib/workspace-policy";
 
 export interface SecretPath {
@@ -43,13 +44,16 @@ export async function publicCertificates(file: string) {
 }
 
 /** Every secrets file and folder under the roots, outside `skip`, with the verified certificate bundles kept apart. */
-export async function secretFiles(roots: string[], skip: string[]): Promise<{ secrets: SecretPath[]; certificates: string[] }> {
+export async function secretFiles(roots: string[], skip: string[], protection: ProtectedPaths = protectedPaths(roots.filter((root) => !skip.some((other) => within(other, root))))): Promise<{ secrets: SecretPath[]; certificates: string[] }> {
   const secrets: SecretPath[] = [];
   const certificates: string[] = [];
-  for (const root of roots) {
-    if (skip.some((other) => within(other, root))) continue;
-    const base = path.dirname(root);
-    if (secret(path.relative(base, root), true)) {
+  for (const candidate of roots) {
+    if (protection.denies(candidate) || skip.some((other) => within(other, candidate))) continue;
+    const root = protection.roots.length ? await protectedRealpath(candidate, protection).catch(() => undefined) : candidate;
+    if (!root || skip.some((other) => within(other, root))) continue;
+    const chosen = protection.selected(root);
+    const base = chosen ? root : path.dirname(root);
+    if (!chosen && secret(path.relative(base, root), true)) {
       secrets.push({ path: root, directory: true });
       continue;
     }
@@ -64,7 +68,7 @@ export async function secretFiles(roots: string[], skip: string[]): Promise<{ se
         // A link is left as it is: what it leads to is covered where it lives, if anywhere.
         if (item.isSymbolicLink()) continue;
         const full = path.join(directory, item.name);
-        if (skip.some((other) => within(other, full))) continue;
+        if (protection.denies(full) || skip.some((other) => within(other, full))) continue;
         const relative = path.relative(base, full);
         if (item.isDirectory()) {
           if (secret(relative, true)) secrets.push({ path: full, directory: true });

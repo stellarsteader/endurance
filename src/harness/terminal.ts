@@ -15,7 +15,7 @@ import path from "node:path";
 import { MAX_TERMINALS, MAX_WRITE, type TerminalBlock, type TerminalMode } from "../lib/terminal-api";
 import type { WorkspacePolicy } from "../lib/workspace-policy";
 import { bwrapArgs, type Cover, type Placeholders } from "./bwrap";
-import { personEnv, refusedHomePaths, sandboxProfile, triedNetwork, type SandboxPaths } from "./shell";
+import { filesystemRefusals, personEnv, sandboxProfile, triedNetwork, type SandboxPaths } from "./shell";
 
 export { MAX_TERMINALS, MAX_WRITE };
 /** Output kept per terminal and replayed when a window attaches again. */
@@ -65,20 +65,18 @@ const ESCAPE = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@
 const PARTIAL = 2000;
 
 /**
- * Reads a sandboxed terminal's output line by line for what its sandbox refused, with the checks the agent's
- * commands get (refusedHomePaths, triedNetwork). The network counts only when the terminal opened offline; online,
- * the same errors are the network's own. Returns the last refusal in a chunk. Nothing read is kept or logged.
+ * Interpret the terminal's error lines against the policy it launched with. The terminal still gets its original output.
  */
-export function refusalReader(home: string, network: boolean) {
+export function refusalReader(scope: SandboxPaths, platform = process.platform) {
   let partial = "";
   return (data: string): TerminalBlock | undefined => {
     const lines = (partial + data).replace(ESCAPE, "").split(/\r\n|\n|\r/);
     partial = (lines.pop() ?? "").slice(-PARTIAL);
     let found: TerminalBlock | undefined;
     for (const line of lines) {
-      const refused = refusedHomePaths(line, home)[0];
-      if (refused) found = { kind: "path", path: `~${refused.slice(home.length)}` };
-      else if (!network && triedNetwork(line)) found = { kind: "network" };
+      const refused = filesystemRefusals(line, scope, platform)[0];
+      if (refused) found = { kind: refused.kind, path: refused.path.startsWith(`${scope.home}/`) ? `~${refused.path.slice(scope.home.length)}` : refused.path };
+      else if (!scope.network && triedNetwork(line)) found = { kind: "network" };
     }
     return found;
   };
@@ -86,7 +84,7 @@ export function refusalReader(home: string, network: boolean) {
 
 /** Whether two refusals are the same, so one already shown is not sent again. */
 export const sameBlock = (one: TerminalBlock | undefined, other: TerminalBlock | undefined) =>
-  one?.kind === other?.kind && (one?.kind !== "path" || one.path === (other as { path: string }).path);
+  one?.kind === other?.kind && (!one || one.kind === "network" || one.path === (other as { path: string }).path);
 
 // ---------------------------------------------------------------------------- launch
 

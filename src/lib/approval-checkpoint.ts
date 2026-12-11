@@ -1,4 +1,5 @@
 import type { AppUIMessage } from "./types";
+import { QUESTION_ANSWER_LENGTH } from "./questions";
 import { isPlanCard, planOfCard, type PlanProposal } from "./plans";
 
 export const APPROVAL_KINDS = ["web_access", "fetch_access", "browser_access", "browser_sensitive", "plan_approval", "run_shell", "shell_input", "user_question"] as const;
@@ -7,7 +8,6 @@ type Part = AppUIMessage["parts"][number];
 type ApprovalPart = Extract<Part, { type: "dynamic-tool" }> & { toolName: ApprovalKind };
 export const isApprovalPart = (part: Part): part is ApprovalPart => part.type === "dynamic-tool" && APPROVAL_KINDS.includes(part.toolName as ApprovalKind);
 
-export const QUESTION_ANSWER_LENGTH = 2000;
 const DENIED = "User denied";
 const DENIAL_NOTE_PREFIX = `${DENIED}: `;
 

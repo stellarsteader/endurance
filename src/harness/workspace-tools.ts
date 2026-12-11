@@ -18,6 +18,8 @@ import {
   type WorkspacePolicy,
 } from "../lib/workspace-policy";
 import { agentWrite, contentHash, keepCopy, MAX_COPY, nextSequence } from "./file-copies";
+import { MAC_FOLDER_DENIED, isPermissionError } from "../lib/os-permissions";
+import { PROTECTED_FOLDER, protectedPaths, protectedRealpath } from "./protected-paths";
 import { ABSENT } from "../lib/file-undo";
 
 export const IGNORED = new Set([".git", "node_modules", ".DS_Store", ".next", "dist", "out", "out-dev", "build", "coverage", ".venv", "__pycache__", ".cache"]);
@@ -372,15 +374,32 @@ export class Workspace {
   private reads?: Map<string, string>;
   /** Edits whose text was not found, per real path, so a model stuck on one file is told another way. */
   private readonly misses = new Map<string, number>();
-  constructor(readonly policy: WorkspacePolicy) {
+  constructor(readonly policy: WorkspacePolicy, readonly protection = protectedPaths(policy.folders.filter(({ access }) => access !== "none").map(({ path }) => path))) {
     this.labels = folderLabels(policy);
+  }
+
+  private protect(absolute: string) {
+    if (this.protection.denies(absolute)) throw new AccessDenied(PROTECTED_FOLDER, this.label(absolute), "none");
+  }
+
+  private readFailure(error: unknown, shown: string): never {
+    if (this.protection.platform === "darwin" && isPermissionError(error)) throw new Error(MAC_FOLDER_DENIED, { cause: error });
+    if ((error as NodeJS.ErrnoException)?.code === "ENDURANCE_PROTECTED") throw new AccessDenied(PROTECTED_FOLDER, shown, "none");
+    throw error;
+  }
+
+  private realPath(absolute: string) {
+    return this.protection.roots.length ? protectedRealpath(absolute, this.protection) : real(absolute);
   }
 
   /** The folder's own .gitignore. Nested .gitignore files are not read. */
   private gitignore(root: string) {
     let rules = this.gitignores.get(root);
     if (!rules) {
-      rules = fs.readFile(path.join(root, ".gitignore"), "utf8").then(
+      rules = this.realPath(path.join(root, ".gitignore")).then((file) => {
+        this.protect(file);
+        return accessFor(this.policy, file) === "none" ? "" : fs.readFile(file, "utf8");
+      }).then(
         (text) => ignore().add(text),
         () => undefined
       );
@@ -408,7 +427,8 @@ export class Workspace {
   secret(absolute: string) {
     const root = rootOf(this.policy, absolute);
     if (!root) return false;
-    const relative = path.relative(path.dirname(root.path), absolute);
+    const relative = path.relative(this.protection.selected(root.path) ? root.path : path.dirname(root.path), absolute);
+    if (!relative) return false;
     return secretRules.ignores(relative) || secretRules.ignores(`${relative}/`);
   }
 
@@ -456,6 +476,8 @@ export class Workspace {
     if (raw.trim() !== raw)
       try {
         const exact = this.resolve(raw, true);
+        this.protect(exact);
+        await this.realPath(exact);
         await fs.lstat(exact);
         return exact;
       } catch {
@@ -472,7 +494,7 @@ export class Workspace {
     const stamps = new Map<string, string>();
     const walk = async (file: string): Promise<void> => {
       signal?.throwIfAborted();
-      if (accessFor(this.policy, file) !== "write" || this.secret(file)) return;
+      if (this.protection.denies(file) || accessFor(this.policy, file) !== "write" || this.secret(file)) return;
       const stat = await fs.lstat(file, { bigint: true }).catch(() => undefined);
       if (!stat) return;
       if (stat.isDirectory()) {
@@ -482,33 +504,40 @@ export class Workspace {
         stamps.set(file, `${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`);
       }
     };
-    for (const root of roots) await walk(root);
+    for (const root of roots) {
+      const checked = await this.check(root, "write").catch(() => undefined);
+      if (checked) await walk(checked.resolved);
+    }
     return stamps;
   }
 
   async shellDirectory(input: string) {
     const { absolute, resolved, shown } = await this.check(input, "read");
-    if (!(await fs.stat(resolved).catch(() => undefined))?.isDirectory())
+    if (!(await fs.stat(resolved).catch((error: unknown) => this.missing(error, absolute, shown)))?.isDirectory())
       throw new AccessDenied(`${shown} is no longer an accessible folder.`, shown);
     const root = rootOf(this.policy, resolved)!;
     const access: "read" | "write" = accessFor(this.policy, absolute) === "write" && accessFor(this.policy, resolved) === "write" ? "write" : "read";
-    return { cwd: resolved, label: shown, folder: await fs.realpath(root.path), folderName: this.label(root.path), access };
+    return { cwd: resolved, label: shown, folder: await this.realPath(root.path).catch((error: unknown) => this.readFailure(error, shown)), folderName: this.label(root.path), access };
   }
 
   async uploadPath(input: string) {
     const { resolved, shown } = await this.check(input, "read");
-    if (!(await fs.stat(resolved)).isFile()) throw new AccessDenied("Choose a project file to upload.", shown);
+    if (!(await fs.stat(resolved).catch((error: unknown) => this.readFailure(error, shown))).isFile()) throw new AccessDenied("Choose a project file to upload.", shown);
     return resolved;
   }
 
   /** `contents` is false only for listing, which shows names inside a secrets folder but nothing in them. */
   private async check(input: string, need: "read" | "write", contents = true) {
     const absolute = await this.locate(input);
-    const resolved = await real(absolute);
+    this.protect(absolute);
+    const shown = this.label(absolute);
+    const lexical = accessFor(this.policy, absolute);
+    if (lexical === "none" || (need === "write" && lexical === "read")) throw new AccessDenied(this.refusal(absolute, shown, lexical), shown, lexical);
+    const resolved = await this.realPath(absolute).catch((error: unknown) => this.readFailure(error, shown));
+    this.protect(resolved);
     // A link may point elsewhere: both the lexical and the real location must be allowed.
     const levels = [accessFor(this.policy, absolute), accessFor(this.policy, resolved)];
     const level = levels.includes("none") ? "none" : levels.includes("read") ? "read" : "write";
-    const shown = this.label(absolute);
     if (level === "none") throw new AccessDenied(this.refusal(absolute, shown, "none"), shown, "none");
     if (contents && (this.secret(absolute) || this.secret(resolved)))
       throw new AccessDenied(`${shown} looks like a secrets file, such as .env or a private key. You cannot open or change it; ask the user for the value you need.`, shown, "secret");
@@ -546,6 +575,7 @@ export class Workspace {
     const matches = (item: string) => item === name || (stem.length >= 3 && item.startsWith(`${stem}.`));
     let visited = 0;
     const walk = async (directory: string): Promise<void> => {
+      if (this.protection.denies(directory)) return;
       let items;
       try {
         items = await fs.readdir(directory, { withFileTypes: true });
@@ -556,22 +586,27 @@ export class Workspace {
         if (visited++ >= MAX_SEARCH_FILES || same.length >= limit) return;
         if (item.isSymbolicLink()) continue;
         const child = path.join(directory, item.name);
-        if (accessFor(this.policy, child) === "none" || (await this.hidden(child, item.isDirectory())) || this.secret(child)) continue;
+        if (this.protection.denies(child) || accessFor(this.policy, child) === "none" || (await this.hidden(child, item.isDirectory())) || this.secret(child)) continue;
         if (item.isDirectory()) await walk(child);
         else if (item.name.toLowerCase() === name) same.push(this.label(child));
         else if (matches(item.name.toLowerCase())) close.push(this.label(child));
       }
     };
-    for (const folder of this.policy.folders) if (folder.access !== "none") await walk(folder.path);
+    for (const folder of this.policy.folders) {
+      if (folder.access === "none") continue;
+      const checked = await this.check(folder.path, "read", false).catch(() => undefined);
+      if (checked) await walk(checked.resolved);
+    }
     const blocked: string[] = [];
     const parent = path.dirname(absolute);
     // A path outside every folder is No access too, so the folder must be the project's and open to read.
-    if (accessFor(this.policy, parent) !== "none")
+    if (!this.protection.denies(parent) && accessFor(this.policy, parent) !== "none")
       try {
-        for (const item of await fs.readdir(parent, { withFileTypes: true })) {
+        const dir = await this.check(parent, "read", false);
+        for (const item of await fs.readdir(dir.resolved, { withFileTypes: true })) {
           if (blocked.length >= limit || item.isSymbolicLink() || !matches(item.name.toLowerCase())) continue;
           const child = path.join(parent, item.name);
-          if (accessFor(this.policy, child) === "none") blocked.push(`${this.label(child)}${item.isDirectory() ? "/" : ""}`);
+          if (!this.protection.denies(child) && accessFor(this.policy, child) === "none") blocked.push(`${this.label(child)}${item.isDirectory() ? "/" : ""}`);
         }
       } catch {
         // The folder does not exist either: nothing in it to name.
@@ -581,7 +616,7 @@ export class Workspace {
 
   /** A missing path explains itself and names similar files, instead of a bare ENOENT. */
   private async missing(error: unknown, absolute: string, shown: string): Promise<never> {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") this.readFailure(error, shown);
     const { found, blocked } = await this.alike(absolute);
     const closed = blocked.map((item) => ` ${item} has that name, but the user set it to ${ACCESS_LABEL.none}, so you cannot open it.`).join("");
     throw new Error(
@@ -599,7 +634,7 @@ export class Workspace {
       if (IGNORED.has(item.name)) continue;
       const child = path.join(resolved, item.name);
       const level = accessFor(this.policy, child);
-      if (level === "none") continue;
+      if (this.protection.denies(child) || level === "none") continue;
       entries.push({
         name: item.name,
         path: this.label(child),
@@ -626,6 +661,7 @@ export class Workspace {
     const found: { path: string; rank: number; depth: number }[] = [];
     let visited = 0;
     const walk = async (directory: string): Promise<void> => {
+      if (this.protection.denies(directory)) return;
       let items;
       try {
         items = await fs.readdir(directory, { withFileTypes: true });
@@ -636,7 +672,7 @@ export class Workspace {
         if (visited >= MAX_MENTION_FILES) return;
         if (item.isSymbolicLink()) continue;
         const child = path.join(directory, item.name);
-        if (accessFor(this.policy, child) === "none" || (await this.hidden(child, item.isDirectory())) || this.secret(child)) continue;
+        if (this.protection.denies(child) || accessFor(this.policy, child) === "none" || (await this.hidden(child, item.isDirectory())) || this.secret(child)) continue;
         if (item.isDirectory()) {
           await walk(child);
           continue;
@@ -650,7 +686,11 @@ export class Workspace {
         if (rank >= 0) found.push({ path: shown, rank, depth: shown.split("/").length });
       }
     };
-    for (const folder of this.policy.folders) if (folder.access !== "none") await walk(folder.path);
+    for (const folder of this.policy.folders) {
+      if (folder.access === "none") continue;
+      const checked = await this.check(folder.path, "read", false).catch(() => undefined);
+      if (checked) await walk(checked.resolved);
+    }
     found.sort((a, b) => a.rank - b.rank || a.depth - b.depth || a.path.localeCompare(b.path));
     return { files: found.slice(0, limit).map((file) => file.path), more: found.length > limit || visited >= MAX_MENTION_FILES };
   }
@@ -664,7 +704,7 @@ export class Workspace {
     const stat = await fs.stat(resolved).catch((error: unknown) => this.missing(error, absolute, shown));
     if (stat.isDirectory()) throw new AccessDenied(`${shown} is a folder. List it instead.`, shown);
     if (stat.size > most) throw new Error(`${shown} is larger than ${Math.round(most / 1024 / 1024)} MB, too large to read.`);
-    const bytes = await fs.readFile(resolved);
+    const bytes = await fs.readFile(resolved).catch((error: unknown) => this.readFailure(error, shown));
     // Any read counts: a later write knows whether the file changed since.
     this.reads?.set(resolved, contentHash(bytes));
     return { path: shown, resolved, bytes };
@@ -679,7 +719,7 @@ export class Workspace {
     const { absolute, resolved, shown } = await this.check(input, "read");
     const stat = await fs.stat(resolved).catch((error: unknown) => this.missing(error, absolute, shown));
     if (stat.isDirectory()) throw new AccessDenied(`${shown} is a folder. List it instead.`, shown);
-    const handle = await fs.open(resolved, "r");
+    const handle = await fs.open(resolved, "r").catch((error: unknown) => this.readFailure(error, shown));
     try {
       const buffer = Buffer.alloc(Math.min(stat.size, MAX_SEARCH_BYTES));
       const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
@@ -705,6 +745,8 @@ export class Workspace {
       const content = [first.slice(col), ...all.slice(start, end)].join("\n");
       const truncated = end < all.length || stat.size > buffer.length || col > 0;
       return { path: shown, content, binary: false, truncated, start, end, lines: all.length, ...(col ? { column: col } : {}), ...(end < all.length ? { next: end + 1 } : {}) };
+    } catch (error) {
+      this.readFailure(error, shown);
     } finally {
       await handle.close();
     }
@@ -718,25 +760,26 @@ export class Workspace {
   async search(query: string, input?: string, limit = 10) {
     const terms = searchTerms(query);
     if (!terms.length) throw new AccessDenied("Search for at least two characters.", "");
-    const starts = input
-      ? [(await this.check(input, "read")).resolved]
-      : this.policy.folders.filter((folder) => folder.access !== "none").map((folder) => folder.path);
+    const starts = input ? [input] : this.policy.folders.filter((folder) => folder.access !== "none").map((folder) => folder.path);
     const files: SearchFile[] = [];
+    const skipped: string[] = [];
     /** The most words any one line of a file holds, the second ranking key. */
     const best = new Map<SearchFile, number>();
     let visited = 0;
-    const walk = async (directory: string, filtered: boolean): Promise<void> => {
+    const walk = async (directory: string, filtered: boolean, root = false): Promise<void> => {
+      if (this.protection.denies(directory)) return;
       let items;
       try {
         items = await fs.readdir(directory, { withFileTypes: true });
-      } catch {
+      } catch (error) {
+        if (root && isPermissionError(error)) skipped.push(this.label(directory));
         return;
       }
       for (const item of items.sort((a, b) => a.name.localeCompare(b.name))) {
         if (visited >= MAX_SEARCH_FILES) return;
         if (item.isSymbolicLink()) continue;
         const child = path.join(directory, item.name);
-        if (accessFor(this.policy, child) === "none") continue;
+        if (this.protection.denies(child) || accessFor(this.policy, child) === "none") continue;
         if (filtered ? await this.hidden(child, item.isDirectory()) : IGNORED.has(item.name)) continue;
         if (this.secret(child)) continue;
         if (item.isDirectory()) {
@@ -773,10 +816,20 @@ export class Workspace {
         best.set(file, top[0]?.hits ?? 0);
       }
     };
-    for (const start of starts) await walk(start, !(input && (await this.hidden(start, true))));
+    for (const start of starts) {
+      try {
+        const checked = await this.check(start, "read");
+        await walk(checked.resolved, !(input && (await this.hidden(checked.absolute, true))), true);
+      } catch (error) {
+        if (isPermissionError(error) || isPermissionError((error as Error).cause)) skipped.push(this.label(start));
+        else if (input) throw error;
+      }
+    }
     files.sort((a, b) => b.terms - a.terms || best.get(b)! - best.get(a)! || b.count - a.count || a.path.localeCompare(b.path));
     return {
       query: terms.join(" "),
+      skipped,
+      unreadable: this.protection.platform === "darwin" ? MAC_FOLDER_DENIED : "Access was denied.",
       terms,
       files: files.slice(0, limit),
       total: files.length,
@@ -818,7 +871,7 @@ export class Workspace {
     if (written.byteLength > MAX_WRITE) throw new AccessDenied("That file is too large to write here.", shown);
     // The exact bytes, kept before the write, so the change can be undone.
     const copy = await keepCopy(bytes);
-    await fs.writeFile(resolved, written);
+    await fs.writeFile(resolved, written).catch((error: unknown) => this.readFailure(error, shown));
     // The model knows what it wrote, so a write after its own edit is allowed.
     this.reads?.set(resolved, contentHash(written));
     // One hunk around the lines the replaced span touched, with up to two lines of context on each side.
@@ -870,7 +923,7 @@ export class Workspace {
       bytes = await fs.readFile(resolved);
     } catch (error) {
       if (error instanceof AccessDenied) throw error;
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") this.readFailure(error, shown);
     }
     // Replacing a file the model has not seen as it now is would drop what it does not know is there; a new file is fine.
     if (bytes !== undefined && this.reads) {
@@ -882,8 +935,8 @@ export class Workspace {
     // The exact bytes, kept before the write, so the change can be undone; a new file is undone by deleting it.
     const copy = bytes === undefined ? null : await keepCopy(bytes);
     // Missing parents are created only after the write check on the final path.
-    await fs.mkdir(path.dirname(resolved), { recursive: true });
-    await fs.writeFile(resolved, written);
+    await fs.mkdir(path.dirname(resolved), { recursive: true }).catch((error: unknown) => this.readFailure(error, shown));
+    await fs.writeFile(resolved, written).catch((error: unknown) => this.readFailure(error, shown));
     this.reads?.set(resolved, contentHash(written));
     const before = previous === undefined ? [] : previous.split("\n");
     const after = text.split("\n");
@@ -927,9 +980,9 @@ export class Workspace {
 
   private async deleteFile(input: string): Promise<WriteResult> {
     const { resolved, shown } = await this.deletable(input);
-    const bytes = await fs.readFile(resolved);
+    const bytes = await fs.readFile(resolved).catch((error: unknown) => this.readFailure(error, shown));
     const copy = await keepCopy(bytes);
-    await fs.unlink(resolved);
+    await fs.unlink(resolved).catch((error: unknown) => this.readFailure(error, shown));
     // The removed lines, as a diff shows a deleted file; a binary or very large file is named without its lines.
     const text = bytes.byteLength <= MAX_WRITE && !bytes.subarray(0, 8000).includes(0) ? bytes.toString("utf8") : undefined;
     // A final newline ends the last line rather than starting another.
@@ -956,14 +1009,14 @@ export class Workspace {
    * copy is no longer kept ("missing").
    */
   async putBack(input: string, expected: string, original: () => Promise<Uint8Array | null | undefined>): Promise<"restored" | "deleted" | "changed" | "missing"> {
-    const { resolved } = await this.check(input, "write");
+    const { resolved, shown } = await this.check(input, "write");
     let current: Buffer | undefined;
     try {
       current = await fs.readFile(resolved);
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (code === "EISDIR" || (code === "ENOENT" && expected !== ABSENT)) return "changed";
-      if (code !== "ENOENT") throw error;
+      if (code !== "ENOENT") this.readFailure(error, shown);
     }
     if (current ? contentHash(current) !== expected : expected !== ABSENT) return "changed";
     if (!current) {
@@ -971,17 +1024,17 @@ export class Workspace {
       if (bytes === undefined) return "missing";
       // Created and then deleted by the agent: gone, as it was before.
       if (bytes === null) return "deleted";
-      await fs.mkdir(path.dirname(resolved), { recursive: true });
-      await fs.writeFile(resolved, bytes);
+      await fs.mkdir(path.dirname(resolved), { recursive: true }).catch((error: unknown) => this.readFailure(error, shown));
+      await fs.writeFile(resolved, bytes).catch((error: unknown) => this.readFailure(error, shown));
       return "restored";
     }
     const bytes = await original();
     if (bytes === undefined) return "missing";
     if (bytes === null) {
-      await fs.unlink(resolved);
+      await fs.unlink(resolved).catch((error: unknown) => this.readFailure(error, shown));
       return "deleted";
     }
-    await fs.writeFile(resolved, bytes);
+    await fs.writeFile(resolved, bytes).catch((error: unknown) => this.readFailure(error, shown));
     return "restored";
   }
 
@@ -992,7 +1045,8 @@ export class Workspace {
   private async shown(directory: string) {
     let items;
     try {
-      items = await fs.readdir(directory, { withFileTypes: true });
+      const checked = await this.check(directory, "read", false);
+      items = await fs.readdir(checked.resolved, { withFileTypes: true });
     } catch {
       return undefined;
     }
@@ -1000,7 +1054,7 @@ export class Workspace {
     for (const item of items.sort((a, b) => a.name.localeCompare(b.name))) {
       if (item.isSymbolicLink()) continue;
       const child = path.join(directory, item.name);
-      if (accessFor(this.policy, child) === "none" || (await this.hidden(child, item.isDirectory())) || this.secret(child)) continue;
+      if (this.protection.denies(child) || accessFor(this.policy, child) === "none" || (await this.hidden(child, item.isDirectory())) || this.secret(child)) continue;
       names.push(item.isDirectory() ? `${item.name}/` : item.name);
     }
     return names;

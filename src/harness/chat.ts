@@ -266,7 +266,7 @@ function imageLabel(images: FilePart[], part: FilePart) {
  * (lib/prepare-image); one kept from before that, in another format, would be refused by the runtime on every
  * later request of the chat, so it goes as a note instead.
  */
-function sendable(url: string) {
+export function sendable(url: string) {
   const base64 = url.slice(url.indexOf(",") + 1, url.indexOf(",") + 1 + 1368);
   const format = imageFormat(new Uint8Array(Buffer.from(base64, "base64")));
   return Boolean(format && SENT_IMAGE_FORMATS.has(format));

@@ -1,5 +1,6 @@
-import { ipcMain } from "electron";
+import { ipcMain, shell, systemPreferences } from "electron";
 import type { IpcMainEvent, IpcMainInvokeEvent, UtilityProcess, WebContents } from "electron";
+import { microphoneSettings } from "../src/lib/os-permissions";
 import { resolveConnection } from "./connections-ipc";
 import { MAX_AUDIO_BYTES, validLanguage, type TranscribeEvent } from "../src/lib/voice-api";
 
@@ -38,6 +39,24 @@ export function failTranscriptions() {
  * saved copy here, and the chat worker makes the request.
  */
 export function registerVoiceIPC(trusted: Trusted, worker: () => UtilityProcess) {
+  ipcMain.handle("voice:microphone-status", (event) => {
+    trusted(event);
+    return process.platform === "darwin" || process.platform === "win32" ? systemPreferences.getMediaAccessStatus("microphone") : "unknown";
+  });
+  ipcMain.handle("voice:open-settings", async (event, pane: unknown) => {
+    trusted(event);
+    const target = microphoneSettings(pane, process.platform);
+    for (const url of target.urls) {
+      try {
+        await shell.openExternal(url);
+        return true;
+      } catch {
+        // Some macOS releases recognize only one of the two fixed pane URLs.
+      }
+    }
+    for (const app of target.apps) if (!(await shell.openPath(app).catch(() => "Unavailable"))) return true;
+    return false;
+  });
   ipcMain.handle("voice:transcribe", (event, id: unknown, choice: unknown, audio: unknown) => {
     trusted(event);
     const value = (choice && typeof choice === "object" ? choice : {}) as Record<string, unknown>;

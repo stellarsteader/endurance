@@ -14,7 +14,10 @@ import path from "node:path";
 import { history } from "./history-ipc";
 import { projectPolicy } from "./workspace-ipc";
 import { findCovers, linuxSandbox, makePlaceholders, releasePlaceholders } from "../src/harness/bwrap";
-import { loginPath, powershell, privateFolders, realAccess } from "../src/harness/shell";
+import { loginPath, powershell, privateFolders, realAccess, type SandboxPaths } from "../src/harness/shell";
+import { MAC_TERMINAL_PERMISSIONS } from "../src/lib/os-permissions";
+import { protectedPaths } from "../src/harness/protected-paths";
+import { Workspace } from "../src/harness/workspace-tools";
 import { secretFiles } from "../src/harness/secret-files";
 import {
   ackBytes,
@@ -228,17 +231,19 @@ async function openTerminal(event: IpcMainInvokeEvent, projectId: unknown, value
   if (!validProjectId(projectId)) throw new Error("Invalid project");
   const options = openOptions(value);
   const policy = await projectPolicy(projectId);
-  const cwd = terminalCwd(policy);
+  let cwd = terminalCwd(policy);
   if (!policy || !cwd) throw new Error("Add a folder to this project to open a terminal there.");
   const full = () => !roomFor([...terminals.values()].filter((open) => open.info.projectId === projectId && open.info.exitCode === undefined).length);
   if (full()) throw new Error("Close a terminal in this project to open another.");
   const mode = await modeOf(projectId);
   const platform = process.platform;
+  if (mode === "sandboxed") cwd = (await new Workspace(policy).shellDirectory(cwd)).cwd;
   const shell = platform === "win32" ? powershell() : pickShell(process.env.SHELL, os.userInfo().shell ?? undefined, defaultShell(platform));
   const home = os.homedir();
   const base = { platform, mode, shell, cwd, network: options.network, home, user: os.userInfo().username, path: loginPath(), inherited: process.env };
   let tmp: string | undefined;
   let launch: Launch;
+  let scope: SandboxPaths | undefined;
   if (mode === "sandboxed") {
     const bwrap = platform === "linux" ? await linuxSandbox() : undefined;
     tmp = await realpath(await mkdtemp(path.join(os.tmpdir(), "endurance-terminal-")));
@@ -247,7 +252,9 @@ async function openTerminal(event: IpcMainInvokeEvent, projectId: unknown, value
         for (const [name, text] of Object.entries(zshStartup(process.env.ZDOTDIR || home, tmp))) await writeFile(path.join(tmp, name), text, { mode: 0o600 });
       const found = await realAccess(policy);
       const linux = bwrap ? { bwrap, ...(await findCovers({ ...found, tmp, home, network: options.network }, privateFolders(home), [])), placeholders: await makePlaceholders(tmp) } : undefined;
-      const access = { ...found, certificates: linux ? linux.certificates : (await secretFiles(found.projects, found.blocked)).certificates };
+      const projects = found.projects.filter((root) => !found.blocked.includes(root));
+      const access = { ...found, certificates: linux ? linux.certificates : (await secretFiles(found.projects, found.blocked, protectedPaths(projects, home, platform))).certificates };
+      scope = { ...access, tmp, home, network: options.network };
       launch = terminalLaunch({ ...base, tmp, access, linux });
     } catch (error) {
       removeTemp(tmp);
@@ -263,7 +270,7 @@ async function openTerminal(event: IpcMainInvokeEvent, projectId: unknown, value
   const info: TerminalInfo = { id, projectId, title: path.basename(shell).replace(/\.exe$/i, ""), cwd, mode, network: mode === "full" || options.network };
   const child = terminalHost();
   watch(event.sender);
-  terminals.set(id, { info, owner: event.sender, attached: false, tmp, ...(mode === "sandboxed" ? { refusals: refusalReader(home, options.network) } : {}) });
+  terminals.set(id, { info, owner: event.sender, attached: false, tmp, ...(scope ? { refusals: refusalReader(scope, platform) } : {}) });
   try {
     // Listed once the terminal process says the shell started.
     await new Promise<void>((resolve, reject) => {
@@ -292,7 +299,8 @@ async function confirmFullAccess(event: IpcMainInvokeEvent, projectId: string) {
     cancelId: 0,
     message: `Let terminals in “${project.name}” run with your full permissions?`,
     detail:
-      "New terminals in this project will run outside the sandbox, like Terminal does: they can read ~/.ssh and your other files, change anything your account can, and use the network. Terminals already open keep running as they started.",
+      "New terminals in this project will run outside the sandbox, like Terminal does: they can read ~/.ssh and your other files, change anything your account can, and use the network. Terminals already open keep running as they started." +
+      (process.platform === "darwin" ? ` ${MAC_TERMINAL_PERMISSIONS}` : ""),
   };
   const { response } = window ? await dialog.showMessageBox(window, options) : await dialog.showMessageBox(options);
   return response === 1;

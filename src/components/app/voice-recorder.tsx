@@ -2,10 +2,12 @@
 
 import { featureModels, voiceModel } from "@/features/model-settings/feature-models";
 import { usePreferenceRevision } from "@/features/model-settings/use-chat-models";
+import { microphoneFailure, type MicrophoneStatus } from "@/lib/os-permissions";
 import { ipcMessage } from "@/lib/desktop";
 import { cn } from "@/lib/utils";
 import { MAX_AUDIO_BYTES, MAX_RECORDING_SECONDS, SAMPLE_RATE, type VoiceChoice } from "@/lib/voice-api";
 import { ArrowUpIcon, LoaderCircleIcon, SquareIcon, XIcon } from "lucide-react";
+import { toast } from "sonner";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 const SAMPLE_MS = 55;
@@ -86,6 +88,10 @@ export interface VoiceResult {
   spoken: string;
 }
 
+export async function openMicrophoneSettings() {
+  if (!await window.enduranceVoice?.openSystemSettings("microphone").catch(() => false)) toast.error("Could not open System Settings.");
+}
+
 export type VoiceState = "idle" | "recording" | "transcribing";
 
 /**
@@ -100,7 +106,7 @@ export function useVoiceRecording({
 }: {
   getText: () => string;
   setText: (text: string) => void;
-  onError: (message: string) => void;
+  onError: (message: string, settings?: boolean) => void;
 }) {
   usePreferenceRevision();
   const available = typeof window !== "undefined" && Boolean(window.enduranceVoice) && Boolean(voiceChoice());
@@ -190,20 +196,38 @@ export function useVoiceRecording({
       return;
     }
     starting.current = true;
-    let stream: MediaStream;
+    const status = (): Promise<MicrophoneStatus> => window.enduranceVoice?.microphoneStatus().catch(() => "unknown") ?? Promise.resolve("unknown");
+    const fail = (error: unknown, permission: MicrophoneStatus) => {
+      const name = error && typeof error === "object" && "name" in error ? String(error.name) : "";
+      const result = microphoneFailure(name, permission, window.endurance?.platform ?? "");
+      latest.current.onError(result.message, result.settings);
+    };
+    let stream: MediaStream | undefined;
+    let context: AudioContext | undefined;
+    let recorder: MediaRecorder;
+    let analyser: AnalyserNode;
     try {
+      const permission = await status();
+      if (permission === "denied" || permission === "restricted") {
+        fail(undefined, permission);
+        return;
+      }
       stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    } catch {
-      latest.current.onError("Microphone access was blocked. Allow Endurance under Privacy & Security → Microphone in System Settings.");
+      context = new AudioContext();
+      analyser = context.createAnalyser();
+      analyser.fftSize = 1024;
+      context.createMediaStreamSource(stream).connect(analyser);
+      recorder = new MediaRecorder(stream);
+      recorder.start(250);
+    } catch (error) {
+      stream?.getTracks().forEach((track) => track.stop());
+      await context?.close().catch(() => {});
+      fail(error, await status());
       return;
     } finally {
       starting.current = false;
     }
-
-    const audioCtx = new AudioContext();
-    const analyser = audioCtx.createAnalyser();
-    analyser.fftSize = 1024;
-    audioCtx.createMediaStreamSource(stream).connect(analyser);
+    const audioCtx = context;
     const buffer = new Uint8Array(analyser.fftSize);
     let smoothed = 0;
     const startedAt = Date.now();
@@ -226,12 +250,10 @@ export function useVoiceRecording({
       setLevels((prev) => [...prev.slice(-(HISTORY - 1)), smoothed]);
     }, SAMPLE_MS);
 
-    const recorder = new MediaRecorder(stream);
     const s: RecordingSession = { stream, audioCtx, timer, recorder, chunks: [], choice, base: latest.current.getText(), cancelled: false };
     recorder.ondataavailable = (e) => {
       if (e.data.size > 0) s.chunks.push(e.data);
     };
-    recorder.start(250);
 
     session.current = s;
     setLevels([]);
