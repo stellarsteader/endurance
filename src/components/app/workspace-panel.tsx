@@ -254,7 +254,7 @@ function AgentLog({ ws }: { ws: WorkspaceData }) {
   const running = ws.shell.some((e) => e.running);
   const live = ws.shell.filter((e) => e.running && e.callId);
   const output = entries
-    .map((e) => `\x1b[36m❯\x1b[0m ${e.command}\n${e.stdout ?? (e.running ? "" : `\x1b[2m(${e.denied ? "denied" : "waiting for approval"})\x1b[0m`)}${e.status === "closed" ? "\nEnded when the app closed." : e.status === "stopped" ? "\nStopped." : (e.exitCode || (e.id && e.exitCode === 0)) ? `\n\x1b[2m(exit ${e.exitCode})\x1b[0m` : ""}`)
+    .map((e) => `\x1b[36m❯\x1b[0m ${e.command}\n${e.stdout ?? (e.running ? "" : `\x1b[2m(${e.status === "unknown" ? "outcome unknown" : e.denied ? "denied" : "waiting for approval"})\x1b[0m`)}${e.status === "closed" ? "\nEnded when the app closed." : e.status === "stopped" ? "\nStopped." : (e.exitCode || (e.id && e.exitCode === 0)) ? `\n\x1b[2m(exit ${e.exitCode})\x1b[0m` : ""}`)
     .join("\n\n");
   return (
     <div className="flex h-full min-h-0 flex-col">

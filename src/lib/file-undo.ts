@@ -49,6 +49,7 @@ const HASH = /^[a-f0-9]{64}$/;
 export function undoPlan(edits: Iterable<EditFileOutput>): FileUndo[] {
   const files = new Map<string, UndoStep[]>();
   for (const edit of edits) {
+    if (edit.historyOnly) continue;
     const steps = files.get(edit.path) ?? [];
     steps.push({
       ...(edit.before !== undefined ? { before: edit.before } : {}),

@@ -134,7 +134,7 @@ export function SubagentTrace({ agents }: { agents: SubagentData[] }) {
   );
 }
 
-export function ChildResults({ reports }: { reports: ChildReport[] }) {
+export function ChildResults({ reports, archived }: { reports: ChildReport[]; archived?: boolean }) {
   const { openAgent } = useSession();
   return (
     <div className="not-prose space-y-2 px-1 text-[13px] leading-[1.4]">
@@ -143,7 +143,7 @@ export function ChildResults({ reports }: { reports: ChildReport[] }) {
           <summary className="cursor-pointer">{report.name} · {report.byUser ? "Stopped by you" : report.status === "done" ? "Completed" : report.status === "error" ? "Failed" : report.status === "interrupted" ? "Interrupted" : "Stopped"}</summary>
           <p className="whitespace-pre-wrap py-2 text-muted-foreground">{[report.failure, report.result].filter(Boolean).join("\n") || "No report."}</p>
           {report.written.length > 0 && <p className="pb-2 text-muted-foreground">Files written: {report.written.join(", ")}</p>}
-          <Button className="h-6 px-2 text-[12px]" onClick={() => openAgent(report.id)} size="sm" type="button" variant="ghost">Open agent</Button>
+          {!archived && <Button className="h-6 px-2 text-[12px]" onClick={() => openAgent(report.id)} size="sm" type="button" variant="ghost">Open agent</Button>}
         </details>
       ))}
     </div>

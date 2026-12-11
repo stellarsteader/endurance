@@ -87,7 +87,7 @@ function rulesOf(decisions: Decision[], chatId: string | undefined, at?: number,
 }
 
 /** A chat's own rules, for a chat in no project: its Always allow answers, one per key. */
-export const chatRules = (messages: readonly AppUIMessage[], chatId?: string) => withRules([], rulesOf(decisionsIn(messages), chatId));
+export const chatRules = (messages: readonly AppUIMessage[], chatId?: string) => withRules([], rulesOf(decisionsIn(messages.filter((message) => !message.metadata?.copied)), chatId));
 
 /**
  * The Always allow answers the request now being sent carries: cards of the last reply answered and not yet sent,
@@ -95,14 +95,14 @@ export const chatRules = (messages: readonly AppUIMessage[], chatId?: string) =>
  */
 export function answeredNow(messages: readonly AppUIMessage[], chatId: string, now = Date.now(), project = false): AllowRule[] {
   const last = messages.at(-1);
-  if (last?.role !== "assistant") return [];
+  if (last?.role !== "assistant" || last.metadata?.copied) return [];
   const answered = last.parts.filter((part) => part.type === "dynamic-tool" && part.state === "approval-responded");
   return rulesOf(answered.flatMap((part) => decisionOf(part, undefined) ?? []), chatId, now, project);
 }
 
 export function grantedCommands(messages: readonly AppUIMessage[], chatId: string, projectId: string) {
   const last = messages.at(-1);
-  if (last?.role !== "assistant") return [];
+  if (last?.role !== "assistant" || last.metadata?.copied) return [];
   const approved = last.parts.filter((part) => {
     if (part.type !== "dynamic-tool" || part.toolName !== "run_shell" || part.state !== "output-available") return false;
     const output = part.output as { grantFolder?: string; grantProjectId?: string } | undefined;

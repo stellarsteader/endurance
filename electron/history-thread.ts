@@ -84,6 +84,7 @@ const methods = {
   session: (id: string) => opened().store.session(id),
   listSessions: () => opened().store.listSessions(),
   messages: (session: string) => opened().store.messages(session),
+  forkSession: (id: string, replyId: string) => opened().store.forkSession(id, replyId),
   saveSession: (session: SessionInput) => opened().store.saveSession(session),
   deleteSession: (id: string, browserIds: string[]) => opened().store.deleteSession(id, browserIds),
   deleteAllChats(browserIds: string[]) {

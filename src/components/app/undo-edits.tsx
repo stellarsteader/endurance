@@ -146,7 +146,7 @@ export function RewindCheckpoint({ index, text }: { index: number; text: string 
         <CheckpointTrigger
           className="h-6 px-1.5 text-xs"
           onClick={() => {
-            const changed = canUndo() ? undoPlan(agentEdits(chat.messages.slice(index))) : [];
+            const changed = canUndo() && !chat.messages[index]?.metadata?.copied ? undoPlan(agentEdits(chat.messages.slice(index))) : [];
             if (changed.length) setFiles(changed);
             else void rewind(false);
           }}

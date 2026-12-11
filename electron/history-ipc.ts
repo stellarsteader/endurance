@@ -248,7 +248,7 @@ export function recordCancel(id: string) {
   recordEvent({ id, type: "error", message: "Cancelled" });
 }
 
-export function registerHistoryIPC(trusted: (event: IpcMainInvokeEvent | IpcMainEvent) => void, idle: () => void, deletedChat: (id: string) => void | Promise<void>) {
+export function registerHistoryIPC(trusted: (event: IpcMainInvokeEvent | IpcMainEvent) => void, idle: () => void, deletedChat: (id: string) => void | Promise<void>, isReplying: (id: string) => boolean) {
   ipcMain.handle("history:sessions", (event) => {
     trusted(event);
     return history("listSessions");
@@ -259,6 +259,12 @@ export function registerHistoryIPC(trusted: (event: IpcMainInvokeEvent | IpcMain
     const messages = reconcileApproval(saved, checkpoint);
     if (validBrowserChat(id)) setBrowserLocalGrants(id, sitesIn(messages, true));
     return messages;
+  });
+  ipcMain.handle("history:fork-session", async (event, id: string, replyId: string) => {
+    trusted(event);
+    await open();
+    if (isReplying(id)) throw new Error("Wait for this chat to finish before forking.");
+    return send("forkSession", id, replyId);
   });
   ipcMain.handle("history:save-session", (event, session: SessionInput) => {
     trusted(event);

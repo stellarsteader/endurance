@@ -12,6 +12,7 @@ import { Shimmer } from "@/components/ai-elements/shimmer";
 import { Suggestion, Suggestions } from "@/components/ai-elements/suggestion";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { canForkReply } from "@/lib/interrupted";
 import { messageText } from "@/lib/derive";
 import { formatTokens, getModel } from "@/lib/models";
 import { readFailure, type FailureKind } from "@/lib/failure";
@@ -33,12 +34,14 @@ import {
   ChevronLeftIcon,
   ChevronRightIcon,
   CopyIcon,
+  GitForkIcon,
   PencilIcon,
   RotateCcwIcon,
   TriangleAlertIcon,
 } from "lucide-react";
 import type { ComponentProps, ReactNode } from "react";
 import { Fragment, useEffect } from "react";
+import { toast } from "sonner";
 import { SentAttachments } from "./attachment-preview";
 import { FindBar } from "./find-bar";
 import { ImageGallery } from "./image-viewer";
@@ -214,7 +217,9 @@ function ReplyUsage({ usage }: { usage: Usage }) {
 }
 
 function AssistantFooter({ message, isLast }: { message: AppUIMessage; isLast: boolean }) {
-  const { send } = useSession();
+  const { send, busy, pendingApproval, isSide, thread } = useSession();
+  const { forkThread } = useStore();
+  const canFork = !busy && !pendingApproval && !isSide && !thread.temporary && Boolean(window.enduranceHistory) && canForkReply(message);
   const meta = message.metadata;
   const model = meta?.model ? getModel(meta.model) : undefined;
   const suggestions = message.parts.findLast((p) => p.type === "data-suggestions");
@@ -232,6 +237,11 @@ function AssistantFooter({ message, isLast }: { message: AppUIMessage; isLast: b
           hideWhenRunning
         >
           <CopyAction />
+          {canFork && (
+            <IconButton tooltip="Fork from here" onClick={() => void forkThread(thread.id, message.id).catch(() => toast.error("Could not fork this chat."))}>
+              <GitForkIcon />
+            </IconButton>
+          )}
           <BranchPicker />
         </ActionBarPrimitive.Root>
         {model && (

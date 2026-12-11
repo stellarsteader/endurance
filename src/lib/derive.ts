@@ -40,7 +40,7 @@ export interface WorkspaceData {
   commit?: CommitData;
   /** Each file the agent changed, all its changes in this chat as one diff. */
   edits: FileChanges[];
-  shell: { id?: string; callId?: string; status?: ShellStatus; command: string; stdout?: string; exitCode?: number | null; running: boolean; denied?: boolean }[];
+  shell: { id?: string; callId?: string; status?: ShellStatus | "unknown"; command: string; stdout?: string; exitCode?: number | null; running: boolean; denied?: boolean }[];
   tests?: TestRunOutput;
   usage?: Usage;
   model?: string;
@@ -95,8 +95,9 @@ export function deriveWorkspace(messages: AppUIMessage[], live = false, todos = 
               shell.push({
                 callId: part.toolCallId,
                 command: input?.command ?? "",
-                stdout: out?.stdout,
-                exitCode: out?.exitCode,
+                stdout: out?.history?.stdout ?? out?.stdout,
+                exitCode: out?.history?.exitCode ?? out?.exitCode,
+                status: out?.history?.status,
                 // A command of a reply that is no longer live is not running, whatever its last saved output says.
                 running: current && (part.state === "input-available" || part.state === "approval-responded" || Boolean(out?.running)),
                 denied: part.state === "output-denied",

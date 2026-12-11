@@ -5,6 +5,7 @@ export function installHistoryBridge() {
   const api: HistoryAPI = {
     sessions: () => ipcRenderer.invoke("history:sessions"),
     messages: (id) => ipcRenderer.invoke("history:messages", id),
+    forkSession: (id, replyId) => ipcRenderer.invoke("history:fork-session", id, replyId),
     saveSession: (session) => ipcRenderer.invoke("history:save-session", session),
     deleteSession: (id, browserIds) => ipcRenderer.invoke("history:delete-session", id, browserIds),
     prepareChatExport: () => ipcRenderer.invoke("history:prepare-export"),

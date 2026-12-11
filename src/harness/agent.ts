@@ -72,7 +72,7 @@ import { firstAccessibleRoot, rootOf, sanitizePolicy, type WorkspacePolicy } fro
 import type { AppUIMessage, CotData, CotKind, CotPhase, CotStep, EditFileOutput, SubagentData, Usage } from "../lib/types";
 
 import { keysAt, type CommandGrant } from "../lib/permissions";
-import { APPROVAL_EXPIRED, CANNOT_RESUME, approvalResponse, isApprovalPart, sameApproval, type ApprovalCheckpoint, type ApprovalKind, type ApprovalStore, type ApprovedShellTarget } from "../lib/approval-checkpoint";
+import { APPROVAL_EXPIRED, CANNOT_RESUME, QUESTION_ANSWER_LENGTH, approvalResponse, denialNote, isApprovalPart, sameApproval, type ApprovalCheckpoint, type ApprovalKind, type ApprovalStore, type ApprovedShellTarget } from "../lib/approval-checkpoint";
 import { runtimeHasModel } from "./runtime";
 
 export interface AgentRequest extends ChatRequest {
@@ -543,7 +543,7 @@ function seenIn(messages: AppUIMessage[]) {
   for (const message of messages)
     for (const part of message.parts) {
       if (message.role === "user" && part.type === "text") urls.push(...urlsIn(part.text));
-      if (part.type === "source-url") urls.push(...urlsIn(part.url));
+      if (!message.metadata?.copied && part.type === "source-url") urls.push(...urlsIn(part.url));
     }
   return urls;
 }
@@ -643,7 +643,7 @@ const firstStep = (index: number) => (index === 0 ? ("in_progress" as const) : (
 /** What the model is told once the person answered its question, or skipped it. */
 function questionOutcome(decision: Decision | undefined): Outcome {
   if (!decision) return { text: "Not asked: only the main agent can ask the user, and only up to its limit. Go on with your best judgment and say what you assumed.", failed: "Not asked" };
-  if (decision.approved && decision.reason?.trim()) return { text: `The user answered: ${decision.reason.trim().slice(0, 2000)}` };
+  if (decision.approved && decision.reason?.trim()) return { text: `The user answered: ${decision.reason.trim().slice(0, QUESTION_ANSWER_LENGTH)}` };
   return { text: "The user skipped the question. Go on with your best judgment and say briefly what you assumed." };
 }
 
@@ -1335,7 +1335,8 @@ async function runCalls(run: Run, env: Env, calls: StreamedToolCall[]) {
       continue;
     }
     // A fetch that asks about its site needs no second card; any other first step online asks to go online.
-    if (name && online(name, env.abilities) && run.web === undefined && !(name === "web_fetch" && asksForSite(run, env, call)) && env.ask?.(calls.slice(index))) return false;
+    const siteApproval = name === "web_fetch" && (run.decisions.has(call.id) || asksForSite(run, env, call));
+    if (name && online(name, env.abilities) && run.web === undefined && !siteApproval && env.ask?.(calls.slice(index))) return false;
     if (name === "web_fetch" && asksForSite(run, env, call)) {
       const url = argsOf(call.input).url;
       if (env.ask!(calls.slice(index), { kind: "fetch_access", input: { host: siteOf(url), url } })) return false;
@@ -1426,8 +1427,17 @@ export function toolResultMessage(native: boolean, call: { id: string; name: str
   return native ? Message.tool({ ...call, resultType: "text", result: text }) : Message.user(`${RESULT_PREFIX}${label}:\n${text}`);
 }
 
-const resultMessage = (run: Run, call: StreamedToolCall, result: string | Outcome, vision = false) =>
-  toolResultMessage(run.native, { id: call.id, name: call.name }, run.labels.get(call.id) ?? call.name, result, vision);
+function resultMessage(run: Run, call: StreamedToolCall, result: string | Outcome, vision = false) {
+  const decision = run.decisions.get(call.id);
+  const kind = decision?.checkpoint?.kind;
+  const note = kind && kind !== "plan_approval" && kind !== "user_question" && !decision.approved ? denialNote(decision.reason) : undefined;
+  // Claude Managed Agents' deny_message accompanies the tool result for the denied call.
+  if (note) {
+    const suffix = `\nThe user added this note when denying approval: ${note}`;
+    result = typeof result === "string" ? result + suffix : { ...result, text: result.text + suffix };
+  }
+  return toolResultMessage(run.native, { id: call.id, name: call.name }, run.labels.get(call.id) ?? call.name, result, vision);
+}
 
 /**
  * Where the to-do list stands, said after a change while steps are open, naming the step in progress, which a change
@@ -2262,6 +2272,8 @@ export async function agentResponse(request: Request, dismissedTodos?: string[],
           run.web = checkpoint.web;
         pending = resumed.calls;
         const answer = response;
+        run.decisions.set(pending[0].id, { approved: answer.approved, always: answer.always, reason: answer.reason,
+          toolCallId: answer.toolCallId, plan: resumed.plan, shell: resumed.shell, checkpoint: resumed });
         const onlineApproval = ["web_access", "fetch_access", "browser_access", "browser_sensitive"].includes(resumed.kind);
         if (onlineApproval && !abilities.web) {
           const text = "Not run: Internet Access is off for this chat.";
@@ -2270,9 +2282,6 @@ export async function agentResponse(request: Request, dismissedTodos?: string[],
           writer.write({ type: "tool-output-error", toolCallId: answer.toolCallId, errorText: text, dynamic: true });
         } else {
           if (resumed.kind === "web_access") run.web = answer.approved;
-          else
-            run.decisions.set(pending[0].id, { approved: answer.approved, always: answer.always, reason: answer.reason,
-              toolCallId: answer.toolCallId, plan: resumed.plan, shell: resumed.shell, checkpoint: resumed });
           if (resumed.kind === "user_question")
             writer.write({ type: "tool-output-available", toolCallId: answer.toolCallId, output: answer.approved ? { answer: answer.reason ?? "" } : { skipped: true }, dynamic: true });
           else if (!answer.approved) writer.write({ type: "tool-output-denied", toolCallId: answer.toolCallId });

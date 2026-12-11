@@ -58,6 +58,7 @@ export interface HistoryAPI {
   sessions(): Promise<HistorySession[]>;
   /** One chat's messages, read when the chat is opened. */
   messages(sessionId: string): Promise<AppUIMessage[]>;
+  forkSession(id: string, replyId: string): Promise<HistorySession>;
   saveSession(session: SessionInput): Promise<void>;
   deleteSession(id: string, browserIds: string[]): Promise<void>;
   prepareChatExport(): Promise<string | undefined>;

@@ -7,6 +7,20 @@ type Part = AppUIMessage["parts"][number];
 type ApprovalPart = Extract<Part, { type: "dynamic-tool" }> & { toolName: ApprovalKind };
 export const isApprovalPart = (part: Part): part is ApprovalPart => part.type === "dynamic-tool" && APPROVAL_KINDS.includes(part.toolName as ApprovalKind);
 
+export const QUESTION_ANSWER_LENGTH = 2000;
+const DENIED = "User denied";
+const DENIAL_NOTE_PREFIX = `${DENIED}: `;
+
+export function denialReason(note?: string) {
+  const text = note?.trim().slice(0, QUESTION_ANSWER_LENGTH);
+  return text ? `${DENIAL_NOTE_PREFIX}${text}` : DENIED;
+}
+
+export function denialNote(reason?: string) {
+  if (!reason?.startsWith(DENIAL_NOTE_PREFIX)) return;
+  return reason.slice(DENIAL_NOTE_PREFIX.length).trim().slice(0, QUESTION_ANSWER_LENGTH) || undefined;
+}
+
 export function approvalResponse(messages: readonly AppUIMessage[]) {
   const last = messages.at(-1);
   if (last?.role !== "assistant") return;

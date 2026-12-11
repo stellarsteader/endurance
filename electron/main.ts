@@ -681,7 +681,7 @@ else {
       if (request) { worker?.postMessage({ type: "cancel", id: request }); recordCancel(request); clients.delete(request); closeApprovalPort(request); endBrowserRun(request); }
       worker?.postMessage({ type: "stop-approval", id });
       await clearChatShells(id);
-    });
+    }, (id) => chatClients.has(id));
     registerAttachmentsIPC(trusted);
     registerFileUndoIPC(trusted, engine);
     registerHfTokenIPC(trusted);

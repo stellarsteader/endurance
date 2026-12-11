@@ -85,6 +85,7 @@ export interface ChatCompactionPlan extends ResolvedCompactionStart {
 }
 
 export interface ChatMeta {
+  copied?: boolean;
   contextCount?: ContextCount;
   /** Planned with the effective window and model settings for this turn. */
   compaction?: ChatCompactionPlan;
@@ -294,6 +295,7 @@ export interface LoopData {
 export type AppUIMessage = UIMessage<ChatMeta, DataTypes>;
 
 export interface EditFileOutput {
+  historyOnly?: boolean;
   time?: number;
   path: string;
   additions: number;
@@ -314,7 +316,10 @@ export interface EditFileOutput {
 }
 
 export interface ShellOutput {
+  history?: { status: "exited" | "stopped" | "closed" | "unknown"; exitCode?: number | null; stdout: string };
   sessionId?: string;
+  grantFolder?: string;
+  grantProjectId?: string;
   command: string;
   stdout: string;
   /** Null when the command was stopped; undefined while it runs. */

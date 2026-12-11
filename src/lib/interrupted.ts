@@ -64,6 +64,11 @@ export function interruptionOf(message: AppUIMessage, live: boolean): Interrupti
   return { cause: marked ?? "closed", unknown: unknownSteps(message) };
 }
 
+export function canForkReply(message: AppUIMessage) {
+  return message.role === "assistant" && !interruptionOf(message, false) &&
+    !message.parts.some((part) => isApprovalPart(part) && (part.state === "approval-requested" || part.state === "approval-responded"));
+}
+
 /** The note the next request carries, so the model checks before repeating what may already have happened. */
 export function interruptionNote(interruption: Interruption) {
   if (interruption.unknown.length === 0) return "The previous reply was interrupted before it finished. Continue from where it stopped without repeating what is already written.";

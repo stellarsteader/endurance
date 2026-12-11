@@ -8,7 +8,7 @@ import { changeChildren, childView, emptyChildren, type ChildOperation, type Chi
  * What a person wrote is stored encrypted (./vault): chat titles, messages, project names, instructions,
  * folders and Always allow rules, and kept request contents. IDs, times, token counts and request outcomes stay readable for ordering.
  */
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { createWriteStream, existsSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import type { Transform } from "node:stream";
@@ -23,6 +23,9 @@ import { MAX_INSTRUCTIONS, type StoredProject } from "../lib/workspace-api";
 import { isApproval, isEffort, type AppUIMessage, type ChatChoice } from "../lib/types";
 import { bindLegacyRules, cleanRules } from "../lib/permissions";
 import { firstAccessibleRoot, sanitizePolicy } from "../lib/workspace-policy";
+import { copyForkMessages } from "./fork";
+import { canForkReply } from "../lib/interrupted";
+import { hasPendingApproval } from "../lib/derive";
 import type { AttachmentFolder } from "./attachment-folder";
 import type { Vault } from "./vault";
 
@@ -498,9 +501,37 @@ export class HistoryStore {
    */
   saveSession(input: SessionInput) {
     if (!validId(input.id)) throw new Error("Invalid chat ID");
-    if (input.messages === undefined) return this.saveChat(input);
-    if (!Array.isArray(input.messages)) throw new Error("Invalid messages");
-    const originalMessages = input.messages;
+    const messages = input.messages;
+    if (messages === undefined) return this.saveChat(input);
+    if (!Array.isArray(messages)) throw new Error("Invalid messages");
+    const written = this.transaction(() => this.writeSession(input, messages));
+    this.written.set(input.id, written);
+  }
+
+  // OpenCode Session.fork (MIT) snapshots a new session at a validated message boundary.
+  forkSession(sourceId: string, replyId: string) {
+    if (!validId(sourceId) || !validId(replyId)) throw new Error("Invalid chat or reply ID.");
+    const { session, written } = this.transaction(() => {
+      const source = this.session(sourceId);
+      if (!source) throw new Error("This chat is no longer saved.");
+      const messages = this.readMessages(sourceId);
+      const boundary = messages.findIndex((message) => message.id === replyId);
+      if (this.pendingApproval(sourceId) || hasPendingApproval(messages))
+        throw new Error("Wait for this chat to finish before forking.");
+      if (boundary < 0 || !canForkReply(messages[boundary])) throw new Error("Choose a completed reply.");
+      const copied = copyForkMessages(messages.slice(0, boundary + 1), this.shellRecords(sourceId));
+      const model = source.choice?.model ?? messages.findLast((message) => message.role === "assistant" && message.metadata?.model)?.metadata?.model;
+      const now = Date.now();
+      const input: SessionInput = { id: randomUUID(), title: source.title, projectId: source.projectId, pinned: false,
+        createdAt: now, updatedAt: now, choice: { ...source.choice, ...(model ? { model } : {}) } };
+      const written = this.writeSession(input, copied);
+      return { session: { ...this.session(input.id)!, messageCount: copied.length }, written };
+    });
+    this.written.set(session.id, written);
+    return session;
+  }
+
+  private writeSession(input: SessionInput, originalMessages: AppUIMessage[]) {
     const messages = (originalMessages as unknown as StoredMessage[]).filter((message) => validId(message?.id) && typeof message.role === "string");
     const choice = cleanChoice(input.choice);
     const totals = { input: 0, output: 0, reasoning: 0, cached: 0 };
@@ -513,53 +544,51 @@ export class HistoryStore {
     }
     const known = this.written.get(input.id);
     const written = new Map<string, { hash: string; position: number }>();
-    this.transaction(() => {
-      this.db
-        .prepare(
-          `INSERT INTO session (id, project_id, title, pinned, time_created, time_updated, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, choice)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT (id) DO UPDATE SET project_id = excluded.project_id, title = excluded.title, pinned = excluded.pinned,
-             time_updated = excluded.time_updated, tokens_input = excluded.tokens_input, tokens_output = excluded.tokens_output,
-             tokens_reasoning = excluded.tokens_reasoning, tokens_cache_read = excluded.tokens_cache_read, choice = excluded.choice`
-        )
-        .run(
-          input.id,
-          typeof input.projectId === "string" ? input.projectId.slice(0, 100) : null,
-          this.seal(String(input.title ?? "Untitled").slice(0, 500), at.title(input.id)),
-          input.pinned ? 1 : 0,
-          number(input.createdAt) || Date.now(),
-          number(input.updatedAt) || Date.now(),
-          totals.input,
-          totals.output,
-          totals.reasoning,
-          totals.cached,
-          choice ? JSON.stringify(choice) : null
-        );
-      const upsert = this.db.prepare(
-        `INSERT INTO message (id, session_id, position, role, data) VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT (session_id, id) DO UPDATE SET position = excluded.position, role = excluded.role, data = excluded.data`
+    this.db
+      .prepare(
+        `INSERT INTO session (id, project_id, title, pinned, time_created, time_updated, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, choice)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (id) DO UPDATE SET project_id = excluded.project_id, title = excluded.title, pinned = excluded.pinned,
+           time_updated = excluded.time_updated, tokens_input = excluded.tokens_input, tokens_output = excluded.tokens_output,
+           tokens_reasoning = excluded.tokens_reasoning, tokens_cache_read = excluded.tokens_cache_read, choice = excluded.choice`
+      )
+      .run(
+        input.id,
+        typeof input.projectId === "string" ? input.projectId.slice(0, 100) : null,
+        this.seal(String(input.title ?? "Untitled").slice(0, 500), at.title(input.id)),
+        input.pinned ? 1 : 0,
+        number(input.createdAt) || Date.now(),
+        number(input.updatedAt) || Date.now(),
+        totals.input,
+        totals.output,
+        totals.reasoning,
+        totals.cached,
+        choice ? JSON.stringify(choice) : null
       );
-      const move = this.db.prepare("UPDATE message SET position = ? WHERE session_id = ? AND id = ?");
-      messages.forEach((message, position) => {
-        const json = renameAttachments(JSON.stringify(message), this.renamed);
-        const hash = digest(json);
-        const before = known?.get(message.id);
-        if (before?.hash !== hash) upsert.run(message.id, input.id, position, message.role, this.seal(json, at.message(input.id, message.id)));
-        else if (before.position !== position) move.run(position, input.id, message.id);
-        written.set(message.id, { hash, position });
-      });
-      const receipts = originalMessages.flatMap((message) => (message.parts ?? []).flatMap((part) =>
-        part.type === "data-child-results" ? part.data.map(({ attempt }) => ({ reply: message.id, attempt })) : []));
-      if (receipts.length) {
-        const children = this.childState(input.id);
-        changeChildren(children, { op: "ack", receipts });
-        if (children.children.length) this.saveChildren(input.id, children);
-      }
-      const existing = this.db.prepare("SELECT id FROM message WHERE session_id = ?").all(input.id) as { id: string }[];
-      const remove = this.db.prepare("DELETE FROM message WHERE session_id = ? AND id = ?");
-      for (const row of existing) if (!written.has(row.id)) remove.run(input.id, row.id);
+    const upsert = this.db.prepare(
+      `INSERT INTO message (id, session_id, position, role, data) VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT (session_id, id) DO UPDATE SET position = excluded.position, role = excluded.role, data = excluded.data`
+    );
+    const move = this.db.prepare("UPDATE message SET position = ? WHERE session_id = ? AND id = ?");
+    messages.forEach((message, position) => {
+      const json = renameAttachments(JSON.stringify(message), this.renamed);
+      const hash = digest(json);
+      const before = known?.get(message.id);
+      if (before?.hash !== hash) upsert.run(message.id, input.id, position, message.role, this.seal(json, at.message(input.id, message.id)));
+      else if (before.position !== position) move.run(position, input.id, message.id);
+      written.set(message.id, { hash, position });
     });
-    this.written.set(input.id, written);
+    const receipts = originalMessages.flatMap((message) => (message.parts ?? []).flatMap((part) =>
+      part.type === "data-child-results" ? part.data.map(({ attempt }) => ({ reply: message.id, attempt })) : []));
+    if (receipts.length) {
+      const children = this.childState(input.id);
+      changeChildren(children, { op: "ack", receipts });
+      if (children.children.length) this.saveChildren(input.id, children);
+    }
+    const existing = this.db.prepare("SELECT id FROM message WHERE session_id = ?").all(input.id) as { id: string }[];
+    const remove = this.db.prepare("DELETE FROM message WHERE session_id = ? AND id = ?");
+    for (const row of existing) if (!written.has(row.id)) remove.run(input.id, row.id);
+    return written;
   }
 
   /** A chat's title, project, pin and model, leaving its messages and token totals as they are. */

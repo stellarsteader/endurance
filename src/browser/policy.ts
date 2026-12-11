@@ -14,7 +14,7 @@ export interface BrowserGrants {
 export function sitesIn(messages: AppUIMessage[], local = false) {
   const sites = new Set<string>();
   for (const message of messages)
-    if (message?.role === "assistant" && Array.isArray(message.parts))
+    if (message?.role === "assistant" && !message.metadata?.copied && Array.isArray(message.parts))
       for (const part of message.parts)
         if (part?.type === "dynamic-tool" && (part.toolName === "fetch_access" || part.toolName === "browser_access") && part.state !== "output-error" && "approval" in part && part.approval?.approved && part.approval.reason !== "once") {
           const input = part.input as { host?: unknown; local?: boolean } | undefined;

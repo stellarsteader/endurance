@@ -18,7 +18,7 @@ import { Sources, SourcesContent, SourcesTrigger } from "@/components/ai-element
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { APPROVAL_EXPIRED, CANNOT_RESUME, pendingApprovalOf } from "@/lib/approval-checkpoint";
+import { APPROVAL_EXPIRED, CANNOT_RESUME, QUESTION_ANSWER_LENGTH, denialNote, denialReason, pendingApprovalOf } from "@/lib/approval-checkpoint";
 import { commandKeys, commandKeysApply } from "@/lib/command-key";
 import { isToolPart, legacySubagent, toolNameOf, type ToolPartLike } from "@/lib/derive";
 import { todoListId } from "@/lib/todos";
@@ -560,6 +560,7 @@ function TraceRow({
   icon,
   label,
   detail,
+  note,
   open,
   onToggle,
   children,
@@ -567,6 +568,7 @@ function TraceRow({
   icon: ReactNode;
   label: ReactNode;
   detail?: ReactNode;
+  note?: string;
   open?: boolean;
   onToggle?: () => void;
   children?: ReactNode;
@@ -592,6 +594,7 @@ function TraceRow({
       ) : (
         <div className="flex h-7 items-center gap-2 px-1">{body}</div>
       )}
+      {note && <p className="truncate pb-1 pl-[27px] text-[12px] text-muted-foreground" title={note}>{note}</p>}
       {open && children ? <div className="pb-2 pl-[27px]">{children}</div> : null}
     </div>
   );
@@ -606,9 +609,9 @@ function DiffStat({ additions, deletions }: { additions: number; deletions: numb
   );
 }
 
-function QuietPre({ children }: { children: string }) {
+function QuietPre({ children, wrap }: { children: string; wrap?: boolean }) {
   return (
-    <pre className="max-h-64 overflow-auto rounded-[6px] bg-muted/40 p-3 font-mono text-[12px] leading-[1.35]">
+    <pre className={cn("max-h-64 overflow-auto rounded-[6px] bg-muted/40 p-3 font-mono text-[12px] leading-[1.35]", wrap && "whitespace-pre-wrap break-all select-text")}>
       {children}
     </pre>
   );
@@ -948,6 +951,38 @@ function shellDetail(ran: ShellOutput | undefined, asking: boolean, unknown: boo
   return ran.exitCode ? `Exit ${ran.exitCode}` : undefined;
 }
 
+const APPROVAL_ACTION = "h-7 rounded-[6px] text-[12px]";
+
+function ApprovalActions({ deny, children }: { deny: (note?: string) => void; children: ReactNode }) {
+  const [editing, setEditing] = useState(false);
+  const [note, setNote] = useState("");
+  // The plan card's Revise flow keeps writing a note separate from confirming the decision.
+  return editing ? (
+    <form className="flex flex-col gap-2" onSubmit={(event) => { event.preventDefault(); if (note.trim()) deny(note); }}>
+      <Textarea
+        aria-label="Denial note"
+        autoFocus
+        className="min-h-0 text-[13px]"
+        maxLength={QUESTION_ANSWER_LENGTH}
+        onChange={(event) => setNote(event.target.value)}
+        placeholder="Tell the agent what to do instead."
+        rows={1}
+        value={note}
+      />
+      <div className="flex justify-end gap-2">
+        <Button className={APPROVAL_ACTION} onClick={() => { setNote(""); setEditing(false); }} size="sm" type="button" variant="ghost">Back</Button>
+        <Button className={APPROVAL_ACTION} disabled={!note.trim()} size="sm" type="submit">Deny</Button>
+      </div>
+    </form>
+  ) : (
+    <div className="flex flex-wrap gap-2">
+      <Button className={APPROVAL_ACTION} onClick={() => deny()} size="sm" type="button" variant="outline">Deny</Button>
+      <Button className={APPROVAL_ACTION} onClick={() => setEditing(true)} size="sm" type="button" variant="ghost">Deny with a note</Button>
+      {children}
+    </div>
+  );
+}
+
 /**
  * `live`: the reply can still change. A settled reply's step without a result shows "Outcome unknown", and an approval
  * nobody can answer any more shows as expired (`expired`).
@@ -975,6 +1010,8 @@ function ToolBlock({ part, live, expired }: { part: ToolPartLike; live: boolean;
 
   const title = ("title" in part && (part.title as string | undefined)) || TOOL_TITLES[name] || name;
   const denied = part.state === "output-denied" || (part.state === "approval-responded" && approval?.approved === false);
+  const note = approval?.approved === false ? denialNote(approval.reason) : undefined;
+  const deniedLine = note ? `Denied: ${note}` : undefined;
   const session = name === "run_shell" ? shells.find(({ callId }) => callId === part.toolCallId) : undefined;
   const unknown = !live && !session && outcomeUnknown(part);
   const running = live && (part.state === "input-streaming" || part.state === "input-available" || (name === "run_shell" && part.state === "output-available" && Boolean((part.output as ShellOutput | undefined)?.running)));
@@ -989,13 +1026,14 @@ function ToolBlock({ part, live, expired }: { part: ToolPartLike; live: boolean;
   const keys = name === "run_shell" && commandKeysApply(platform) ? commandKeys((part.input as { command?: string } | undefined)?.command ?? "") : [];
   // Always allow holds for the chat's project, or for the chat alone when it has none, such as a side chat.
   const scope = thread.projectId ? "project" : "chat";
-  const respond = (approved: boolean, always = false, once = false) => {
+  const respond = (approved: boolean, always = false, once = false, note?: string) => {
     if (!approval) return;
     // "always" lets the local agent skip asking again: in every chat of the project, or in this chat when it has none
     // (lib/permissions, recorded when the answer is sent).
-    chat.addToolApprovalResponse({ id: approval.id, approved, reason: approved ? (always ? "always" : once ? "once" : undefined) : "User denied" });
+    chat.addToolApprovalResponse({ id: approval.id, approved, reason: approved ? (always ? "always" : once ? "once" : undefined) : denialReason(note) });
     if (always) toast.success(`${web ? "Web access" : keys.length === 1 ? keys[0] : "Commands"} allowed in this ${web || !thread.projectId ? scope : "folder"}`);
   };
+  const deny = (note?: string) => respond(false, false, false, note);
 
   if (name === "run_tests" && part.state === "output-available") {
     const data = part.output as TestRunOutput;
@@ -1024,17 +1062,19 @@ function ToolBlock({ part, live, expired }: { part: ToolPartLike; live: boolean;
         detail={part.errorText || (asking ? "Needs approval" : denied ? "Denied" : shellStepOutput?.status)}
         icon={<TerminalSquareIcon />}
         label={input !== undefined ? asking ? "Send input" : denied || part.errorText ? "Input" : "Sent input" : shellStep.stop ? "Stopped command" : "Read output"}
+        note={deniedLine}
         onToggle={() => setOpen((value) => !value)}
         open={open}
       >
-        {shellStep.command && <QuietPre>{shellStep.command}</QuietPre>}
+        {shellStep.command && <QuietPre wrap={asking}>{shellStep.command}</QuietPre>}
         {shellStep.prompt && <QuietPre>{shellStep.prompt}</QuietPre>}
         {input !== undefined && <QuietPre>{JSON.stringify(input)}</QuietPre>}
         {shellStepOutput?.stdout && <QuietPre>{shellStepOutput.stdout}</QuietPre>}
         {asking && (
-          <div className="flex gap-2 py-1">
-            <Button className="h-7 rounded-[6px] text-[12px]" onClick={() => respond(false)} size="sm" variant="outline">Deny</Button>
-            <Button className="h-7 rounded-[6px] text-[12px]" onClick={() => respond(true)} size="sm">Send</Button>
+          <div className="py-1">
+            <ApprovalActions deny={deny}>
+              <Button className={APPROVAL_ACTION} onClick={() => respond(true)} size="sm">Send</Button>
+            </ApprovalActions>
           </div>
         )}
       </TraceRow>
@@ -1049,7 +1089,8 @@ function ToolBlock({ part, live, expired }: { part: ToolPartLike; live: boolean;
   const ran = session ?? (name === "run_shell" && part.state === "output-available" ? (part.output as ShellOutput) : undefined);
   const readText = name === "read_file" ? textOf(part.output, "content") : null;
   const searchFiles = name === "grep" ? filesOf(part.output) : null;
-  const stdout = ran?.stdout;
+  const history = ran && "history" in ran ? ran.history : undefined;
+  const stdout = history?.stdout ?? ran?.stdout;
   const expandable = Boolean(asking || readText || searchFiles || stdout || part.errorText);
 
   let icon = <TerminalSquareIcon />;
@@ -1079,7 +1120,11 @@ function ToolBlock({ part, live, expired }: { part: ToolPartLike; live: boolean;
     : denied
     ? "Denied"
     : shell
-      ? session?.status === "closed" ? "Ended when the app closed" : ran?.running && (session?.id || ran.sessionId) ? "Still running"
+      ? history?.status === "unknown" ? "Outcome unknown"
+        : history?.status === "closed" ? "Ended when the app closed"
+        : history?.status === "stopped" ? "Stopped"
+        : history?.status === "exited" ? `Exit ${history.exitCode}`
+        : session?.status === "closed" ? "Ended when the app closed" : ran?.running && (session?.id || ran.sessionId) ? "Still running"
         : session?.id && session.status === "exited" ? `Exit ${session.exitCode}` : shellDetail(ran, asking, unknown, lapsed)
       : (web || site) && part.state === "output-available"
         ? "Allowed"
@@ -1098,11 +1143,13 @@ function ToolBlock({ part, live, expired }: { part: ToolPartLike; live: boolean;
       detail={detail}
       icon={icon}
       label={label}
+      note={deniedLine}
       onToggle={expandable ? () => setOpen((value) => !value) : undefined}
       open={open}
     >
       {asking && (
         <div className="flex flex-col gap-2 py-1">
+          {command && <QuietPre wrap>{command}</QuietPre>}
           <p className="text-[13px] leading-[1.4]">
             {sensitive ? (
               "This action needs your approval each time."
@@ -1136,18 +1183,13 @@ function ToolBlock({ part, live, expired }: { part: ToolPartLike; live: boolean;
               </span>
             </p>
           )}
-          {/* A command that goes online can send what it has read anywhere, so it says so plainly and is asked about each time. */}
           {shell?.network && (
             <p className="flex items-start gap-1.5 text-[13px] leading-[1.4] text-amber-700 dark:text-amber-400">
               <GlobeIcon className="mt-[2px] size-3.5 shrink-0" />
-              This command asks for internet access. It can send data from your project to any address, so it is asked
-              about every time.
+              This command asks for internet access. It can send project data to any address.
             </p>
           )}
-          <div className="flex flex-wrap gap-2">
-            <Button className="h-7 rounded-[6px] text-[12px]" onClick={() => respond(false)} size="sm" variant="outline">
-              Deny
-            </Button>
+          <ApprovalActions deny={deny}>
             {(web || canRemember) && (
               <Button className="h-7 max-w-full min-w-0 rounded-[6px] text-[12px]" onClick={() => respond(true, true)} size="sm" variant="outline">
                 {web ? `Always allow in this ${scope}` : <AllowKeys keys={keys} scope={thread.projectId ? "folder" : "chat"} />}
@@ -1157,7 +1199,7 @@ function ToolBlock({ part, live, expired }: { part: ToolPartLike; live: boolean;
             <Button className="h-7 rounded-[6px] text-[12px]" onClick={() => respond(true)} size="sm">
               {site ? `Allow ${site.host ?? "site"}` : web || sensitive ? "Allow once" : "Run once"}
             </Button>
-          </div>
+          </ApprovalActions>
           {canRemember && thread.projectId && <p className="text-[12px] text-muted-foreground">Always allow applies to {keys.join(", ")} in {shell?.folderName}.</p>}
         </div>
       )}
@@ -1276,7 +1318,7 @@ export function MessageParts({ message, streaming }: { message: AppUIMessage; st
       if (data?.type === "data-todos") return drawTodos(data);
       if (data?.type === "data-compaction") return <CompactionRow data={data.data} />;
       if (data?.type === "data-subagent") return <SubagentTrace agents={[childFor(data.data)]} />;
-      if (data?.type === "data-child-results") return <ChildResults reports={data.data} />;
+      if (data?.type === "data-child-results") return <ChildResults archived={message.metadata?.copied} reports={data.data} />;
       const part = toolParts.get(id);
       return part ? <ToolBlock expired={expired} live={streaming} part={part} /> : undefined;
     },
@@ -1350,7 +1392,7 @@ export function MessageParts({ message, streaming }: { message: AppUIMessage; st
           case "data-subagent":
             return placedData(part) ? null : <SubagentTrace agents={[childFor(part.data)]} key={key} />;
           case "data-child-results":
-            return placedData(part) ? null : <ChildResults key={key} reports={part.data} />;
+            return placedData(part) ? null : <ChildResults archived={message.metadata?.copied} key={key} reports={part.data} />;
           case "data-todos":
             return !placedData(part) && i === parts.findLastIndex((other) => other.type === "data-todos" && other.id === part.id)
               ? drawTodos(part, key) : null;

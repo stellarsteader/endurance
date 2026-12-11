@@ -223,6 +223,7 @@ interface StoreActions {
   setSidebarView: (patch: Partial<SidebarView>) => void;
   markAllRead: () => void;
   selectThread: (id: string) => void;
+  forkThread: (id: string, replyId: string) => Promise<void>;
   loadThread: (id: string) => void;
   updateThread: (id: string, patch: Partial<Thread> | ((thread: Thread) => Partial<Thread> | undefined)) => void;
   deleteThread: (id: string) => void;
@@ -754,6 +755,25 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     }));
   }, []);
 
+  const forking = useRef(new Set<string>());
+  const forkThread = useCallback<StoreActions["forkThread"]>(async (id, replyId) => {
+    const history = window.enduranceHistory;
+    const source = threadsRef.current.find((thread) => thread.id === id);
+    if (!history || !source || source.temporary || forking.current.has(id)) return;
+    forking.current.add(id);
+    try {
+      await flushHistory();
+      const fork = fromSession(await history.forkSession(id, replyId));
+      flushSync(() => {
+        persisted.current.set(fork.id, fork);
+        setState((s) => ({ ...s, activeId: fork.id, librarySection: null,
+          threads: [fork, ...s.threads.filter((thread) => thread.pinned || !isEmptyThread(thread, s.statuses[thread.id]))] }));
+      });
+    } finally {
+      forking.current.delete(id);
+    }
+  }, [flushHistory]);
+
   const updateThread = useCallback<StoreActions["updateThread"]>((id, patch) => {
     setState((s) => {
       const index = s.threads.findIndex((thread) => thread.id === id);
@@ -910,6 +930,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       setSidebarView,
       markAllRead,
       selectThread,
+      forkThread,
       loadThread,
       updateThread,
       deleteThread,
@@ -947,6 +968,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       setSidebarView,
       markAllRead,
       selectThread,
+      forkThread,
       loadThread,
       updateThread,
       deleteThread,
