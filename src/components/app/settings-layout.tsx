@@ -80,12 +80,12 @@ export function SettingsRow({
   controlClassName?: string;
 }) {
   return (
-    <div className={cn("settings-row flex items-center gap-6", hint && "settings-row-with-description")}>
-      <div className="min-w-0 flex-1 space-y-1">
+    <div className={cn("settings-row flex flex-wrap items-center gap-x-6 gap-y-2", hint && "settings-row-with-description")}>
+      <div className="min-w-0 flex-[1_1_13rem] space-y-1 [overflow-wrap:anywhere]">
         <div className="text-(length:--settings-text-row) leading-[1.4]">{label}</div>
         {hint && <div className="text-(length:--settings-text-row) leading-[1.35] text-muted-foreground">{hint}</div>}
       </div>
-      {children && <div className={cn("flex shrink-0 flex-col items-end gap-1", controlClassName)}>{children}</div>}
+      {children && <div className={cn("ml-auto flex max-w-full flex-col items-end gap-1", controlClassName)}>{children}</div>}
     </div>
   );
 }

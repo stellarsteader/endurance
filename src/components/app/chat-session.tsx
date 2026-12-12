@@ -45,8 +45,10 @@ import { toast } from "sonner";
 import { ReplyLinkScope } from "./reply-links";
 import { Composer } from "./composer";
 import { SessionContext, type QueuedMessage, type SessionValue } from "./session-context";
-import { ChatTitleBar, WindowControls, WorkspaceToggle } from "./title-bar";
+import { ChatTitleBar, TRAFFIC_LIGHTS_WIDTH, WindowControls, WorkspaceToggle } from "./title-bar";
 import { ThreadView } from "./thread";
+import { CHAT_MIN_WIDTH, WORKSPACE_MIN_WIDTH, WORKSPACE_HANDLE_WIDTH } from "@/lib/panel-layout";
+import { PanelDrawer, usePanels } from "./panel-layout";
 import { WorkspacePanel, WorkspaceTabList } from "./workspace-panel";
 
 const CLOSE_CHAT_VIEW = "endurance:close-active-chat-view";
@@ -825,13 +827,14 @@ function HeaderButton({
 }
 
 export function ChatSession({ thread, active }: { thread: Thread; active: boolean }) {
-  const { workspaceOpen, setWorkspaceOpen, sidebarOpen } = useStore();
+  const { workspaceDocked, sidebarDocked, drawer, changePanel, expanded, setExpanded } = usePanels();
+  const workspaceOpen = workspaceDocked || (active && drawer === "workspace");
+  const [workspaceWidth, setWorkspaceWidth] = useState(WORKSPACE_MIN_WIDTH);
   const [workspaceTab, setWorkspaceTab] = useState<WorkspaceTab>("agents");
   const [focus, setFocus] = useState<string | undefined>();
   const [agentId, setAgentId] = useState<string | undefined>();
   const [sideChats, setSideChats] = useState<SideChatInfo[]>([]);
   const [rightView, setRightView] = useState<string>("workspace");
-  const [expanded, setExpanded] = useState(false);
   const [browserChatId, setBrowserChatId] = useState(thread.id);
   const [sideChatHost, setSideChatHost] = useState<HTMLDivElement | null>(null);
   const sideBrowserIds = useRef(new Set<string>());
@@ -846,13 +849,13 @@ export function ChatSession({ thread, active }: { thread: Thread; active: boolea
       setWorkspaceTab(tab);
       setFocus(target);
       setRightView("workspace");
-      setWorkspaceOpen(true);
+      changePanel("workspace", true);
       if (tab === "browser" && target) setBrowserChatId(target);
       else if (target) {
         setTimeout(() => document.getElementById(`agent-${target}`)?.scrollIntoView({ behavior: "smooth", block: "nearest" }), 60);
       }
     },
-    [setWorkspaceOpen]
+    [changePanel]
   );
 
   useEffect(() => {
@@ -870,17 +873,17 @@ export function ChatSession({ thread, active }: { thread: Thread; active: boolea
     if (!id) return;
     setWorkspaceTab("agents");
     setRightView("workspace");
-    setWorkspaceOpen(true);
+    changePanel("workspace", true);
     setExpanded(false);
-  }, [setWorkspaceOpen]);
+  }, [changePanel, setExpanded]);
 
   const openSideChat = useCallback(() => {
     const id = `side-${nanoid(8)}`;
     sideBrowserIds.current.add(id);
     setSideChats((list) => [...list, { id, title: list.length ? `Side chat ${list.length + 1}` : "Side chat" }]);
     setRightView(id);
-    setWorkspaceOpen(true);
-  }, [setWorkspaceOpen]);
+    changePanel("workspace", true);
+  }, [changePanel]);
 
   const closeSideChat = useCallback((id: string) => {
     window.enduranceBrowser?.closeChat(id);
@@ -890,33 +893,97 @@ export function ChatSession({ thread, active }: { thread: Thread; active: boolea
     setSideChats(remaining);
     if (rightView === id) setRightView(remaining.at(-1)?.id ?? "workspace");
     if (remaining.length === 0) setExpanded(false);
-  }, [browserChatId, rightView, sideChats, thread.id]);
+  }, [browserChatId, rightView, sideChats, thread.id, setExpanded]);
 
   useEffect(() => {
     if (!active || !workspaceOpen) return;
     const close = () => {
-      if (rightView === "workspace") setWorkspaceOpen(false);
+      if (rightView === "workspace") changePanel("workspace", false);
       else closeSideChat(rightView);
     };
     window.addEventListener(CLOSE_CHAT_VIEW, close);
     return () => window.removeEventListener(CLOSE_CHAT_VIEW, close);
-  }, [active, closeSideChat, rightView, setWorkspaceOpen, workspaceOpen]);
+  }, [active, closeSideChat, rightView, changePanel, workspaceOpen]);
 
   const core = useSessionCore({ thread, active, workspaceTab, openWorkspace, focus, agentId, openAgent, openSideChat });
   const shared = { workspaceTab, openWorkspace, focus, agentId, openAgent, openSideChat };
   const reducedMotion = useReducedMotion();
   const blank = core.value.chat.messages.length === 0 && !core.value.chat.error;
-  const showRight = workspaceOpen;
-  const showChat = !(showRight && expanded);
+  const showChat = !(workspaceDocked && expanded && active);
+
+  const workspace = (
+    <Tabs
+      className="@container/ws flex h-full min-h-0 flex-col gap-0"
+      onValueChange={(value) => {
+        if (value === "off") return;
+        openWorkspace(value as WorkspaceTab);
+      }}
+      value={rightView === "workspace" ? workspaceTab : "off"}
+    >
+      {/* The right inset matches the chat title bar's, so the workspace toggle stays put as the panel opens and closes. */}
+      <header
+        style={drawer === "workspace" && window.endurance?.platform === "darwin" ? {
+          paddingLeft: `max(0.375rem, calc(100% - 100vw + ${TRAFFIC_LIGHTS_WIDTH}px + 1.5rem))`,
+        } : undefined}
+        className={cn(
+          "flex h-10 shrink-0 items-center gap-1",
+          !showChat && !sidebarDocked ? "px-3" : "pr-3 pl-1.5"
+        )}
+      >
+        {!showChat && !sidebarDocked && <WindowControls />}
+        <FadingTabRow>
+          <div className="flex w-max items-center gap-1">
+            <PanelTab
+              active={rightView === "workspace"}
+              icon={<PanelRightIcon className="size-3.5" />}
+              label="Workspace"
+              onSelect={() => setRightView("workspace")}
+            />
+            {sideChats.map((c) => (
+              <PanelTab
+                active={rightView === c.id}
+                icon={<MessageCirclePlusIcon className="size-3.5" />}
+                key={c.id}
+                label={c.title}
+                onClose={() => closeSideChat(c.id)}
+                onSelect={() => setRightView(c.id)}
+              />
+            ))}
+          </div>
+        </FadingTabRow>
+        <HeaderButton label="New side chat" onClick={openSideChat}>
+          <PlusIcon />
+        </HeaderButton>
+        <div className="mx-0.5 h-4 w-px bg-border" />
+        <HeaderButton label={expanded ? "Restore" : "Expand"} onClick={() => setExpanded(!expanded)} pressed={expanded}>
+          {expanded ? <Minimize2Icon /> : <Maximize2Icon />}
+        </HeaderButton>
+        <WorkspaceToggle />
+      </header>
+      <div className={cn("min-h-0 flex-1 pr-2 pb-2", !showChat && "pl-2")}>
+        <div className="flex h-full flex-col overflow-hidden rounded-xl border bg-card">
+          {rightView === "workspace" && (
+            <div className="flex h-8 shrink-0 items-center border-b px-2">
+              <WorkspaceTabList />
+            </div>
+          )}
+          <div className={cn("min-h-0 flex-1", rightView !== "workspace" && "hidden")}>
+            <WorkspacePanel browserChatId={browserChatId} />
+          </div>
+          <div className={cn("min-h-0 flex-1", rightView === "workspace" && "hidden")} ref={setSideChatHost} />
+        </div>
+      </div>
+    </Tabs>
+  );
 
   return (
     <SessionProviders {...core}>
       <div className={cn("h-full min-h-0 w-full", !active && "hidden")}>
         <ResizablePanelGroup className="h-full gap-0" orientation="horizontal">
           {showChat && (
-            <ResizablePanel defaultSize="60%" id="chat" minSize="420px">
+            <ResizablePanel defaultSize="60%" id="chat" minSize={CHAT_MIN_WIDTH}>
               <div className="flex h-full flex-col overflow-hidden" data-drop-zone="main">
-                <ChatTitleBar end={showRight ? undefined : <WorkspaceToggle />} showWindowControls={!sidebarOpen} thread={thread} />
+                <ChatTitleBar end={workspaceDocked ? undefined : <WorkspaceToggle />} showWindowControls={!sidebarDocked} thread={thread} />
                 {blank ? (
                   <div className="flex min-h-0 flex-1 items-end justify-center px-6 pb-6">
                     <h1 className="text-center font-medium text-[24px] leading-[1.3]">What are we working on?</h1>
@@ -930,77 +997,20 @@ export function ChatSession({ thread, active }: { thread: Thread; active: boolea
               </div>
             </ResizablePanel>
           )}
-          {showRight && (
+          {workspaceDocked && (
             <>
-              {showChat && <ResizableHandle className="w-1 bg-transparent transition-colors hover:bg-border" />}
-              <ResizablePanel defaultSize="40%" id="workspace" minSize="340px">
-                <Tabs
-                  className="@container/ws flex h-full min-h-0 flex-col gap-0"
-                  onValueChange={(value) => {
-                    if (value === "off") return;
-                    openWorkspace(value as WorkspaceTab);
-                  }}
-                  value={rightView === "workspace" ? workspaceTab : "off"}
-                >
-                  {/* The right inset matches the chat title bar's, so the workspace toggle stays put as the panel opens and closes. */}
-                  <header
-                    className={cn(
-                      "flex h-10 shrink-0 items-center gap-1",
-                      !showChat && !sidebarOpen ? "px-3" : "pr-3 pl-1.5"
-                    )}
-                  >
-                    {!showChat && !sidebarOpen && <WindowControls />}
-                    <FadingTabRow>
-                      <div className="flex w-max items-center gap-1">
-                        <PanelTab
-                          active={rightView === "workspace"}
-                          icon={<PanelRightIcon className="size-3.5" />}
-                          label="Workspace"
-                          onSelect={() => setRightView("workspace")}
-                        />
-                        {sideChats.map((c) => (
-                          <PanelTab
-                            active={rightView === c.id}
-                            icon={<MessageCirclePlusIcon className="size-3.5" />}
-                            key={c.id}
-                            label={c.title}
-                            onClose={() => closeSideChat(c.id)}
-                            onSelect={() => setRightView(c.id)}
-                          />
-                        ))}
-                      </div>
-                    </FadingTabRow>
-                    <HeaderButton label="New side chat" onClick={openSideChat}>
-                      <PlusIcon />
-                    </HeaderButton>
-                    <div className="mx-0.5 h-4 w-px bg-border" />
-                    <HeaderButton label={expanded ? "Restore" : "Expand"} onClick={() => setExpanded((e) => !e)} pressed={expanded}>
-                      {expanded ? <Minimize2Icon /> : <Maximize2Icon />}
-                    </HeaderButton>
-                    <WorkspaceToggle />
-                  </header>
-                  <div className={cn("min-h-0 flex-1 pr-2 pb-2", !showChat && "pl-2")}>
-                    <div className="flex h-full flex-col overflow-hidden rounded-xl border bg-card">
-                      {rightView === "workspace" && (
-                        <div className="flex h-8 shrink-0 items-center border-b px-2">
-                          <WorkspaceTabList />
-                        </div>
-                      )}
-                      <div className={cn("min-h-0 flex-1", rightView !== "workspace" && "hidden")}>
-                        <WorkspacePanel browserChatId={browserChatId} />
-                      </div>
-                      <div className={cn("min-h-0 flex-1", rightView === "workspace" && "hidden")} ref={setSideChatHost} />
-                    </div>
-                  </div>
-                </Tabs>
+              {showChat && <ResizableHandle style={{ width: WORKSPACE_HANDLE_WIDTH }} className="bg-transparent transition-colors hover:bg-border" />}
+              <ResizablePanel defaultSize="40%" id="workspace" minSize={WORKSPACE_MIN_WIDTH} onResize={({ inPixels }) => { if (active && showChat && inPixels >= WORKSPACE_MIN_WIDTH) setWorkspaceWidth(inPixels); }}>
+                {workspace}
               </ResizablePanel>
             </>
           )}
         </ResizablePanelGroup>
       </div>
+      {active && <PanelDrawer side="workspace" width={workspaceWidth}>{workspace}</PanelDrawer>}
       {/* Keep the conversation and its draft mounted when the workspace is hidden. */}
       {sideChats.map((c) => (
-        <SideChat active={active && showRight && rightView === c.id} host={sideChatHost} info={c} key={c.id} parent={thread} {...shared} />
+        <SideChat active={active && workspaceOpen && rightView === c.id} host={sideChatHost} info={c} key={c.id} parent={thread} {...shared} />
       ))}
     </SessionProviders>
   );

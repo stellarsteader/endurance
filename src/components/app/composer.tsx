@@ -149,7 +149,7 @@ function PermissionsMenu() {
           </PromptInputButton>
         }
       />
-      <DropdownMenuContent align="start" className="w-[27rem] p-1" side="top" sideOffset={POPUP_GAP}>
+      <DropdownMenuContent align="start" className="w-[min(27rem,var(--available-width))] p-1" side="top" sideOffset={POPUP_GAP}>
         <DropdownMenuRadioGroup
           onValueChange={(v) => choose({ approval: v as Approval })}
           value={approval}

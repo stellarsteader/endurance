@@ -41,6 +41,7 @@ import type {
   TodosData,
   TodoCloseReason,
 } from "@/lib/types";
+import { usePanels } from "./panel-layout";
 import { useStore } from "@/lib/store";
 import { formatContext } from "@/lib/models";
 import { cn } from "@/lib/utils";
@@ -745,7 +746,8 @@ function testLabel(data: TestRunOutput) {
 
 function EditFileRow({ part }: { part: ToolPartLike }) {
   const { openWorkspace, workspaceTab, focus } = useSession();
-  const workspaceOpen = useStore().workspaceOpen;
+  const { workspaceDocked, drawer } = usePanels();
+  const workspaceOpen = workspaceDocked || drawer === "workspace";
   const input = part.input as { path?: string } | undefined;
   const out = part.state === "output-available" ? (part.output as EditFileOutput) : undefined;
   // A small change shows its diff in place, as Claude Code and Codex show edits; a large one waits to be opened.
@@ -1136,11 +1138,11 @@ function ToolBlock({ part, live, expired, searchable = false }: { part: ToolPart
               </Button>
             )}
             {site && <Button className="h-7 rounded-[6px] text-[12px]" onClick={() => respond(true, false, true)} size="sm" variant="outline">Allow once</Button>}
-            <Button className="h-7 rounded-[6px] text-[12px]" onClick={() => respond(true)} size="sm">
+            <Button className="h-auto min-h-7 max-w-full rounded-[6px] whitespace-normal text-[12px] [overflow-wrap:anywhere]" onClick={() => respond(true)} size="sm">
               {site ? `Allow ${site.host ?? "site"}` : web || sensitive ? "Allow once" : "Run once"}
             </Button>
           </ApprovalActions>
-          {canRemember && thread.projectId && <p className="text-[12px] text-muted-foreground">Always allow applies to {keys.join(", ")} in {shell?.folderName}.</p>}
+          {canRemember && thread.projectId && <p className="text-[12px] text-muted-foreground [overflow-wrap:anywhere]">Always allow applies to {keys.join(", ")} in {shell?.folderName}.</p>}
         </div>
       )}
       {readText && <QuietPre>{readText}</QuietPre>}

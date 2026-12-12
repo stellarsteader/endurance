@@ -28,10 +28,12 @@ import {
   XIcon,
 } from "lucide-react";
 import { useTheme } from "next-themes";
+import { usePanels } from "./panel-layout";
 import { openFindInChat } from "./find-bar";
 import { canExportChat, exportChat } from "./export-chat";
 
 export function CommandPalette({ onCloseActive }: { onCloseActive: () => void }) {
+  const { changePanel } = usePanels();
   const models = useChatModels();
   const {
     paletteOpen,
@@ -39,8 +41,6 @@ export function CommandPalette({ onCloseActive }: { onCloseActive: () => void })
     newThread,
     threads,
     selectThread,
-    setSidebarOpen,
-    setWorkspaceOpen,
     setSettings,
     settings,
     activeId,
@@ -73,7 +73,7 @@ export function CommandPalette({ onCloseActive }: { onCloseActive: () => void })
             <CommandItem onSelect={() => run(() => newThread({ temporary: true }))}>
               <GhostIcon /> New temporary chat
             </CommandItem>
-            <CommandItem onSelect={() => run(() => setSidebarOpen((v) => !v))}>
+            <CommandItem onSelect={() => run(() => changePanel("sidebar"))}>
               <PanelLeftIcon /> Toggle sidebar <CommandShortcut>⌘B</CommandShortcut>
             </CommandItem>
             <CommandItem onSelect={onCloseActive}>
@@ -81,7 +81,7 @@ export function CommandPalette({ onCloseActive }: { onCloseActive: () => void })
             </CommandItem>
             {chatOnScreen && (
               <>
-                <CommandItem onSelect={() => run(() => setWorkspaceOpen((v) => !v))}>
+                <CommandItem onSelect={() => run(() => changePanel("workspace"))}>
                   <PanelRightIcon /> Toggle workspace <CommandShortcut>⌘J</CommandShortcut>
                 </CommandItem>
                 <CommandItem onSelect={() => run(openFindInChat)}>
@@ -111,7 +111,7 @@ export function CommandPalette({ onCloseActive }: { onCloseActive: () => void })
             {models.map((m) => (
               <CommandItem key={m.id} onSelect={() => run(() => (active ? chooseForChat(active.id, { model: m.id }) : setSettings({ model: m.id })))} value={`model ${m.name}`}>
                 <ModelSelectorLogo className="size-3.5" provider={m.provider} />
-                {m.name}
+                <span className="truncate">{m.name}</span>
                 {current === m.id && <CommandShortcut>current</CommandShortcut>}
               </CommandItem>
             ))}
@@ -122,7 +122,7 @@ export function CommandPalette({ onCloseActive }: { onCloseActive: () => void })
               .filter(hasMessages)
               .map((t) => (
                 <CommandItem key={t.id} onSelect={() => run(() => selectThread(t.id))} value={`chat ${t.title} ${t.id}`}>
-                  <MessageSquareIcon /> {t.title}
+                  <MessageSquareIcon /> <span className="truncate">{t.title}</span>
                 </CommandItem>
               ))}
           </CommandGroup>

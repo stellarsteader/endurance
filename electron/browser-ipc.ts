@@ -84,9 +84,9 @@ export function browserMessage(event: { type: string }, child: UtilityProcess) {
 
 function bounds(value: unknown): BrowserBounds | undefined {
   if (!value || typeof value !== "object") return undefined;
-  const { x, y, width, height } = value as BrowserBounds;
+  const { x, y, width, height, inDrawer } = value as BrowserBounds;
   if (![x, y, width, height].every(Number.isFinite) || width <= 0 || height <= 0) return undefined;
-  return { x, y, width, height };
+  return { x, y, width, height, inDrawer: inDrawer === true };
 }
 
 export function registerBrowserIPC(trusted: Trust, deleteProfile: (id: string, owner: WebContents) => Promise<void>) {

@@ -1,3 +1,4 @@
+import { CHAT_MIN_WIDTH } from "../src/lib/panel-layout";
 import { changeShellState, closeShellState, emptyShellState, mergeShellRecords, validShellControl, type ShellRecord, type ShellState, type ShellView } from "../src/lib/shell-session";
 import { childActive, childView, emptyChildren, inMemoryChildren, volatileChildren, type ChildOperation, type ChildRoute, type ChildView } from "../src/lib/children";
 import type { ChildWorkerRequest, ShellWorkerEvent } from "./worker";
@@ -327,7 +328,7 @@ async function openWindow(show = true) {
   try { bounds = JSON.parse(readFileSync(join(app.getPath("userData"), "window.json"), "utf8")); } catch { /* First launch. */ }
   const window = new BrowserWindow({
     width: bounds.width ?? 1360, height: bounds.height ?? 900, x: bounds.x, y: bounds.y,
-    minWidth: 960, minHeight: 640, show: false, title: identity.name, backgroundColor: "#1b1b1b",
+    minWidth: CHAT_MIN_WIDTH, minHeight: 640, show: false, title: identity.name, backgroundColor: "#1b1b1b",
     titleBarStyle: "hiddenInset", trafficLightPosition: { x: 12, y: 14 },
     webPreferences: { preload: join(import.meta.dirname, "../preload/index.cjs"), contextIsolation: true, nodeIntegration: false, sandbox: true, webviewTag: false },
   });

@@ -57,7 +57,7 @@ export function PlanCard({ part, expired, searchable }: { part: PlanPart; expire
     : undefined;
 
   return (
-    <div className="rounded-[12px] border bg-card p-4">
+    <div className="rounded-[12px] border bg-card p-4 [overflow-wrap:anywhere]">
       <div className="mb-1 flex items-center justify-between gap-3">
         <div className="flex items-center gap-1.5 font-medium text-amber-600 text-xs dark:text-amber-300">
           <HammerIcon className="size-3.5" /> Plan

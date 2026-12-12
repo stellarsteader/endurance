@@ -324,7 +324,7 @@ export function ModelEffortMenu() {
         }
       >
         {model.runtime && <LocalDot />}
-        <span className="min-w-12 truncate">{model.name}</span>
+        <span className="min-w-0 truncate">{model.name}</span>
         {detail && <span className="hidden shrink-0 text-muted-foreground @[30rem]/composer:inline">{detail}</span>}
         <ChevronDownIcon className="size-3.5 shrink-0 text-muted-foreground" />
       </DropdownMenuTrigger>

@@ -1,6 +1,7 @@
 "use client";
 
 import { Button } from "@/components/ui/button";
+import { usePanels } from "./panel-layout";
 import { Kbd } from "@/components/ui/kbd";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useStore, type Thread } from "@/lib/store";
@@ -46,16 +47,19 @@ export function TitleBarButton({
   );
 }
 
+export const TRAFFIC_LIGHTS_WIDTH = 52;
+
 export function WindowControls() {
-  const { setSidebarOpen, newThread, settingsSection } = useStore();
+  const { changePanel } = usePanels();
+  const { newThread, settingsSection } = useStore();
   return (
     <>
-      {window.endurance?.platform === "darwin" ? <div aria-hidden className="mr-3 h-3 w-[52px] shrink-0" /> : <div className="mr-3 flex items-center gap-2">
+      {window.endurance?.platform === "darwin" ? <div aria-hidden className="mr-3 h-3 shrink-0" style={{ width: TRAFFIC_LIGHTS_WIDTH }} /> : <div className="mr-3 flex items-center gap-2">
         <span className="size-3 rounded-full bg-[#ff5f57]" />
         <span className="size-3 rounded-full bg-[#febc2e]" />
         <span className="size-3 rounded-full bg-[#28c840]" />
       </div>}
-      <TitleBarButton label="Toggle sidebar" onClick={() => setSidebarOpen((v) => !v)} shortcut="⌘B">
+      <TitleBarButton label="Toggle sidebar" onClick={() => changePanel("sidebar")} shortcut="⌘B">
         <PanelLeftIcon />
       </TitleBarButton>
       {/* Settings replace the chat list; the Library page keeps it, so New chat stays. */}
@@ -69,9 +73,9 @@ export function WindowControls() {
 }
 
 export function WorkspaceToggle() {
-  const { setWorkspaceOpen, workspaceOpen } = useStore();
+  const { changePanel, workspaceDocked, drawer } = usePanels();
   return (
-    <TitleBarButton label="Toggle workspace" onClick={() => setWorkspaceOpen((v) => !v)} pressed={workspaceOpen} shortcut="⌘J">
+    <TitleBarButton label="Toggle workspace" onClick={() => changePanel("workspace")} pressed={workspaceDocked || drawer === "workspace"} shortcut="⌘J">
       <PanelRightIcon />
     </TitleBarButton>
   );

@@ -13,7 +13,7 @@ import type { AgentBrowserNavigation } from "../src/lib/desktop";
 import { resolveBrowserHost, browserURL, clearBrowserProfile, embeddedBackend, embeddedTab, startBrowserNavigation, type EmbeddedContext } from "./browser-backend";
 import type { BrowserCheck, BrowserInput, BrowserResult, BrowserTabInfo, BrowserTool } from "../src/browser/types";
 
-type Box = { x: number; y: number; width: number; height: number };
+type Box = import("../src/lib/browser-api").BrowserBounds;
 interface Tab {
   id: string;
   page: BrowserPage;
@@ -132,6 +132,7 @@ export class BrowserChat {
     }
     const { width, height } = window.getContentBounds();
     view.setBounds({ x: 0, y: 0, width: Math.round(width * 0.4), height });
+    view.setVisible(false);
     window.contentView.addChildView(view);
     const id = `t${++this.next}`;
     const page = new BrowserPage(cdp, () => `e${++nextRef}`);
@@ -141,6 +142,17 @@ export class BrowserChat {
     this.tabs.set(id, tab);
     const contents = view.webContents;
     watchCloseActive(contents, this.owner);
+    contents.on("before-input-event", (event, input) => {
+      if (input.type !== "keyDown" || input.alt || input.shift) return;
+      const mod = process.platform === "darwin" ? input.meta : input.control;
+      const escape = input.key === "Escape" && !mod && this.box?.inDrawer;
+      if (!escape && !(mod && ["b", "j"].includes(input.key.toLowerCase()))) return;
+      event.preventDefault();
+      if (input.isAutoRepeat) return;
+      this.owner.focus();
+      if (escape) sendCloseActive(this.owner);
+      else this.owner.sendInputEvent({ type: "keyDown", keyCode: input.key.toUpperCase(), modifiers: [process.platform === "darwin" ? "meta" : "control"] });
+    });
     contents.on("page-title-updated", () => this.publish());
     contents.on("did-start-loading", () => this.publish());
     contents.on("did-stop-loading", () => this.publish());

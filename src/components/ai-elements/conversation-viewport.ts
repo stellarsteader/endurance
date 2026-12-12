@@ -5,12 +5,24 @@ function readingAnchors(scroll: HTMLElement, body: HTMLElement) {
   const view = scroll.getBoundingClientRect();
   const x = view.left + view.width / 2;
   const at = (y: number) => document.elementFromPoint(x, y)?.closest<HTMLElement>("p, li, pre, table, button, [data-message-id]");
+  const points = [view.top + 1, view.top + view.height / 2];
+  const textAnchors = points.flatMap(y => {
+    const caret = document.caretPositionFromPoint(x, y);
+    if (!caret || !(caret.offsetNode instanceof Text) || !body.contains(caret.offsetNode) || !caret.offsetNode.length) return [];
+    const range = new Range();
+    const offset = Math.min(caret.offset, caret.offsetNode.length - 1);
+    range.setStart(caret.offsetNode, offset);
+    range.setEnd(caret.offsetNode, offset + 1);
+    const rect = range.getBoundingClientRect();
+    return rect.top <= y && rect.bottom >= y ? [{ el: caret.offsetNode, position: range, y: rect.top - view.top }] : [];
+  });
   const answer = body.lastElementChild?.querySelector<HTMLElement>(".find-message-text");
-  return [...new Set([at(view.top + 1), at(view.top + view.height / 2), answer])]
+  const elements = [...new Set([...points.map(at), answer])]
     .filter((el): el is HTMLElement => !!el && body.contains(el))
     .map(el => ({ el, rect: el.getBoundingClientRect() }))
     .filter(({ rect }) => rect.bottom > view.top && rect.top < view.bottom)
-    .map(({ el, rect }) => ({ el, y: rect.top - view.top }));
+    .map(({ el, rect }) => ({ el, position: el, y: rect.top - view.top }));
+  return [...textAnchors, ...elements];
 }
 
 export function useTurnViewport({ turn, live, suspended }: ViewportTurn) {
@@ -72,8 +84,8 @@ export function useTurnViewport({ turn, live, suspended }: ViewportTurn) {
       if (spacer.style.height !== height) spacer.style.height = height;
       const end = Math.max(0, scroll.scrollHeight - scroll.clientHeight);
       // Detached readers keep a surviving anchor, as in T3 Code's MessagesTimeline.tsx (174a0188d7).
-      const anchor = !follow.current && anchors.find(({ el }) => el.isConnected && el.getClientRects().length);
-      const readingTop = anchor ? scroll.scrollTop + anchor.el.getBoundingClientRect().top - scroll.getBoundingClientRect().top - anchor.y : scroll.scrollTop;
+      const anchor = !follow.current && anchors.find(({ el, position }) => el.isConnected && position.getClientRects().length);
+      const readingTop = anchor ? scroll.scrollTop + anchor.position.getBoundingClientRect().top - scroll.getBoundingClientRect().top - anchor.y : scroll.scrollTop;
       const target = viewportTarget(follow.current, end, readingTop);
       if (scroll.scrollTop !== target) scroll.scrollTop = target;
       lastTop = scroll.scrollTop;
@@ -89,6 +101,7 @@ export function useTurnViewport({ turn, live, suspended }: ViewportTurn) {
     };
     const onScroll = () => {
       if (!scroll.clientHeight) return;
+      if (body.clientWidth !== lastWidth) { fit(); return; }
       const top = scroll.scrollTop;
       const end = scroll.scrollHeight - scroll.clientHeight;
       if (scrollbar && top < Math.min(lastTop, end) && !atScrollEnd(top, end)) detach();

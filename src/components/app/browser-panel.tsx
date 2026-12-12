@@ -21,8 +21,10 @@ function visibleBounds(surface: HTMLElement): BrowserBounds | undefined {
   const right = Math.min(innerWidth, Math.floor(rect.right));
   const bottom = Math.min(innerHeight, Math.floor(rect.bottom));
   if (right <= x || bottom <= y) return;
+  const drawer = surface.closest("[data-panel-drawer]");
+  const backdrop = drawer?.parentElement?.querySelector("[data-slot=dialog-overlay]");
   for (const overlay of document.querySelectorAll<HTMLElement>(overlays)) {
-    if (overlay.contains(surface) || surface.contains(overlay)) continue;
+    if (overlay === backdrop || overlay.contains(surface) || surface.contains(overlay)) continue;
     if (!overlay.checkVisibility({ opacityProperty: true, visibilityProperty: true })) continue;
     const box = overlay.getBoundingClientRect();
     if (box.width > 0 && box.height > 0 && box.left < right && box.right > x && box.top < bottom && box.bottom > y) return;
@@ -33,7 +35,7 @@ function visibleBounds(surface: HTMLElement): BrowserBounds | undefined {
       if (!document.elementFromPoint(left, top)?.contains(surface)) return;
     }
   }
-  return { x, y, width: right - x, height: bottom - y };
+  return { x, y, width: right - x, height: bottom - y, inDrawer: Boolean(drawer) };
 }
 
 function BrowserButton({ label, children, onClick, disabled }: {
@@ -66,20 +68,22 @@ export function BrowserPanel({ id }: { id: string }) {
     return () => { current = false; off(); };
   }, [api, active, id]);
 
-  useEffect(() => {
-    setAddress(tab?.url === "about:blank" ? "" : tab?.url ?? "");
-  }, [tab?.id, tab?.url]);
+  const [previousTab, setPreviousTab] = useState(tab);
+  if (previousTab !== tab) {
+    setPreviousTab(tab);
+    if (previousTab?.id !== tab?.id || previousTab?.url !== tab?.url) setAddress(tab?.url === "about:blank" ? "" : tab?.url ?? "");
+    if (previousTab?.id !== tab?.id || previousTab?.dialog !== tab?.dialog) setPrompt("");
+  }
 
-  useEffect(() => { setPrompt(""); }, [tab?.id, tab?.dialog]);
-
+  const showSurface = Boolean(tab) && tab?.dialog === undefined;
   useLayoutEffect(() => {
-    if (!api || !active || !tab || tab.dialog !== undefined) return;
+    if (!api || !active || !showSurface) return;
     let frame = 0;
     let previous: string | undefined;
     // The native view sits above renderer overlays, including during resize and popup transitions.
     const update = () => {
       const bounds = surface.current && !document.hidden ? visibleBounds(surface.current) : undefined;
-      const key = bounds && `${bounds.x},${bounds.y},${bounds.width},${bounds.height},${devicePixelRatio}`;
+      const key = bounds && `${bounds.x},${bounds.y},${bounds.width},${bounds.height},${bounds.inDrawer},${devicePixelRatio}`;
       if (previous !== key) { previous = key; api.place(id, bounds); }
       frame = requestAnimationFrame(update);
     };
@@ -93,7 +97,7 @@ export function BrowserPanel({ id }: { id: string }) {
       cancelAnimationFrame(frame);
       api.place(id);
     };
-  }, [api, active, id, Boolean(tab), tab?.dialog]);
+  }, [api, active, id, showSurface]);
 
   function control(action: BrowserControl, value?: string) {
     setProblem("");

@@ -1,6 +1,8 @@
 "use client";
 
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable";
+import { CHAT_MIN_WIDTH, SIDEBAR_MIN_WIDTH, SIDEBAR_HANDLE_WIDTH } from "@/lib/panel-layout";
+import { PanelDrawer, PanelLayoutContext, usePanels, useShellPanels } from "./panel-layout";
 import { Toaster } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { StoreProvider, useStore } from "@/lib/store";
@@ -40,7 +42,8 @@ function SettingsTitleBar({ withWindowControls }: { withWindowControls: boolean 
 }
 
 function Shortcuts() {
-  const { setSidebarOpen, setWorkspaceOpen, setPaletteOpen, setModelPickerOpen, newThread, paletteOpen, settingsSection, librarySection } = useStore();
+  const { changePanel } = usePanels();
+  const { setPaletteOpen, setModelPickerOpen, newThread, paletteOpen, settingsSection, librarySection } = useStore();
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const mod = e.metaKey || e.ctrlKey;
@@ -51,10 +54,10 @@ function Shortcuts() {
         setPaletteOpen(!paletteOpen);
       } else if (key === "b") {
         e.preventDefault();
-        setSidebarOpen((v) => !v);
+        changePanel("sidebar");
       } else if (key === "j" && settingsSection === null && librarySection === null) {
         e.preventDefault();
-        setWorkspaceOpen((v) => !v);
+        changePanel("workspace");
       } else if (key === "/") {
         e.preventDefault();
         setModelPickerOpen(true);
@@ -68,7 +71,7 @@ function Shortcuts() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [setSidebarOpen, setWorkspaceOpen, setPaletteOpen, setModelPickerOpen, newThread, paletteOpen, settingsSection, librarySection]);
+  }, [changePanel, setPaletteOpen, setModelPickerOpen, newThread, paletteOpen, settingsSection, librarySection]);
 
   useEffect(() => {
     const desktop = window.endurance;
@@ -195,65 +198,82 @@ function Sessions({ shown }: { shown: boolean }) {
 }
 
 function Layout() {
-  const { sidebarOpen, settingsSection, librarySection } = useStore();
+  const { settingsSection, librarySection } = useStore();
+  const [width, setWidth] = useState(() => document.documentElement.clientWidth);
+  const observeShell = useCallback((node: HTMLDivElement | null) => {
+    if (!node) return;
+    const observer = new ResizeObserver(([entry]) => setWidth(entry.contentRect.width));
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, []);
+  const panels = useShellPanels(width);
+  const sidebar = (
+    <div className="flex h-full flex-col">
+      <SidebarTopBar />
+      <div className="min-h-0 flex-1"><Sidebar /></div>
+    </div>
+  );
   const closeActive = useCloseActive();
   const page = settingsSection ?? librarySection;
   return (
-    <div className="flex h-dvh flex-col overflow-hidden bg-background text-foreground">
-      <ResizablePanelGroup className="min-h-0 flex-1" orientation="horizontal">
-        {sidebarOpen && (
-          <>
-            <ResizablePanel
-              defaultSize={248}
-              groupResizeBehavior="preserve-pixel-size"
-              id="sidebar"
-              maxSize={420}
-              minSize={200}
-            >
-              <div className="flex h-full flex-col">
-                <SidebarTopBar />
-                <div className="min-h-0 flex-1">
-                  <Sidebar />
-                </div>
-              </div>
-            </ResizablePanel>
-            <ResizableHandle className="bg-border" />
-          </>
-        )}
-        <ResizablePanel id="main" minSize="480px">
-          <div className="flex h-full min-w-0 flex-col">
-            {page !== null && <SettingsTitleBar withWindowControls={!sidebarOpen} />}
-            <main className="min-h-0 flex-1 bg-background">
-              <Sessions shown={page === null} />
-              {librarySection !== null ? (
-                <LibraryPage />
-              ) : settingsSection === null ? null : settingsSection === "appearance" ? (
-                <AppearanceSettings />
-              ) : settingsSection === "connections" ? (
-                <ConnectionsSettings />
-              ) : settingsSection === "models" ? (
-                <ModelsSettings />
-              ) : settingsSection === "history" ? (
-                <HistorySettings />
-              ) : settingsSection === "storage" ? (
-                <StorageSettings />
-              ) : settingsSection === "voice" ? (
-                <VoiceSettings />
-              ) : settingsSection === "permissions" ? (
-                <PermissionsSettings />
-              ) : (
-                <GeneralSettings />
-              )}
-            </main>
-          </div>
-        </ResizablePanel>
-      </ResizablePanelGroup>
-      <CommandPalette onCloseActive={closeActive} />
-      <ProjectSettingsHost />
-      <NewProjectHost />
-      <Shortcuts />
-      <NotificationOpener />
-    </div>
+    <PanelLayoutContext.Provider value={panels}>
+      <div ref={observeShell} className="flex h-dvh flex-col overflow-hidden bg-background text-foreground">
+        <ResizablePanelGroup className="min-h-0 flex-1" orientation="horizontal"
+          onLayoutChanged={(layout, meta) => {
+            if (meta.isUserInteraction && layout.sidebar !== undefined) {
+              panels.setSidebarWidth(Math.round(layout.sidebar / 100 * (width - SIDEBAR_HANDLE_WIDTH)));
+            }
+          }}>
+          {panels.sidebarDocked && (
+            <>
+              <ResizablePanel
+                defaultSize={panels.sidebarWidth}
+                groupResizeBehavior="preserve-pixel-size"
+                id="sidebar"
+                maxSize={420}
+                minSize={SIDEBAR_MIN_WIDTH}
+              >
+                {sidebar}
+              </ResizablePanel>
+              <ResizableHandle style={{ width: SIDEBAR_HANDLE_WIDTH }} />
+            </>
+          )}
+          <ResizablePanel id="main" minSize={CHAT_MIN_WIDTH}>
+            <div className="flex h-full min-w-0 flex-col">
+              {page !== null && <SettingsTitleBar withWindowControls={!panels.sidebarDocked} />}
+              <main className="min-h-0 flex-1 bg-background">
+                <Sessions shown={page === null} />
+                {librarySection !== null ? (
+                  <LibraryPage />
+                ) : settingsSection === null ? null : settingsSection === "appearance" ? (
+                  <AppearanceSettings />
+                ) : settingsSection === "connections" ? (
+                  <ConnectionsSettings />
+                ) : settingsSection === "models" ? (
+                  <ModelsSettings />
+                ) : settingsSection === "history" ? (
+                  <HistorySettings />
+                ) : settingsSection === "storage" ? (
+                  <StorageSettings />
+                ) : settingsSection === "voice" ? (
+                  <VoiceSettings />
+                ) : settingsSection === "permissions" ? (
+                  <PermissionsSettings />
+                ) : (
+                  <GeneralSettings />
+                )}
+              </main>
+            </div>
+          </ResizablePanel>
+        </ResizablePanelGroup>
+        <PanelDrawer side="sidebar" width={panels.sidebarWidth}>{sidebar}</PanelDrawer>
+        <CommandPalette onCloseActive={closeActive} />
+        <ProjectSettingsHost />
+        <NewProjectHost />
+        <Shortcuts />
+        <NotificationOpener />
+      </div>
+    </PanelLayoutContext.Provider>
   );
 }
 

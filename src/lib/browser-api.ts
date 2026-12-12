@@ -1,6 +1,6 @@
 import type { BrowserTabInfo } from "../browser/types";
 
-export type BrowserBounds = { x: number; y: number; width: number; height: number };
+export type BrowserBounds = { x: number; y: number; width: number; height: number; inDrawer?: boolean };
 export type BrowserControl = "new" | "private" | "select" | "close" | "navigate" | "back" | "forward" | "reload" | "stop" | "accept" | "dismiss";
 export interface BrowserState {
   id: string;
