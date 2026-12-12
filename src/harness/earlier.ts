@@ -1,4 +1,5 @@
-import { isQuestionPart, questionInTrace, questionRecord, type QuestionPart } from "../lib/questions";
+import { isQuestionPart, questionRecord, type QuestionPart } from "../lib/questions";
+import { decisionTimeline, type ApprovalPart } from "../lib/approval-checkpoint";
 /**
  * What earlier replies did, read back from the parts the chat keeps. The conversation sent to the model holds each
  * reply's text only, not its tool calls and results, so without this a model would not know on the next message
@@ -59,14 +60,31 @@ function questionHistoryLines(part: QuestionPart) {
   });
 }
 
-export function inlineQuestionHistory(part: QuestionPart, chars: number) {
-  const lines = questionHistoryLines(part);
-  return lines.length ? `Asked the user: ${fitList(lines, chars - 16, "; ")}` : undefined;
-}
-
 /** A plan as text, for what a summary or a note puts back. */
 export const planText = (plan: PlanContent) =>
   quoteTags([plan.title, plan.summary, ...plan.steps.map((step, index) => `${index + 1}. ${step.title}${step.detail ? `: ${step.detail}` : ""}`)].filter(Boolean).join("\n"));
+
+const approvedPlanNote = (plan: PlanRevision) =>
+  `It worked to a plan the user approved; take it up again only if the new message asks:\n${planText(plan)}`;
+
+function commandHistory(part: Extract<AppUIMessage["parts"][number], { type: "dynamic-tool" }>) {
+  const input = record(part.input);
+  const output = record(part.output);
+  if (part.toolName !== "run_shell" || typeof input.command !== "string" || !("exitCode" in output || output.timedOut)) return;
+  const end = output.timedOut ? "timed out" : typeof output.exitCode === "number" ? `exit code ${output.exitCode}` : "stopped";
+  return `\`${clip(input.command.replace(/\s+/g, " "), 160)}\` (${end})`;
+}
+
+export function inlineDecisionHistory(part: ApprovalPart, chars: number, latestPlan = true) {
+  if (isQuestionPart(part)) {
+    const lines = questionHistoryLines(part);
+    return lines.length ? `Asked the user: ${fitList(lines, chars - 16, "; ")}` : undefined;
+  }
+  const command = commandHistory(part);
+  if (command) return clip(`Commands run: ${command}.`, chars);
+  const plan = latestPlan && approvedPlan(part);
+  if (plan) return clip(approvedPlanNote(plan), chars);
+}
 
 export const continuingPlanNote = (plan: PlanRevision) =>
   `The user approved this plan (revision ${plan.revision}). Continue its remaining steps when the user asks.
@@ -117,25 +135,25 @@ export function earlierState(messages: AppUIMessage[]) {
  * these. Its to-do list is left out: it was that request's, and the approved plan says what was meant to be done.
  */
 export function replyNote(reply: AppUIMessage, chars = noteChars(undefined)): string | undefined {
+  const { parts, inline } = decisionTimeline(reply.parts);
   const changed = new Map<string, boolean>();
   const commands: string[] = [];
   const questions: string[] = [];
-  let plan: string | undefined;
-  for (const part of reply.parts) {
+  let plan: PlanRevision | undefined;
+  for (const part of parts) {
     if (part.type !== "dynamic-tool") continue;
     const input = record(part.input);
     const output = "output" in part ? record(part.output) : {};
     if (part.toolName === "edit_file" && typeof input.path === "string") changed.set(input.path, output.deleted === true);
     // Only a command that ran has an exit code (or a time-out); one denied or still waiting did nothing.
-    if (part.toolName === "run_shell" && typeof input.command === "string" && ("exitCode" in output || output.timedOut)) {
-      const end = output.timedOut ? "timed out" : typeof output.exitCode === "number" ? `exit code ${output.exitCode}` : "stopped";
-      commands.push(`\`${clip(input.command.replace(/\s+/g, " "), 160)}\` (${end})`);
-    }
-    if (isQuestionPart(part) && questionInTrace(reply.parts, part.toolCallId)) {
+    const embedded = inline.has(part.toolCallId);
+    const command = !embedded && commandHistory(part);
+    if (command) commands.push(command);
+    if (isQuestionPart(part) && !embedded) {
       questions.push(...questionHistoryLines(part));
     }
     const proposal = approvedPlan(part);
-    if (proposal) plan = planText(proposal);
+    if (proposal) plan = embedded ? undefined : proposal;
   }
   const files = [...changed].map(([path, deleted]) => (deleted ? `${path} (deleted)` : path));
   const lines: string[] = [];
@@ -153,7 +171,7 @@ export function replyNote(reply: AppUIMessage, chars = noteChars(undefined)): st
   if (questions.length) add(`Asked the user: ${fitList(questions, room - 16, "; ")}`);
   // Framed as what happened, not what to do: written as "approved this plan", a model took an unrelated message as
   // the next step of it.
-  if (plan) add(`It worked to a plan the user approved; take it up again only if the new message asks:\n${plan}`);
+  if (plan) add(approvedPlanNote(plan));
   if (files.length) add(`Files changed: ${fitList(files, room - 16, ", ")}.`);
   if (commands.length) add(`Commands run: ${fitList(commands, room - 16, "; ")}.`);
   return lines.length ? appNote(`${HEADER}\n${lines.join("\n")}`) : undefined;

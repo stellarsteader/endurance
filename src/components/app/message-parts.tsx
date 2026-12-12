@@ -19,7 +19,7 @@ import { Sources, SourcesContent, SourcesTrigger } from "@/components/ai-element
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { APPROVAL_EXPIRED, CANNOT_RESUME, denialNote, denialReason, pendingApprovalOf } from "@/lib/approval-checkpoint";
+import { APPROVAL_EXPIRED, CANNOT_RESUME, approvalLabel, decisionTimeline, denialNote, denialReason, isApprovalPart, pendingApprovalOf } from "@/lib/approval-checkpoint";
 import { isQuestionPart, QUESTION_ANSWER_LENGTH, questionAnswerText, questionPanelId, questionRecord, type QuestionPart } from "@/lib/questions";
 import { commandKeys, commandKeysApply } from "@/lib/command-key";
 import { isToolPart, legacySubagent, toolNameOf, type ToolPartLike } from "@/lib/derive";
@@ -594,6 +594,7 @@ function TraceRow({
   open,
   onToggle,
   children,
+  searchable,
 }: {
   icon: ReactNode;
   label: ReactNode;
@@ -602,11 +603,12 @@ function TraceRow({
   open?: boolean;
   onToggle?: () => void;
   children?: ReactNode;
+  searchable?: boolean;
 }) {
   const body = (
     <>
       <span className="flex size-[15px] shrink-0 items-center justify-center text-muted-foreground [&_svg]:size-[15px]">{icon}</span>
-      <span className="min-w-0 flex-1 truncate text-left text-[13px] leading-[1.4]">{label}</span>
+      <span className="min-w-0 flex-1 truncate text-left text-[13px] leading-[1.4]" data-find-text={searchable ? "" : undefined}>{label}</span>
       {detail != null && detail !== false && (
         <span className="shrink-0 text-[12px] leading-[1.35] text-muted-foreground tabular-nums">{detail}</span>
       )}
@@ -922,7 +924,7 @@ function ApprovalActions({ deny, children }: { deny: (note?: string) => void; ch
  * `live`: the reply can still change. A settled reply's step without a result shows "Outcome unknown", and an approval
  * nobody can answer any more shows as expired (`expired`).
  */
-function ToolBlock({ part, live, expired }: { part: ToolPartLike; live: boolean; expired: boolean }) {
+function ToolBlock({ part, live, expired, searchable = false }: { part: ToolPartLike; live: boolean; expired: boolean; searchable?: boolean }) {
   const { chat, model, thread, shells } = useSession();
   // A chat whose model runs elsewhere already leaves the local machine; the card must not promise otherwise.
   const location = model.location;
@@ -940,10 +942,11 @@ function ToolBlock({ part, live, expired }: { part: ToolPartLike; live: boolean;
   }
 
   if (name === "edit_file") return <EditFileRow part={part} />;
-  if (isPlanCard(part)) return <PlanCard expired={expired} part={part} />;
+  if (isPlanCard(part)) return <PlanCard expired={expired} part={part} searchable={searchable} />;
   if (isQuestionPart(part)) return <QuestionRecord expired={expired} live={live} part={part} />;
 
   const title = ("title" in part && (part.title as string | undefined)) || TOOL_TITLES[name] || name;
+  const decisionLabel = searchable && isApprovalPart(part) ? approvalLabel(part) : undefined;
   const denied = part.state === "output-denied" || (part.state === "approval-responded" && approval?.approved === false);
   const note = approval?.approved === false ? denialNote(approval.reason) : undefined;
   const deniedLine = note ? `Denied: ${note}` : undefined;
@@ -996,10 +999,11 @@ function ToolBlock({ part, live, expired }: { part: ToolPartLike; live: boolean;
       <TraceRow
         detail={part.errorText || (asking ? "Needs approval" : denied ? "Denied" : shellStepOutput?.status)}
         icon={<TerminalSquareIcon />}
-        label={input !== undefined ? asking ? "Send input" : denied || part.errorText ? "Input" : "Sent input" : shellStep.stop ? "Stopped command" : "Read output"}
+        label={decisionLabel ?? (input !== undefined ? asking ? "Send input" : denied || part.errorText ? "Input" : "Sent input" : shellStep.stop ? "Stopped command" : "Read output")}
         note={deniedLine}
         onToggle={() => setOpen((value) => !value)}
         open={open}
+        searchable={searchable}
       >
         {shellStep.command && <QuietPre wrap={asking}>{shellStep.command}</QuietPre>}
         {shellStep.prompt && <QuietPre>{shellStep.prompt}</QuietPre>}
@@ -1036,7 +1040,7 @@ function ToolBlock({ part, live, expired }: { part: ToolPartLike; live: boolean;
   const purpose = web ? (part.input as { purpose?: string } | undefined)?.purpose : undefined;
   const label = command ? (
     <span className="font-mono text-[12px] leading-[1.35]">{command}</span>
-  ) : site ? (
+  ) : decisionLabel ?? (site ? (
     `Open pages on ${site.host ?? "a site"}`
   ) : sensitive ? (
     `${sensitive.action ?? title} on ${sensitive.host ?? "the page"}`
@@ -1046,7 +1050,7 @@ function ToolBlock({ part, live, expired }: { part: ToolPartLike; live: boolean;
     <Shimmer duration={1.2}>{title}</Shimmer>
   ) : (
     title
-  );
+  ));
   const lapsed = expired && part.state === "approval-requested";
   const detail = approval?.reason === "Stopped" ? "Stopped"
     : part.errorText === CANNOT_RESUME ? "Cannot continue"
@@ -1081,6 +1085,7 @@ function ToolBlock({ part, live, expired }: { part: ToolPartLike; live: boolean;
       note={deniedLine}
       onToggle={expandable ? () => setOpen((value) => !value) : undefined}
       open={open}
+      searchable={searchable}
     >
       {asking && (
         <div className="flex flex-col gap-2 py-1">
@@ -1210,7 +1215,9 @@ export function MessageParts({ message, streaming }: { message: AppUIMessage; st
   const sources = parts.filter((p): p is Extract<Part, { type: "source-url" }> => p.type === "source-url");
   const firstSource = parts.findIndex((p) => p.type === "source-url");
   const lastIndex = parts.length - 1;
-  const lastQuestion = parts.findLastIndex(isQuestionPart);
+  const { parts: ordered, inline } = decisionTimeline(parts);
+  const indices = new Map(parts.map((part, i) => [part, i]));
+  const lastDecision = parts.findLastIndex((part) => isApprovalPart(part) && inline.has(part.toolCallId));
   const imageAt = new Map<number, number>();
   const images = parts.flatMap((p, i) => {
     if (p.type !== "file" || !p.mediaType.startsWith("image/")) return [];
@@ -1276,14 +1283,15 @@ export function MessageParts({ message, streaming }: { message: AppUIMessage; st
 
   return (
     <div className="reply-reading flex flex-col gap-1 text-(length:--chat-font-size) leading-[1.6]">
-      {parts.map((part, i) => {
+      {ordered.map((part) => {
+        const i = indices.get(part)!;
         const key = `${message.id}-${i}`;
         switch (part.type) {
           case "text":
             return (
               <PacedResponse
                 mentions={mentions[i]}
-                immediate={immediate || i < lastQuestion}
+                immediate={immediate || i < lastDecision}
                 key={key}
                 live={streaming && (part.state === "streaming" || (part.state === undefined && i === lastIndex))}
                 sources={sources}
@@ -1355,7 +1363,8 @@ export function MessageParts({ message, streaming }: { message: AppUIMessage; st
             ) : null;
           default:
             // A command placed in the trace is drawn there, in the order it ran.
-            return isToolPart(part) && !placed.has(part.toolCallId) && !superseded.has(part.toolCallId) ? <ToolBlock expired={expired} key={key} live={streaming} part={part} /> : null;
+            return isToolPart(part) && !placed.has(part.toolCallId) && !superseded.has(part.toolCallId)
+              ? <ToolBlock expired={expired} key={key} live={streaming} part={part} searchable={inline.has(part.toolCallId)} /> : null;
         }
       })}
       {!streaming && <PlanLeftOpen parts={parts} />}

@@ -4,7 +4,7 @@
  * The worker reports what happened and when; the wording of states, phases and summaries lives here.
  */
 import type { AppUIMessage, CotData, CotKind, CotPhase, CotStep } from "./types";
-import { isQuestionPart } from "./questions";
+import { decisionTimeline, isApprovalPart } from "./approval-checkpoint";
 
 type Part = AppUIMessage["parts"][number];
 
@@ -137,7 +137,8 @@ export function reasoningHeading(text: string) {
 
 /** Parts that draw something. Agent traces without steps draw nothing; the status line covers them. */
 export function isShown(part: Part) {
-  if (part.type === "step-start" || part.type === "data-suggestions" || part.type === "data-shell-noticed") return false;
+  if (part.type === "step-start" || part.type === "data-suggestions" || part.type === "data-shell-noticed" ||
+    part.type === "data-decision-group" || part.type === "data-approval-pending") return false;
   if (part.type === "text" || part.type === "reasoning") return Boolean(part.text);
   if (part.type === "data-cot" && part.data.agent) return part.data.steps.length > 0;
   return true;
@@ -152,14 +153,14 @@ export const agentTracePart = (parts: Part[]) =>
  */
 export function turnStatus(parts: Part[], streaming: boolean) {
   if (!streaming) return null;
-  const last = parts.findLast(isShown);
+  const { parts: ordered, inline } = decisionTimeline(parts);
+  if (ordered.some((part) => isApprovalPart(part) && (part.state === "approval-requested" ||
+    (part.state === "input-available" && inline.has(part.toolCallId))))) return null;
+  const last = ordered.findLast(isShown);
   if (last?.type === "text" || (last?.type === "reasoning" && last.state === "streaming")) return null;
-  const trace = agentTracePart(parts);
-  const question = parts.findLast(isQuestionPart);
-  if (question && (!trace || parts.indexOf(question) > parts.indexOf(trace))) {
-    if (question.state === "approval-requested" || question.state === "input-available") return null;
-    if (trace?.data.finishedAt) return "Thinking";
-  }
+  const trace = agentTracePart(ordered);
+  const decision = ordered.findLastIndex((part) => isApprovalPart(part) && inline.has(part.toolCallId));
+  if (trace?.data.finishedAt && decision > ordered.indexOf(trace)) return "Thinking";
   const cot = trace?.data;
   if (!cot) return last?.type === "reasoning" ? "Writing the answer" : "Thinking";
   if (!cot.finishedAt && cot.steps.length > 0) return null;

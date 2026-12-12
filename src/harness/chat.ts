@@ -1,6 +1,6 @@
 import { childNote, type ChildStore } from "../lib/children";
 import type { ShellJournal } from "../lib/shell-session";
-import type { ApprovalStore } from "../lib/approval-checkpoint";
+import { decisionTimeline, isApprovalPart, type ApprovalStore } from "../lib/approval-checkpoint";
 import { modelServer } from "../model-server";
 import { createUIMessageStream, createUIMessageStreamResponse, type FinishReason } from "ai";
 import { Layer } from "effect";
@@ -25,7 +25,7 @@ import { attachmentId, documentFormat, imageFormat, SENT_IMAGE_FORMATS } from ".
 import { describeFailure } from "./failure";
 import { chatWaits, runAs } from "./limit";
 import type { AppUIMessage, Approval, ChatSettings, Usage } from "../lib/types";
-import { isQuestionPart, questionInTrace } from "../lib/questions";
+import { approvedPlan } from "../lib/plans";
 import type { CompactResult } from "../lib/desktop";
 import { estimateText } from "../lib/token-estimate";
 import { fitInstructions } from "./instructions";
@@ -37,7 +37,7 @@ import type { ThinkingSwitchChoice } from "../lib/thinking-switch";
 import type { SamplingSets } from "../lib/sampling";
 import type { CompactionSettings, ModelCompactionPreferences } from "../lib/compaction-settings";
 import { runtimeName, type RuntimeConnection, type RuntimeId, type ServerLocation } from "../lib/models";
-import { addTodoNote, inlineQuestionHistory, noteChars, replyNote, todoDismissalNote } from "./earlier";
+import { addTodoNote, inlineDecisionHistory, noteChars, replyNote, todoDismissalNote } from "./earlier";
 import { formatTodos, todoState } from "../lib/todos";
 import { recordTodoActivity } from "./todo-activity";
 import { APP_NOTE_GUIDE, appNote, builtPart, isBuilt, quoteTags } from "./app-note";
@@ -316,11 +316,13 @@ export function toMessages(input: AppUIMessage[], options: { vision?: boolean; w
     const images = message.parts.filter(isImage);
     // The images that go as image input, in order, for the line that lists them.
     const sent: FilePart[] = [];
-    const content: ContentPart[] = message.parts.flatMap((part): ContentPart[] => {
+    const { parts, inline } = decisionTimeline(message.parts);
+    const latestPlan = inline.size ? parts.findLast((part) => Boolean(approvedPlan(part))) : undefined;
+    const content: ContentPart[] = parts.flatMap((part): ContentPart[] => {
       // What the person, a file or a page wrote cannot pass for the app's notes; what the app built keeps them.
       if (part.type === "text") return [{ type: "text", text: isBuilt(part) ? part.text : quoteTags(part.text) }];
-      if (isQuestionPart(part) && !questionInTrace(message.parts, part.toolCallId)) {
-        const note = inlineQuestionHistory(part, chars);
+      if (isApprovalPart(part) && inline.has(part.toolCallId)) {
+        const note = inlineDecisionHistory(part, chars, part === latestPlan);
         return note ? [{ type: "text", text: appNote(quoteTags(note)) }] : [];
       }
       // An attached document is read into text before the conversation is built (./attachments); here it is only checked.

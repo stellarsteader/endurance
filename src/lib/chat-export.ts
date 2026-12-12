@@ -7,7 +7,9 @@
  * Pure, so it is tested without the app.
  */
 import { ATTACHMENT_URL } from "./attachments";
-import { isQuestionPart, questionAnswerText, questionInTrace, questionRecord } from "./questions";
+import { isQuestionPart, questionAnswerText, questionRecord } from "./questions";
+import { approvalLabel, approvalOutcome, decisionTimeline, isApprovalPart } from "./approval-checkpoint";
+import { isPlanCard, planOfCard, supersededPlanCards } from "./plans";
 import type { AppUIMessage } from "./types";
 
 export type ChatExportFormat = "markdown" | "json";
@@ -43,12 +45,17 @@ function fileLine(part: FilePart) {
 export function chatMarkdown(title: string, messages: readonly AppUIMessage[], options: { modelName?: (id: string) => string } = {}) {
   const sections = messages.flatMap((message) => {
     if (message.role !== "user" && message.role !== "assistant") return [];
-    const body = message.parts.flatMap((part) => {
+    const { parts, inline } = decisionTimeline(message.parts);
+    const superseded = supersededPlanCards(parts);
+    const body = parts.flatMap((part) => {
       if (part.type === "text") return part.text.trim() ? [part.text.replace(DATA_IN_TEXT, "[data omitted]").trim()] : [];
       if (part.type === "file") return [fileLine(part)];
-      if (isQuestionPart(part) && !questionInTrace(message.parts, part.toolCallId)) {
-        return questionRecord(part).map(({ question, answer }) =>
+      if (isApprovalPart(part) && inline.has(part.toolCallId) && !superseded.has(part.toolCallId)) {
+        if (isQuestionPart(part)) return questionRecord(part).map(({ question, answer }) =>
           [question, questionAnswerText(answer)].filter(Boolean).join("\n\n").replace(DATA_IN_TEXT, "[data omitted]"));
+        const plan = isPlanCard(part) ? planOfCard(part) : undefined;
+        const steps = plan?.steps.map((step, index) => `${index + 1}. ${step.title}${step.detail ? ` — ${step.detail}` : ""}`).join("\n");
+        return [[approvalLabel(part), approvalOutcome(part), plan?.summary, steps].filter(Boolean).join("\n\n").replace(DATA_IN_TEXT, "[data omitted]")];
       }
       return [];
     });
@@ -62,7 +69,7 @@ export function chatMarkdown(title: string, messages: readonly AppUIMessage[], o
 
 /** The chat as JSON: its messages as stored, file contents and vault names replaced by what names them. */
 export function chatJSON(title: string, messages: readonly AppUIMessage[], exportedAt = new Date()) {
-  const exported = messages.map((message) => ({ ...message, parts: message.parts.map(exportPart) }));
+  const exported = messages.map((message) => ({ ...message, parts: decisionTimeline(message.parts).parts.map(exportPart) }));
   return JSON.stringify({ title, exportedAt: exportedAt.toISOString(), messages: exported }, null, 2) + "\n";
 }
 

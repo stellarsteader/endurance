@@ -20,7 +20,8 @@ import type { UIMessageStreamWriter } from "ai";
 import { request as makeRequest } from "./vendor/llm/llm";
 import { Message, type ContentPart, type LLMEvent } from "./vendor/llm/schema";
 import type { AppUIMessage, CompactionData } from "../lib/types";
-import { isQuestionPart, questionInTrace } from "../lib/questions";
+import { decisionTimeline, isApprovalPart } from "../lib/approval-checkpoint";
+import { isQuestionPart } from "../lib/questions";
 import { formatTodos, type TodoList } from "../lib/todos";
 import { countedMessageTokens } from "../lib/message-tokens";
 import { applyStored, estimateText, estimateTokens, textOf } from "../lib/token-estimate";
@@ -35,7 +36,7 @@ import { withBody } from "./output";
 import { tuned } from "./sampling";
 import { thinkingRequest } from "./thinking";
 import { appNote, quoteTags } from "./app-note";
-import { inlineQuestionHistory, noteChars } from "./earlier";
+import { inlineDecisionHistory, noteChars } from "./earlier";
 
 export { applyStored, estimateTokens };
 
@@ -293,11 +294,13 @@ async function foldSummary(items: string[], previous: string, call: SummaryOptio
 /** A message as the summary reads it: its text, and the tools a reply used, which later requests no longer carry. */
 function conversationLine(message: AppUIMessage) {
   const used: string[] = [];
-  const text = message.parts.flatMap((part) => {
+  const { parts, inline } = decisionTimeline(message.parts);
+  const text = parts.flatMap((part) => {
     if (part.type === "text") return [part.text];
-    if (isQuestionPart(part) && !questionInTrace(message.parts, part.toolCallId)) {
-      const note = inlineQuestionHistory(part, noteChars(undefined));
-      return note ? [note] : [];
+    if (isApprovalPart(part) && inline.has(part.toolCallId)) {
+      const note = inlineDecisionHistory(part, noteChars(undefined));
+      if (note) return [note];
+      return isQuestionPart(part) ? [] : [`[Used ${callLine(part.toolName, part.input)}]`];
     }
     if (part.type === "dynamic-tool") used.push(`[Used ${callLine(part.toolName, part.input)}]`);
     return [];

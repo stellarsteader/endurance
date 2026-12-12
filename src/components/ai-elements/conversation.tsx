@@ -6,11 +6,10 @@ import type { UIMessage } from "ai";
 import { ArrowDownIcon, DownloadIcon } from "lucide-react";
 import type { ComponentProps } from "react";
 import { useCallback } from "react";
+import type { ViewportTurn } from "@/lib/turn-layout";
 import { useConversationViewport, useTurnViewport, ViewportContext } from "./conversation-viewport";
 
-export function Conversation({ live, turn, suspended, className, children }: ComponentProps<"div"> & {
-  live: boolean; turn?: string; suspended: boolean;
-}) {
+export function Conversation({ live, turn, suspended, className, children }: ComponentProps<"div"> & ViewportTurn) {
   const viewport = useTurnViewport({ live, turn, suspended });
   return (
     <ViewportContext.Provider value={viewport}>

@@ -18,7 +18,7 @@ type PlanPart = Extract<AppUIMessage["parts"][number], { type: "dynamic-tool" }>
 
 const ACTION = "h-7 rounded-[6px] text-[12px]";
 
-export function PlanCard({ part, expired }: { part: PlanPart; expired: boolean }) {
+export function PlanCard({ part, expired, searchable }: { part: PlanPart; expired: boolean; searchable: boolean }) {
   const { chat, thread, busy } = useSession();
   const plan = planOfCard(part);
   const approval = "approval" in part ? part.approval : undefined;
@@ -76,7 +76,7 @@ export function PlanCard({ part, expired }: { part: PlanPart; expired: boolean }
         />
       ) : (
         <>
-          <div className="font-medium text-[15px] leading-[1.4]">{plan.title}</div>
+          <div className="font-medium text-[15px] leading-[1.4]" data-find-text={searchable ? "" : undefined}>{plan.title}</div>
           {plan.summary && <p className="mt-1 text-[13px] leading-[1.5] text-muted-foreground">{plan.summary}</p>}
           <ol className="mt-3 list-decimal space-y-2.5 pl-5 marker:text-muted-foreground">
             {plan.steps.map((step, index) => (

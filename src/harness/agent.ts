@@ -2189,10 +2189,13 @@ export async function agentResponse(request: Request, dismissedTodos?: string[],
       const initialTodos = () => earlier.todos && !liveDismissals.has(earlier.todos.listId) ? earlier.todos : undefined;
       abilities.todos = Boolean(initialTodos());
       const savedTrace = savedReply && agentTracePart(savedReply.parts);
-      const afterQuestion = resumed?.kind === "user_question";
-      const traceId = afterQuestion ? `agent-cot:${resumed.toolCallId}` : savedTrace?.id ?? "agent-cot";
+      const previousGroup = resumed && savedReply?.parts.find((part) =>
+        part.type === "data-decision-group" && part.data.toolCallIds.includes(resumed.toolCallId));
+      let decisionGroup = previousGroup?.type === "data-decision-group" && previousGroup.id
+        ? { id: previousGroup.id, toolCallIds: [...previousGroup.data.toolCallIds] } : undefined;
+      const traceId = resumed ? `agent-cot:${resumed.toolCallId}` : "agent-cot";
       {
-        const cot: CotData = !afterQuestion && savedTrace ? structuredClone(savedTrace.data) : { agent: true, startedAt: afterQuestion ? segmentStarted : started, steps: [] };
+        const cot: CotData = { agent: true, startedAt: segmentStarted, steps: [] };
         if (!resumed) for (const skill of named)
           cot.steps.push({ id: `skill-${skill.name}`, kind: "skill", label: `Using ${skill.name}`, doneLabel: `Used ${skill.name}`, status: "complete" });
         const outline = abilities.files ? await chatOutline(chatId, workspace, body.messages, body.contextWindow) : undefined;
@@ -2364,8 +2367,8 @@ export async function agentResponse(request: Request, dismissedTodos?: string[],
         cot.finishedAt = Date.now();
         publish();
       };
-      // A legacy pending question belongs to the saved trace. End that segment before resuming it in a new one.
-      if (afterQuestion && savedTrace?.id && !savedTrace.data.finishedAt) {
+      // A legacy pending card belongs to the saved trace. End that segment before resuming it in a new one.
+      if (resumed && savedTrace?.id && !savedTrace.data.finishedAt) {
         const finishedAt = Math.min(segmentStarted, started + (savedReply?.metadata?.durationMs ?? 0));
         writer.write({ ...savedTrace, data: { ...savedTrace.data, finishedAt } });
       }
@@ -2582,6 +2585,7 @@ export async function agentResponse(request: Request, dismissedTodos?: string[],
         },
         beforeCall: async () => {
           request.signal.throwIfAborted();
+          decisionGroup = undefined;
           const records = shellRecords(run, env);
           const live = records.filter(({ status }) => status === "running");
           const ended = records.filter(({ id, status }) => status !== "running" && !noticed.has(id));
@@ -2699,15 +2703,11 @@ export async function agentResponse(request: Request, dismissedTodos?: string[],
           const plan = kind === "plan_approval" ? proposeRevision(planOf(args), run.proposedPlan) : undefined;
           const purpose = call.name === "delegate_task" ? "Let subagents search and read the web" : isTool(call.name) ? wording(call.name, args).active : call.name;
           closeText();
-          if (kind === "user_question") finishTrace();
+          finishTrace();
+          decisionGroup ??= { id: toolCallId, toolCallIds: [] };
+          decisionGroup.toolCallIds.push(toolCallId);
+          writer.write({ type: "data-decision-group", id: decisionGroup.id, data: { toolCallIds: [...decisionGroup.toolCallIds] } });
           writer.write({ type: "tool-input-available", toolCallId, toolName: kind, input: plan ?? request?.input ?? { purpose, query: args.query, url: args.url }, dynamic: true });
-          if (kind !== "user_question") {
-            if (kind === "run_shell") view.card?.(toolCallId, wording("run_shell", args).done);
-            else if (kind === "shell_input") view.card?.(toolCallId, "Send input");
-            else if (kind === "plan_approval") view.card?.(toolCallId, "Plan", "think");
-            else view.card?.(toolCallId, purpose, "web");
-            enter("waiting");
-          }
           const approvalId = plan ? planApprovalId(plan) : `approval-${crypto.randomUUID()}`;
           const root = firstAccessibleRoot(workspace.policy);
           nextApproval = {

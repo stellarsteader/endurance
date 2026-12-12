@@ -1,8 +1,10 @@
 /**
- * Find in the open chat (⌘F): where a phrase occurs in message text and inline question records. Case is ignored.
+ * Find in the open chat (⌘F): searches message text, inline approval headings, and question records.
  */
-import { isQuestionPart, questionAnswerText, questionInTrace, questionRecord } from "./questions";
+import { approvalLabel, decisionTimeline, isApprovalPart } from "./approval-checkpoint";
+import { isQuestionPart, questionAnswerText, questionRecord } from "./questions";
 import { approvalExpired } from "./interrupted";
+import { supersededPlanCards } from "./plans";
 import type { AppUIMessage } from "./types";
 
 export interface FindMatch {
@@ -29,9 +31,12 @@ export function findInConversation(messages: AppUIMessage[], query: string): Fin
   for (const message of messages) {
     if (message.role !== "user" && message.role !== "assistant") continue;
     let occurrence = 0;
-    const text = message.parts.flatMap((part) => {
+    const { parts, inline } = decisionTimeline(message.parts);
+    const superseded = supersededPlanCards(parts);
+    const text = parts.flatMap((part) => {
       if (part.type === "text") return [part.text];
-      if (isQuestionPart(part) && !questionInTrace(message.parts, part.toolCallId)) {
+      if (isApprovalPart(part) && inline.has(part.toolCallId) && !superseded.has(part.toolCallId)) {
+        if (!isQuestionPart(part)) return approvalLabel(part) ?? [];
         if (part.state === "input-available" || (part.state === "approval-requested" && !approvalExpired(message))) return [];
         return questionRecord(part).flatMap(({ question, answer }) => [question, questionAnswerText(answer)].filter(Boolean));
       }

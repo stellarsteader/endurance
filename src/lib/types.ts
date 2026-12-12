@@ -256,6 +256,7 @@ export type DataTypes = {
   "todos-noticed": { listIds: string[] };
   plan: PlanData;
   "approval-pending": { approvalId: string; toolCallId: string };
+  "decision-group": { toolCallIds: string[] };
   "plan-completed": { planId: string; revision: number };
   commit: CommitData;
   suggestions: { items: string[] };

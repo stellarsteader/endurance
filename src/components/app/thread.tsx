@@ -12,7 +12,7 @@ import { Shimmer } from "@/components/ai-elements/shimmer";
 import { Suggestion, Suggestions } from "@/components/ai-elements/suggestion";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { canForkReply, waitingQuestionTurn } from "@/lib/interrupted";
+import { canForkReply, waitingDecisionTurn } from "@/lib/interrupted";
 import { messageText } from "@/lib/derive";
 import { formatTokens, getModel } from "@/lib/models";
 import { readFailure, type FailureKind } from "@/lib/failure";
@@ -277,7 +277,7 @@ function AssistantMessage() {
   const isLast = useAuiState((s) => s.message.isLast);
   if (!message) return null;
   const streaming = isLast && (chat.status === "streaming" || chat.status === "submitted");
-  const waiting = isLast && waitingQuestionTurn(message, streaming);
+  const waiting = isLast && waitingDecisionTurn(message, streaming);
 
   return (
     <MessagePrimitive.Root>
@@ -360,10 +360,11 @@ export function ThreadView({ empty, compact = false }: { empty?: ReactNode; comp
   const last = chat.messages.at(-1);
   const live = chat.status === "streaming" || chat.status === "submitted";
   const turn = chat.messages.findLast((message) => message.role === "user")?.id;
-  const waiting = last?.role === "assistant" && waitingQuestionTurn(last, live);
+  const waiting = last?.role === "assistant" && waitingDecisionTurn(last, live);
+  const suspended = waiting ? "decision" : chat.error || last?.metadata?.interrupted ? "interrupted" : false;
 
   return (
-    <Conversation className="min-h-0 flex-1" live={live} turn={turn} suspended={Boolean(waiting || chat.error || last?.metadata?.interrupted)}>
+    <Conversation className="min-h-0 flex-1" live={live} turn={turn} suspended={suspended}>
       <ConversationContent
         className={cn("mx-auto w-full max-w-(--chat-width) pt-6", waiting ? "min-h-full justify-end pb-3" : "pb-10", compact ? "px-4" : "px-6")}
         scrollClassName="chat-scroll-fade"

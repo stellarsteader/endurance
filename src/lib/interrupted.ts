@@ -2,11 +2,10 @@
  * A reply that ended without finishing, and the steps whose outcome nobody saw. Pure functions
  * over the saved message, so a reply stopped a moment ago and one found after the app restarted read the same.
  */
-import { isApprovalPart } from "./approval-checkpoint";
+import { decisionTimeline, isApprovalPart, pendingApprovalOf } from "./approval-checkpoint";
 import { abilitiesOf } from "../model-server/abilities";
 import type { RuntimeId } from "./models";
 import { isToolPart, toolNameOf } from "./derive";
-import { isQuestionPart } from "./questions";
 import { stepTitle } from "./trace";
 import type { AppUIMessage, ShellOutput } from "./types";
 
@@ -85,11 +84,13 @@ export function waitingQuestion(messages: AppUIMessage[]) {
   return undefined;
 }
 
-export function waitingQuestionTurn(message: AppUIMessage, streaming: boolean) {
-  if (waitingQuestion([message])) return true;
+export function waitingDecisionTurn(message: AppUIMessage, streaming: boolean) {
+  if (pendingApprovalOf([message]) && !approvalExpired(message)) return true;
   if (message.metadata?.interrupted && !streaming) return false;
+  const { inline } = decisionTimeline(message.parts);
   return message.parts.some((part) =>
-    isQuestionPart(part) && (part.state === "approval-responded" || (streaming && part.state === "input-available")));
+    isApprovalPart(part) && (part.state === "approval-responded" ||
+      (streaming && part.state === "input-available" && inline.has(part.toolCallId))));
 }
 
 /** Parts a reply that was only writing can hold; anything else means it used tools or the agent. */

@@ -1,11 +1,5 @@
 import { createContext, useCallback, useContext, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { atScrollEnd, followAfterScroll, turnSpace, viewportTarget } from "@/lib/turn-layout";
-
-interface Turn {
-  turn?: string;
-  live: boolean;
-  suspended: boolean;
-}
+import { atScrollEnd, followAfterScroll, startsTurnAnchor, turnSpace, viewportTarget, type ViewportTurn } from "@/lib/turn-layout";
 
 function readingAnchors(scroll: HTMLElement, body: HTMLElement) {
   const view = scroll.getBoundingClientRect();
@@ -19,12 +13,12 @@ function readingAnchors(scroll: HTMLElement, body: HTMLElement) {
     .map(({ el, rect }) => ({ el, y: rect.top - view.top }));
 }
 
-export function useTurnViewport({ turn, live, suspended }: Turn) {
+export function useTurnViewport({ turn, live, suspended }: ViewportTurn) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
   const spacerRef = useRef<HTMLDivElement>(null);
-  const current = useRef<Turn>({ turn, live, suspended });
+  const current = useRef<ViewportTurn>({ turn, live, suspended });
   const update = useRef<() => void>(undefined);
   const follow = useRef(true);
   const [atEnd, setAtEnd] = useState(true);
@@ -43,7 +37,7 @@ export function useTurnViewport({ turn, live, suspended }: Turn) {
     const body = bodyRef.current;
     const spacer = spacerRef.current;
     if (!scroll || !content || !body || !spacer) return;
-    let previous: Turn | undefined;
+    let previous: ViewportTurn | undefined;
     let anchored = false;
     let peak = 0;
     let lastTop = scroll.scrollTop;
@@ -60,10 +54,9 @@ export function useTurnViewport({ turn, live, suspended }: Turn) {
     const fit = () => {
       if (!scroll.clientHeight) return;
       const state = current.current;
-      const newTurn = state.live && (!previous?.live || previous.turn !== state.turn);
+      const newTurn = startsTurnAnchor(previous, state);
       if (!previous || previous.turn !== state.turn || !user?.isConnected) {
         user = state.turn ? body.querySelector<HTMLElement>(`.is-user[data-message-id="${CSS.escape(state.turn)}"]`) : null;
-        anchored = state.live;
       }
       if (newTurn) {
         anchored = true;
