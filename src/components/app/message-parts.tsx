@@ -11,6 +11,7 @@ import {
 import { DiffView } from "./diff-view";
 import { streamdownTextFade } from "@/components/ai-elements/markdown-plugins";
 import { MessageResponse } from "@/components/ai-elements/message";
+import { StreamingBlock } from "@/components/ai-elements/streaming-block";
 import { usePacedText } from "@/components/ai-elements/paced-text";
 import { Reasoning, ReasoningContent, ReasoningTrigger, useReasoning } from "@/components/ai-elements/reasoning";
 import { Shimmer } from "@/components/ai-elements/shimmer";
@@ -73,7 +74,7 @@ import {
   UsersIcon,
   type LucideIcon,
 } from "lucide-react";
-import { useId, useState, type ReactNode } from "react";
+import { useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { toast } from "sonner";
 import { SafeImage, useImageViewer } from "./image-viewer";
 import { markReplyPaths } from "@/lib/reply-paths";
@@ -429,7 +430,23 @@ function AgentSteps({ data, streaming, asking, cards, immediate }: { data: CotDa
   const running = state === "running";
   const [toggled, setToggled] = useState<{ open: boolean; activeStepId?: string }>();
   // Open while it works and while a command in it waits for approval, so the buttons are in sight.
-  const open = toggled?.open ?? (running || state === "waiting");
+  const working = running || state === "waiting";
+  const [autoOpen, setAutoOpen] = useState(working);
+  const trace = useRef<HTMLDivElement>(null);
+  if (working && !autoOpen) setAutoOpen(true);
+  useLayoutEffect(() => {
+    if (working) return;
+    const element = trace.current;
+    const view = element?.closest(".chat-scroll-fade");
+    if (!autoOpen || toggled || !element || !view) return;
+    // Folding a trace the person is reading removes the anchor itself. Fold once it leaves the viewport.
+    const observer = new IntersectionObserver(([entry]) => {
+      if (!entry.isIntersecting) setAutoOpen(false);
+    }, { root: view });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [working, autoOpen, toggled]);
+  const open = toggled?.open ?? (working || autoOpen);
   const now = useNow(running);
   // Until the first step, the status line under the reply says what is happening.
   if (data.steps.length === 0) return null;
@@ -448,7 +465,7 @@ function AgentSteps({ data, streaming, asking, cards, immediate }: { data: CotDa
   );
 
   return (
-    <div className="not-prose">
+    <div className="not-prose" ref={trace}>
       <button
         aria-expanded={open}
         className="flex h-7 w-full items-center gap-2 rounded-[6px] px-1 text-left hover:bg-muted/50"
@@ -1167,9 +1184,11 @@ function PacedResponse({ text, live, immediate, sources, mentions }: { mentions:
   const { shown, isAnimating, fade } = usePacedText(text, live, { immediate });
   return (
     <ReplyPathProvider value={{ mentions, prefix }}>
-      <MessageResponse components={replyMarkdownComponents} linkSafety={{ enabled: false }} animated={fade && streamdownTextFade} className="find-message-text py-2" isAnimating={isAnimating}>
-        {linkCitations(markReplyPaths(shown, mentions, prefix), sources)}
-      </MessageResponse>
+      <StreamingBlock active={isAnimating}>
+        <MessageResponse components={replyMarkdownComponents} linkSafety={{ enabled: false }} animated={fade && streamdownTextFade} className="find-message-text py-2" isAnimating={isAnimating}>
+          {linkCitations(markReplyPaths(shown, mentions, prefix), sources)}
+        </MessageResponse>
+      </StreamingBlock>
     </ReplyPathProvider>
   );
 }

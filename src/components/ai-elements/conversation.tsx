@@ -5,76 +5,31 @@ import { cn } from "@/lib/utils";
 import type { UIMessage } from "ai";
 import { ArrowDownIcon, DownloadIcon } from "lucide-react";
 import type { ComponentProps } from "react";
-import { useCallback, useLayoutEffect, useRef } from "react";
-import { StickToBottom, useStickToBottomContext } from "use-stick-to-bottom";
+import { useCallback } from "react";
+import { useConversationViewport, useTurnViewport, ViewportContext } from "./conversation-viewport";
 
-export type ConversationProps = ComponentProps<typeof StickToBottom>;
+export function Conversation({ live, turn, suspended, className, children }: ComponentProps<"div"> & {
+  live: boolean; turn?: string; suspended: boolean;
+}) {
+  const viewport = useTurnViewport({ live, turn, suspended });
+  return (
+    <ViewportContext.Provider value={viewport}>
+      <div className={cn("relative flex-1 overflow-y-hidden", className)} role="log">{children}</div>
+    </ViewportContext.Provider>
+  );
+}
 
-export const Conversation = ({ className, ...props }: ConversationProps) => (
-  <StickToBottom
-    className={cn("relative flex-1 overflow-y-hidden", className)}
-    initial="smooth"
-    // Content that grows, such as an expanded thought, shows at once instead of scrolling into view.
-    resize="instant"
-    role="log"
-    {...props}
-  />
-);
-
-export type ConversationContentProps = ComponentProps<
-  typeof StickToBottom.Content
->;
-
-export const ConversationContent = ({
-  className,
-  ...props
-}: ConversationContentProps) => (
-  <StickToBottom.Content
-    className={cn("flex flex-col gap-8 p-4", className)}
-    {...props}
-  />
-);
-
-/**
- * Room under the last exchange, enough for the last message the person sent to sit at the top of the view. Sending
- * scrolls to the bottom, which puts that message at the top; the answer then grows into this room as it shrinks by
- * the same amount, so nothing moves until the answer reaches the bottom, from where the view follows it. Its size is
- * set straight on the element as the content resizes, before the frame is drawn, so following and shrinking never
- * pull against each other. Messages the person sent are marked data-user-message.
- */
-export const ConversationSpacer = ({ suspended = false }: { suspended?: boolean }) => {
-  const { scrollRef, contentRef } = useStickToBottomContext();
-  const spacer = useRef<HTMLDivElement>(null);
-  useLayoutEffect(() => {
-    const scroll = scrollRef.current;
-    const content = contentRef.current;
-    const own = spacer.current;
-    if (!scroll || !content || !own) return;
-    if (suspended) {
-      own.style.height = "0px";
-      return;
-    }
-    const fit = () => {
-      const sent = content.querySelectorAll<HTMLElement>("[data-user-message]");
-      const last = sent[sent.length - 1];
-      if (!last) {
-        own.style.height = "0px";
-        return;
-      }
-      const style = getComputedStyle(content);
-      const insets = (Number.parseFloat(style.paddingTop) || 0) + (Number.parseFloat(style.paddingBottom) || 0);
-      const used = own.getBoundingClientRect().top - last.getBoundingClientRect().top;
-      own.style.height = `${Math.max(0, scroll.clientHeight - insets - used)}px`;
-    };
-    const observer = new ResizeObserver(fit);
-    observer.observe(scroll);
-    observer.observe(content);
-    fit();
-    return () => observer.disconnect();
-  }, [scrollRef, contentRef, suspended]);
-  // The negative margin takes back the content's gap, so an empty spacer adds nothing.
-  return <div aria-hidden className={cn("pointer-events-none -mt-6 shrink-0", suspended && "hidden")} ref={spacer} />;
-};
+export function ConversationContent({ className, scrollClassName, children }: ComponentProps<"div"> & { scrollClassName?: string }) {
+  const { scrollRef, contentRef, bodyRef, spacerRef } = useConversationViewport();
+  return (
+    <div className={cn("size-full overflow-auto [overflow-anchor:none] [scrollbar-gutter:stable_both-edges]", scrollClassName)} ref={scrollRef}>
+      <div className={cn("flex flex-col", className)} ref={contentRef}>
+        <div className="flex flex-col gap-6" ref={bodyRef}>{children}</div>
+        <div aria-hidden className="shrink-0" ref={spacerRef} />
+      </div>
+    </div>
+  );
+}
 
 export type ConversationEmptyStateProps = ComponentProps<"div"> & {
   title?: string;
@@ -117,7 +72,7 @@ export const ConversationScrollButton = ({
   className,
   ...props
 }: ConversationScrollButtonProps) => {
-  const { isAtBottom, scrollToBottom } = useStickToBottomContext();
+  const { isAtBottom, scrollToBottom } = useConversationViewport();
 
   const handleScrollToBottom = useCallback(() => {
     scrollToBottom();
@@ -130,6 +85,7 @@ export const ConversationScrollButton = ({
           "absolute inset-x-0 bottom-4 mx-auto rounded-full dark:bg-background dark:hover:bg-muted",
           className
         )}
+        aria-label="Scroll to bottom"
         onClick={handleScrollToBottom}
         size="icon"
         type="button"

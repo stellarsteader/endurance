@@ -4,10 +4,10 @@ import {
   Conversation,
   ConversationContent,
   ConversationScrollButton,
-  ConversationSpacer,
 } from "@/components/ai-elements/conversation";
 import { Message, MessageContent } from "@/components/ai-elements/message";
 import { ModelSelectorLogo } from "@/components/ai-elements/model-selector";
+import { StreamingTurn } from "@/components/ai-elements/streaming-block";
 import { Shimmer } from "@/components/ai-elements/shimmer";
 import { Suggestion, Suggestions } from "@/components/ai-elements/suggestion";
 import { Button } from "@/components/ui/button";
@@ -126,6 +126,7 @@ const renderUserText = (text: string): ReactNode =>
 
 function UserMessage() {
   const { message, index } = useUIMessage();
+  const running = useAuiState((s) => s.thread.isRunning);
   if (!message) return null;
   const text = messageText(message);
   const files = message.parts.flatMap((p, i) => (p.type === "file" ? [{ ...p, id: `${message.id}-f${i}` }] : []));
@@ -145,7 +146,7 @@ function UserMessage() {
         )}
         <div className="ml-auto flex items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100">
           <BranchPicker />
-          <ActionBarPrimitive.Root className="flex" hideWhenRunning>
+          <ActionBarPrimitive.Root className={cn("flex", running && "invisible")} hideWhenRunning={false} inert={running}>
             <ActionBarPrimitive.Edit asChild>
               <IconButton tooltip="Edit">
                 <PencilIcon />
@@ -216,7 +217,7 @@ function ReplyUsage({ usage }: { usage: Usage }) {
   );
 }
 
-function AssistantFooter({ message, isLast }: { message: AppUIMessage; isLast: boolean }) {
+function AssistantFooter({ message, isLast, hidden }: { message: AppUIMessage; isLast: boolean; hidden: boolean }) {
   const { send, busy, pendingApproval, isSide, thread } = useSession();
   const { forkThread } = useStore();
   const canFork = !busy && !pendingApproval && !isSide && !thread.temporary && Boolean(window.enduranceHistory) && canForkReply(message);
@@ -226,7 +227,7 @@ function AssistantFooter({ message, isLast }: { message: AppUIMessage; isLast: b
 
   return (
     <>
-      <div className="flex flex-wrap items-center gap-0.5">
+      <div aria-hidden={hidden || undefined} inert={hidden} className={cn("flex min-w-0 items-center gap-0.5", hidden && "invisible")}>
         {/* Always mounted at full size; earlier replies only fade it in, so hovering never moves the model label or the next message. */}
         <ActionBarPrimitive.Root
           autohide="never"
@@ -234,7 +235,7 @@ function AssistantFooter({ message, isLast }: { message: AppUIMessage; isLast: b
             "flex items-center gap-0.5 transition-opacity duration-150 motion-reduce:transition-none",
             !isLast && "pointer-events-none opacity-0 focus-within:pointer-events-auto focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100"
           )}
-          hideWhenRunning
+          hideWhenRunning={false}
         >
           <CopyAction />
           {canFork && (
@@ -248,7 +249,7 @@ function AssistantFooter({ message, isLast }: { message: AppUIMessage; isLast: b
           // Fades with the actions beside it, so an earlier reply shows nothing under it until it is hovered.
           <span
             className={cn(
-              "ml-2 flex items-center gap-1.5 text-muted-foreground text-xs transition-opacity duration-150 motion-reduce:transition-none",
+              "ml-2 flex min-w-0 items-center gap-1.5 overflow-hidden whitespace-nowrap text-muted-foreground text-xs transition-opacity duration-150 motion-reduce:transition-none",
               !isLast && "opacity-0 group-focus-within:opacity-100 group-hover:opacity-100"
             )}
           >
@@ -259,7 +260,7 @@ function AssistantFooter({ message, isLast }: { message: AppUIMessage; isLast: b
           </span>
         )}
       </div>
-      {isLast && suggestions && (
+      {isLast && !hidden && suggestions && (
         <Suggestions className="mt-1">
           {suggestions.data.items.map((s) => (
             <Suggestion className="text-xs" key={s} onClick={(text) => send({ text })} suggestion={s} />
@@ -281,8 +282,10 @@ function AssistantMessage() {
   return (
     <MessagePrimitive.Root>
       <Message className="max-w-full" data-message-id={message.id} from="assistant">
-        <MessageParts message={message} streaming={streaming} />
-        {!streaming && !waiting && <AssistantFooter isLast={isLast} message={message} />}
+        <StreamingTurn.Provider value={streaming && !waiting}>
+          <MessageParts message={message} streaming={streaming} />
+        </StreamingTurn.Provider>
+        {!waiting && <AssistantFooter hidden={streaming} isLast={isLast} message={message} />}
       </Message>
     </MessagePrimitive.Root>
   );
@@ -355,12 +358,14 @@ function ErrorNotice() {
 export function ThreadView({ empty, compact = false }: { empty?: ReactNode; compact?: boolean }) {
   const { chat } = useSession();
   const last = chat.messages.at(-1);
-  const waiting = last?.role === "assistant" && waitingQuestionTurn(last, chat.status === "streaming" || chat.status === "submitted");
+  const live = chat.status === "streaming" || chat.status === "submitted";
+  const turn = chat.messages.findLast((message) => message.role === "user")?.id;
+  const waiting = last?.role === "assistant" && waitingQuestionTurn(last, live);
 
   return (
-    <Conversation className="min-h-0 flex-1">
+    <Conversation className="min-h-0 flex-1" live={live} turn={turn} suspended={Boolean(waiting || chat.error || last?.metadata?.interrupted)}>
       <ConversationContent
-        className={cn("mx-auto w-full max-w-(--chat-width) gap-6 pt-6", waiting ? "min-h-full justify-end pb-3" : "pb-10", compact ? "px-4" : "px-6")}
+        className={cn("mx-auto w-full max-w-(--chat-width) pt-6", waiting ? "min-h-full justify-end pb-3" : "pb-10", compact ? "px-4" : "px-6")}
         scrollClassName="chat-scroll-fade"
       >
         {chat.messages.length === 0 ? (
@@ -384,7 +389,6 @@ export function ThreadView({ empty, compact = false }: { empty?: ReactNode; comp
           </Shimmer>
         )}
         <ErrorNotice />
-        <ConversationSpacer suspended={waiting} />
       </ConversationContent>
       {/* Centred over the message column, above the composer, not on the pane's edge over the scrollbar. */}
       <ConversationScrollButton className="bottom-3" />

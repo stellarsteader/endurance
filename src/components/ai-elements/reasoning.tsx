@@ -21,6 +21,7 @@ import {
 } from "react";
 import { Streamdown } from "streamdown";
 
+import { StreamingBlock } from "./streaming-block";
 import { Shimmer } from "./shimmer";
 import { markdownComponents } from "./markdown-blocks";
 import { streamdownPlugins, streamdownTextFade } from "./markdown-plugins";
@@ -217,7 +218,9 @@ export const ReasoningContent = memo(
       data-thought=""
       {...props}
     >
-      <ThoughtMarkdown fade={fade} isAnimating={isAnimating} text={children} />
+      <StreamingBlock active={isAnimating}>
+        <ThoughtMarkdown fade={fade} isAnimating={isAnimating} text={children} />
+      </StreamingBlock>
     </CollapsibleContent>
   )
 );

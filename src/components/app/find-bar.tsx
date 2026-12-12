@@ -4,7 +4,7 @@ import { Button } from "@/components/ui/button";
 import { findInConversation, findPattern, type FindMatch } from "@/lib/conversation-search";
 import { ChevronDownIcon, ChevronUpIcon, SearchIcon, XIcon } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
-import { useStickToBottomContext } from "use-stick-to-bottom";
+import { useConversationViewport } from "@/components/ai-elements/conversation-viewport";
 import { useSession } from "./session-context";
 
 const OPEN = "endurance:find-in-chat";
@@ -42,7 +42,7 @@ const highlights = (): HighlightRegistry | undefined => (typeof CSS === "undefin
 export function FindBar() {
   const { chat, active, isSide } = useSession();
   const enabled = active && !isSide;
-  const { scrollRef, contentRef, stopScroll } = useStickToBottomContext();
+  const { scrollRef, contentRef, stopScroll } = useConversationViewport();
   const input = useRef<HTMLInputElement>(null);
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
