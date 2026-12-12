@@ -74,6 +74,7 @@ import {
   UsersIcon,
   type LucideIcon,
 } from "lucide-react";
+import { animate, AnimatePresence, usePresence, useReducedMotion } from "motion/react";
 import { useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { toast } from "sonner";
 import { SafeImage, useImageViewer } from "./image-viewer";
@@ -313,7 +314,7 @@ function ReasoningStepRow({ step, state, now, immediate, initiallyCaughtUp }: { 
   const live = step.status === "active" && state === "running";
   const took = visibleElapsed(stepElapsed(step, live ? now : undefined));
   return (
-    <li>
+    <div>
       <Reasoning className="group mb-0" defaultOpen={state === "running" || state === "waiting"} isStreaming={live}>
         <ReasoningTrigger className="group/trigger flex h-7 w-full items-center gap-2 rounded-[6px] px-1 text-left text-[13px] leading-[1.4] hover:bg-muted/50">
           <BrainIcon className="size-[15px] shrink-0 text-muted-foreground" />
@@ -332,7 +333,7 @@ function ReasoningStepRow({ step, state, now, immediate, initiallyCaughtUp }: { 
           text={step.reasoning ?? ""}
         />
       </Reasoning>
-    </li>
+    </div>
   );
 }
 
@@ -386,7 +387,7 @@ function AgentStepRow({ step, state, now, immediate, initiallyCaughtUp }: { step
   const live = step.status === "active" && state === "running";
   const cutOff = step.status === "active" && state === "stopped";
   return (
-    <li className="flex gap-2 px-1">
+    <div className="flex gap-2 px-1">
       <span className="flex h-7 shrink-0 items-center">
         <Icon className={cn("size-[15px]", step.kind === "blocked" ? "text-amber-500" : "text-muted-foreground")} />
       </span>
@@ -406,7 +407,7 @@ function AgentStepRow({ step, state, now, immediate, initiallyCaughtUp }: { step
         ))}
         {step.files && step.files.length > 0 && <FileChips files={step.files} />}
       </div>
-    </li>
+    </div>
   );
 }
 
@@ -425,28 +426,36 @@ interface TraceCards {
   decision: (toolCallId: string) => boolean;
 }
 
+function TraceItem({ children }: { children: ReactNode }) {
+  const row = useRef<HTMLLIElement>(null);
+  const [present, remove] = usePresence();
+  const reduced = useReducedMotion();
+  useLayoutEffect(() => {
+    const element = row.current;
+    if (present || !element || !remove) return;
+    if (reduced) { remove(); return; }
+    element.style.overflow = "hidden";
+    const animation = animate(element.getBoundingClientRect().height, 0, {
+      duration: 0.2, ease: "easeOut",
+      // Integral height changes keep lines below the trace aligned with the rounded scroll extent.
+      onUpdate: height => { element.style.height = `${Math.round(height)}px`; },
+      onComplete: remove,
+    });
+    return () => {
+      animation.stop();
+      element.style.removeProperty("height");
+      element.style.removeProperty("overflow");
+    };
+  }, [present, reduced, remove]);
+  return <li inert={!present} ref={row}>{children}</li>;
+}
+
 function AgentSteps({ data, streaming, asking, cards, immediate }: { data: CotData; streaming: boolean; asking: boolean; cards?: TraceCards; immediate: boolean }) {
   const state = traceState(data, streaming, asking);
   const running = state === "running";
-  const [toggled, setToggled] = useState<{ open: boolean; activeStepId?: string }>();
-  // Open while it works and while a command in it waits for approval, so the buttons are in sight.
   const working = running || state === "waiting";
-  const [autoOpen, setAutoOpen] = useState(working);
-  const trace = useRef<HTMLDivElement>(null);
-  if (working && !autoOpen) setAutoOpen(true);
-  useLayoutEffect(() => {
-    if (working) return;
-    const element = trace.current;
-    const view = element?.closest(".chat-scroll-fade");
-    if (!autoOpen || toggled || !element || !view) return;
-    // Folding a trace the person is reading removes the anchor itself. Fold once it leaves the viewport.
-    const observer = new IntersectionObserver(([entry]) => {
-      if (!entry.isIntersecting) setAutoOpen(false);
-    }, { root: view });
-    observer.observe(element);
-    return () => observer.disconnect();
-  }, [working, autoOpen, toggled]);
-  const open = toggled?.open ?? (working || autoOpen);
+  const [toggled, setToggled] = useState<{ open: boolean; working: boolean; activeStepId?: string }>();
+  const open = toggled?.working === working ? toggled.open : working;
   const now = useNow(running);
   // Until the first step, the status line under the reply says what is happening.
   if (data.steps.length === 0) return null;
@@ -465,11 +474,11 @@ function AgentSteps({ data, streaming, asking, cards, immediate }: { data: CotDa
   );
 
   return (
-    <div className="not-prose" ref={trace}>
+    <div className="not-prose">
       <button
         aria-expanded={open}
         className="flex h-7 w-full items-center gap-2 rounded-[6px] px-1 text-left hover:bg-muted/50"
-        onClick={() => setToggled({ open: !open, activeStepId: open ? undefined : active?.id })}
+        onClick={() => setToggled({ open: !open, working, activeStepId: open ? undefined : active?.id })}
         type="button"
       >
         <ListTreeIcon className="size-[15px] shrink-0 text-muted-foreground" />
@@ -477,24 +486,21 @@ function AgentSteps({ data, streaming, asking, cards, immediate }: { data: CotDa
         {running && data.startedAt && <Duration ms={now - data.startedAt} />}
         <ChevronRightIcon className={cn("size-3.5 shrink-0 text-muted-foreground", open && "rotate-90")} />
       </button>
-      {open ? (
-        <ol className="flex flex-col gap-1 pt-1 pb-2">
-          {data.steps.map((step) => {
+      <ol>
+        <AnimatePresence initial={false}>
+          {data.steps.map((step, index) => {
+            if (!open && !(step.card && (cards?.asking(step.card) || cards?.decision(step.card)))) return null;
             const card = step.card ? cards?.draw(step.card) : undefined;
-            return card ? (
-              <li key={step.id}>
-                {card}
-              </li>
-            ) : (
-              <AgentStepRow immediate={immediate} initiallyCaughtUp={toggled?.activeStepId === step.id} key={step.id} now={now} state={state} step={step} />
+            return (
+              <TraceItem key={step.id}>
+                <div className={cn("pt-1", index === data.steps.length - 1 && "pb-2")}>
+                  {card ?? <AgentStepRow immediate={immediate} initiallyCaughtUp={toggled?.activeStepId === step.id} key={step.id} now={now} state={state} step={step} />}
+                </div>
+              </TraceItem>
             );
           })}
-        </ol>
-      ) : (
-        // Folded, a command waiting for approval still shows its card, so it can be answered; a plan or a question
-        // shows what was decided, and a file change its diff.
-        data.steps.map((step) => (step.card && (cards?.asking(step.card) || cards?.decision(step.card)) ? <div key={step.id}>{cards.draw(step.card)}</div> : null))
-      )}
+        </AnimatePresence>
+      </ol>
     </div>
   );
 }

@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { followWriting, turnSpace } from "@/lib/turn-layout";
+import { atScrollEnd, followAfterScroll, turnSpace, viewportTarget } from "@/lib/turn-layout";
 
 interface Turn {
   turn?: string;
@@ -25,14 +25,13 @@ export function useTurnViewport({ turn, live, suspended }: Turn) {
   const bodyRef = useRef<HTMLDivElement>(null);
   const spacerRef = useRef<HTMLDivElement>(null);
   const current = useRef<Turn>({ turn, live, suspended });
-  const update = useRef<(jumpToEnd?: boolean) => void>(undefined);
+  const update = useRef<() => void>(undefined);
   const follow = useRef(true);
   const [atEnd, setAtEnd] = useState(true);
-  const stopScroll = useCallback(() => { follow.current = false; setAtEnd(false); }, []);
+  const stopScroll = useCallback(() => { follow.current = false; }, []);
   const scrollToBottom = useCallback(() => {
     follow.current = true;
-    setAtEnd(true);
-    update.current?.(true);
+    update.current?.();
   }, []);
   useLayoutEffect(() => {
     current.current = { turn, live, suspended };
@@ -45,32 +44,30 @@ export function useTurnViewport({ turn, live, suspended }: Turn) {
     const spacer = spacerRef.current;
     if (!scroll || !content || !body || !spacer) return;
     let previous: Turn | undefined;
-    let stored = true;
-    let lastHeight = 0;
     let anchored = false;
     let peak = 0;
-    let alignOnMount = true;
     let lastTop = scroll.scrollTop;
-    let lastEnd = 0;
     let lastWidth = 0;
-    let writing: Element | null = null;
-    let writingHeight = 0;
     let anchors: ReturnType<typeof readingAnchors> = [];
     let user: HTMLElement | null = null;
-    const fit = (jumpToEnd = false) => {
+    let wasAtEnd = true;
+    const syncEnd = (end: number) => {
+      const atEnd = atScrollEnd(scroll.scrollTop, end);
+      follow.current = followAfterScroll(follow.current, atEnd && !wasAtEnd ? "end" : "layout");
+      wasAtEnd = atEnd;
+      setAtEnd(atEnd);
+    };
+    const fit = () => {
       if (!scroll.clientHeight) return;
       const state = current.current;
       const newTurn = state.live && (!previous?.live || previous.turn !== state.turn);
       if (!previous || previous.turn !== state.turn || !user?.isConnected) {
         user = state.turn ? body.querySelector<HTMLElement>(`.is-user[data-message-id="${CSS.escape(state.turn)}"]`) : null;
         anchored = state.live;
-        alignOnMount = true;
-        stored = !state.live;
       }
       if (newTurn) {
-        stored = false;
         anchored = true;
-        follow.current = true;
+        if (previous?.turn !== state.turn) follow.current = true;
       }
       if (state.suspended) anchored = false;
       const insets = getComputedStyle(content);
@@ -81,50 +78,57 @@ export function useTurnViewport({ turn, live, suspended }: Turn) {
       const height = `${room}px`;
       if (spacer.style.height !== height) spacer.style.height = height;
       const end = Math.max(0, scroll.scrollHeight - scroll.clientHeight);
-      const active = user?.closest("[data-user-message]")?.nextElementSibling?.querySelectorAll("[data-writing]");
-      const block = active?.[active.length - 1] ?? null;
-      const blockHeight = block?.getBoundingClientRect().height ?? 0;
-      let target = lastTop;
-      const resizedAtEnd = previous && lastHeight !== scroll.clientHeight && Math.ceil(lastTop) >= lastEnd;
-      if (jumpToEnd || (alignOnMount && user) || newTurn || !previous || (follow.current && (stored || resizedAtEnd || (state.suspended && !previous.suspended)))) {
-        target = end;
-        alignOnMount = !user;
-      } else if (anchored && state.live && room > 0 && follow.current && peak === used) {
-        target = end;
-      } else {
-        // Preserve a surviving reading anchor across layout changes, as in T3 Code's MessagesTimeline.tsx (174a0188d7).
-        const anchor = anchors.find(({ el }) => el.isConnected && el.getClientRects().length);
-        if (anchor) target = scroll.scrollTop + anchor.el.getBoundingClientRect().top - scroll.getBoundingClientRect().top - anchor.y;
-        if (follow.current && state.live && !state.suspended) {
-          const growth = block ? blockHeight - (writing === block ? writingHeight : 0) : 0;
-          target = followWriting(target, lastEnd, end, growth);
-        }
-      }
+      // Detached readers keep a surviving anchor, as in T3 Code's MessagesTimeline.tsx (174a0188d7).
+      const anchor = !follow.current && anchors.find(({ el }) => el.isConnected && el.getClientRects().length);
+      const readingTop = anchor ? scroll.scrollTop + anchor.el.getBoundingClientRect().top - scroll.getBoundingClientRect().top - anchor.y : scroll.scrollTop;
+      const target = viewportTarget(follow.current, end, readingTop);
       if (scroll.scrollTop !== target) scroll.scrollTop = target;
       lastTop = scroll.scrollTop;
-      lastEnd = end;
       lastWidth = body.clientWidth;
-      lastHeight = scroll.clientHeight;
-      writing = block;
-      writingHeight = blockHeight;
       previous = state;
+      anchors = follow.current ? [] : readingAnchors(scroll, body);
+      syncEnd(end);
+    };
+    let scrollbar = false;
+    const detach = () => {
+      follow.current = followAfterScroll(follow.current, "up");
       anchors = readingAnchors(scroll, body);
-      setAtEnd(follow.current && Math.ceil(lastTop) >= end);
     };
     const onScroll = () => {
-      if (!scroll.clientHeight || scroll.scrollTop === lastTop) return;
-      follow.current = Math.ceil(scroll.scrollTop) >= scroll.scrollHeight - scroll.clientHeight;
-      lastTop = scroll.scrollTop;
-      anchors = readingAnchors(scroll, body);
-      setAtEnd(follow.current);
+      if (!scroll.clientHeight) return;
+      const top = scroll.scrollTop;
+      const end = scroll.scrollHeight - scroll.clientHeight;
+      if (scrollbar && top < Math.min(lastTop, end) && !atScrollEnd(top, end)) detach();
+      lastTop = top;
+      syncEnd(end);
+      if (follow.current && !atScrollEnd(top, end)) fit();
+      else if (!follow.current) anchors = readingAnchors(scroll, body);
     };
+    const wheel = (event: WheelEvent) => {
+      if (event.defaultPrevented || event.ctrlKey || event.deltaY >= 0 || scroll.scrollTop <= 0) return;
+      for (let node = event.target instanceof Element ? event.target : null; node && node !== scroll; node = node.parentElement) {
+        if (/(auto|scroll)/.test(getComputedStyle(node).overflowY) && node.scrollTop > 0) return;
+      }
+      detach();
+    };
+    const key = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || (event.target instanceof Element && event.target.closest("input, textarea, select, [contenteditable=true]"))) return;
+      if (["ArrowUp", "PageUp", "Home"].includes(event.key) || (event.key === " " && event.shiftKey)) {
+        if (scroll.scrollTop > 0) detach();
+      }
+    };
+    const pointer = (event: PointerEvent) => {
+      const left = scroll.getBoundingClientRect().left + scroll.clientLeft;
+      scrollbar = event.target === scroll && (event.clientX < left || event.clientX >= left + scroll.clientWidth);
+    };
+    const release = () => { scrollbar = false; };
     const onDisclosure = (event: Event) => {
       if (event.target instanceof Element && event.target.closest("[aria-expanded]")) {
         peak = 0;
         anchors = [];
       }
     };
-    const wheel = (event: WheelEvent) => { if (event.deltaY < 0) stopScroll(); };
+
     const observer = new ResizeObserver(() => fit());
     observer.observe(scroll);
     observer.observe(body);
@@ -133,6 +137,11 @@ export function useTurnViewport({ turn, live, suspended }: Turn) {
     messages.observe(body, { childList: true });
     body.addEventListener("click", onDisclosure, true);
     scroll.addEventListener("scroll", onScroll);
+    scroll.addEventListener("scrollend", onScroll);
+    scroll.addEventListener("keydown", key);
+    scroll.addEventListener("pointerdown", pointer);
+    window.addEventListener("pointerup", release);
+    window.addEventListener("pointercancel", release);
     scroll.addEventListener("wheel", wheel, { passive: true });
     update.current = fit;
     fit();
@@ -142,9 +151,14 @@ export function useTurnViewport({ turn, live, suspended }: Turn) {
       update.current = undefined;
       body.removeEventListener("click", onDisclosure, true);
       scroll.removeEventListener("scroll", onScroll);
+      scroll.removeEventListener("scrollend", onScroll);
+      scroll.removeEventListener("keydown", key);
+      scroll.removeEventListener("pointerdown", pointer);
+      window.removeEventListener("pointerup", release);
+      window.removeEventListener("pointercancel", release);
       scroll.removeEventListener("wheel", wheel);
     };
-  }, [stopScroll]);
+  }, []);
   return useMemo(() => ({ scrollRef, contentRef, bodyRef, spacerRef, stopScroll, scrollToBottom, isAtBottom: atEnd }),
     [stopScroll, scrollToBottom, atEnd]);
 }

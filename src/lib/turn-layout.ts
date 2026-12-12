@@ -3,8 +3,15 @@ export function turnSpace(viewport: number, insets: number, used: number, peak: 
   return Math.max(0, viewport - insets - used, peak - used);
 }
 
-/** Newly inserted cards can extend the scroll range without pulling the reader to them. */
-export function followWriting(top: number, previousEnd: number, end: number, writingGrowth: number) {
-  // scrollHeight is integral while line boxes retain fractional CSS pixels.
-  return Math.min(end, top + Math.max(0, Math.min(end - previousEnd, Math.ceil(writingGrowth))));
+/** scrollHeight and clientHeight round to CSS pixels; scrollTop can be fractional. */
+export function atScrollEnd(top: number, end: number) {
+  return end - top <= 1;
+}
+
+export function followAfterScroll(following: boolean, event: "up" | "end" | "layout") {
+  return event === "layout" ? following : event === "end";
+}
+
+export function viewportTarget(following: boolean, end: number, readingTop: number) {
+  return following ? end : Math.min(end, Math.max(0, readingTop));
 }

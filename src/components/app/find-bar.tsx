@@ -101,12 +101,13 @@ export function FindBar() {
     const scroll = scrollRef.current;
     const message = target && element(target);
     if (!scroll || !message || !(message instanceof HTMLElement)) return;
-    stopScroll();
     const range = currentRange.current;
     const box = range?.getBoundingClientRect() ?? message.getBoundingClientRect();
     const view = scroll.getBoundingClientRect();
     if (box.top < view.top + 48 || box.bottom > view.bottom - 48) {
-      scroll.scrollTo({ top: scroll.scrollTop + box.top - view.top - scroll.clientHeight / 3, behavior: "smooth" });
+      const targetTop = scroll.scrollTop + box.top - view.top - scroll.clientHeight / 3;
+      if (targetTop < scroll.scrollTop) stopScroll();
+      scroll.scrollTo({ top: targetTop, behavior: "smooth" });
     }
     // Without a mark in the text (it spans formatting), the whole message shows where it is.
     if (!range) message.animate([{ backgroundColor: "rgb(250 204 21 / 0.18)" }, { backgroundColor: "transparent" }], { duration: 1200, easing: "ease-out" });
