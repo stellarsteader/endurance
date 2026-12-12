@@ -171,10 +171,7 @@ const INTERRUPTED: Record<InterruptCause, { title: string; detail?: string }> = 
   stopped: { title: "Response stopped" },
   error: { title: "Response interrupted", detail: "An error ended this response before it finished." },
   closed: { title: "Response interrupted", detail: "Endurance closed before this response finished." },
-  expired: {
-    title: "Approval expired",
-    detail: "This request is no longer active because Endurance restarted or 30 minutes passed. No action was taken.",
-  },
+  expired: { title: "Response interrupted" },
 };
 
 /**
