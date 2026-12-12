@@ -8,6 +8,10 @@
 | Terminal | Sandboxed or full access | Full access | Sandboxed or full access |
 | Data folder | `~/Library/Application Support/Endurance` | `%APPDATA%\Endurance` | `~/.config/Endurance` |
 
+After installing, start a model runtime such as Ollama or LM Studio. Endurance finds local runtimes by itself. Connect any other server with **Add server**.
+
+Endurance updates itself from **Settings → General → Updates**.
+
 ## macOS
 
 Releases are signed and notarized.  
