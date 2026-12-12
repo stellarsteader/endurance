@@ -32,6 +32,8 @@ You can download [Orbital](https://github.com/stellarsteader/orbital), our runti
 - **Hide files by easy settings.** All projects get their own project settings, where you can switch between Read & Write / Read only / No Access of files.
 
 - **All the tools an agent needs.** Plans and to-dos, questions with options, subagents, skills, and web search with sources. Long chats are compacted to fit each model's context length.
+  Edit a plan before the agent makes changes, or fork from a reply to try another direction.
+  Answer questions with choices, text or files above the message box.
 
 - **Subagents.** Large tasks are split among subagents, each working in a fresh context. Explorers only read, and workers change only the files they are given.
 
@@ -58,7 +60,7 @@ Get the latest version from [Releases](https://github.com/stellarsteader/enduran
 
 Then start a model runtime such as Ollama or LM Studio. Endurance finds local runtimes by itself. Connect any other server with **Add server**. To manage runtimes and models on a machine in one place, connect [Orbital](https://github.com/stellarsteader/orbital) the same way.
 
-Endurance updates itself from **Settings → General → Updates**. On Linux, deb and rpm packages update through your package manager.
+Endurance updates itself from **Settings → General → Updates**. For deb and rpm installs, download the new package and install it with your package manager.
 
 - [Platforms](docs/platforms.md): what differs on macOS, Windows and Linux, first launch, and Linux setup
 - [Building](docs/building.md): build from source, or make your own version

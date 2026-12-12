@@ -110,10 +110,14 @@ State never changes size:
 Only what the person opens may push content: an inline editor, a disclosure, a thread they expand.
 The push follows their action, and closing returns everything to where it was.
 
-A disclosure in the chat opens at once: a thought, an agent trace, a tool call, a plan, sources.
+The minimum window is 420 × 640px. In split view, allow 420px for chat, 340px for workspace and 4px for the handle. An open sidebar adds its current width plus a 1px handle.
+With the default 248px sidebar, the workspace folds below 1013px and the sidebar below 669px. With the sidebar closed, the workspace folds below 764px. At each threshold, a panel the person had open returns.
+A folded sidebar opens from the left and a folded workspace from the right. The drawer slides over the chat in 200ms with a line at its inner edge. A 10% black scrim fades with it. Reduced motion skips both transitions.
+
+A chat disclosure opens at once when the person expands a thought, an agent trace, a tool call or sources.
 Its content is there in the next frame, with no height, fade, or slide. The chevron turns without a transition.
 Rows inside it do not animate in when it opens.
-The chat does not scroll to follow it; content that grows at the bottom shows in place.
+A finished trace folds over 200ms. The viewport follows growth at the end and preserves the reading position when scrolled up.
 
 The reply footer is the reference.
 The actions are 28px icon buttons, then the model label.
@@ -135,6 +139,7 @@ A popup over the composer puts its ring on the composer's border.
 ## Cards
 
 A card is one surface. Separate what is inside with space or a divider.
+Approval and plan cards stay in the thread where the agent requested a decision. Questions are answered in a panel above the composer and stay in the thread where they were asked.
 
 Code inside a card has a quiet background and no border.
 
@@ -192,7 +197,7 @@ Sidebar content is inset 8px on both sides. Every row is the same width.
 The scrollbar sits inside the right inset, so rows keep their width when the list scrolls.
 Row icons start 8px into the row. A chat under a project starts where the project name starts: 8px, a 15px icon, 8px.
 
-The sidebar footer puts the avatar on the icon line. The settings button sits 8px from the edge, under the new button.
+Settings sits 8px from the right edge of the sidebar footer. A pending update appears to its left.
 
 The project and context buttons under the composer are inset 5px from its outer edge: the 1px border plus 4px.
 That puts the project popup's ring on the composer's border.

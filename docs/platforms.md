@@ -32,12 +32,12 @@ The agent's commands run in PowerShell, and each one needs your approval unless 
 
 ### Install
 
-Make the AppImage executable, or install the deb or rpm package:
+In the download folder, run the command for your package.
 
 ```sh
 chmod +x Endurance-*.AppImage
-sudo apt install ./Endurance-<version>-amd64.deb
-sudo dnf install ./Endurance-<version>-x86_64.rpm
+sudo apt install ./Endurance-*.deb
+sudo dnf install ./Endurance-*.rpm
 ```
 
 The AppImage updates in the app.  

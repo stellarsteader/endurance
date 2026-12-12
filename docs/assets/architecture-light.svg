@@ -35,13 +35,13 @@
   <!-- App -->
   <rect class="box blue" x="70" y="72" width="300" height="70" rx="10"/>
   <text class="title" x="220" y="102">Chat thread</text>
-  <text class="sub" x="220" y="126">Answers · tool steps · cards · diffs</text>
+  <text class="sub" x="220" y="126">Answers · tool steps · approvals · plans</text>
   <rect class="box blue" x="410" y="72" width="290" height="70" rx="10"/>
   <text class="title" x="555" y="102">Workspace panel</text>
   <text class="sub" x="555" y="126">Agents · tasks · changes · terminal</text>
   <rect class="box blue" x="740" y="72" width="390" height="70" rx="10"/>
   <text class="title" x="935" y="102">Composer</text>
-  <text class="sub" x="935" y="126">Attachments · file mentions · Plan first · approvals</text>
+  <text class="sub" x="935" y="126">Attachments · file mentions · questions · permissions</text>
   <path class="line" d="M370,107 H404" marker-end="url(#arrow)"/>
 
   <!-- Composer to the chat bridge -->

@@ -1,20 +1,19 @@
 # Releasing
 
-Pushing a tag such as `v0.2.0` runs `.github/workflows/release.yml`.  
-The tag must match `version` in `package.json`. The workflow builds macOS (Apple silicon and Intel), Windows and Linux, and publishes them as one GitHub Release. Installed copies update from there.
+Pushing a tag matching the package version runs `.github/workflows/release.yml`. Prefix the version in `package.json` with `v`. The workflow builds macOS (Apple silicon and Intel), Windows and Linux, and publishes them as one GitHub Release. Installed copies update from there.
 
 To release, set the version and push its tag:
 
 ```sh
-npm version 0.2.0
+npm version 0.3.0
 git push --follow-tags
 ```
 
-`npm version` updates `package.json`, commits it and creates the `v0.2.0` tag.
+`npm version` updates `package.json` and `package-lock.json`, commits the change and creates the matching tag.
 
 ## Signing
 
-macOS builds are signed with a Developer ID and notarized by Apple. The repository named in `distribution.json` must have these secrets, or the release stops. A fork without them releases unsigned.
+With all six secrets set, the workflow signs macOS builds with a Developer ID and sends them to Apple for notarization. The repository named in `distribution.json` requires all six. A different repository can publish an unsigned Mac build with all six secrets unset. A partial set stops the release.
 
 | Secret | What it holds |
 | --- | --- |
@@ -50,5 +49,5 @@ Windows builds are not signed yet. Linux packages are not signed.
 Every installer and package in a release has a build provenance attestation. It is a record, signed through GitHub, that the release workflow built the file from the tagged commit. Check a file with the [GitHub CLI](https://cli.github.com):
 
 ```sh
-gh attestation verify Endurance-<version>-arm64.dmg --repo stellarsteader/endurance
+gh attestation verify Endurance-0.3.0-arm64.dmg --repo stellarsteader/endurance
 ```

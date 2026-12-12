@@ -48,7 +48,7 @@ These builds are for your own Mac. Copies for other people come from the [releas
 
 ## Make your own version
 
-Fork the repository and change `distribution.json`:
+Fork the repository and set your app’s identity in `distribution.json`.
 
 | Field | What it sets |
 | --- | --- |
@@ -59,6 +59,8 @@ Fork the repository and change `distribution.json`:
 
 With a new `name` and `id`, your version installs beside Endurance with its own data.
 
-To publish it, push a tag such as `v0.2.0` that matches `version` in `package.json`. The release workflow builds every system and publishes to your fork's Releases. Copies installed from there update from your fork. Without the [macOS signing secrets](releasing.md#signing), your Mac build is unsigned and only says when a new version is out.
+To publish it, push a tag matching the package version, with a `v` prefix. The release workflow builds every system and publishes to your fork's Releases. Copies installed from there update from your fork.
+
+The repository named in `distribution.json` needs all six [macOS signing secrets](releasing.md#signing). A different repository can publish an unsigned Mac build with all six secrets unset. A partial set stops the release. An unsigned Mac build only tells you when a new version is available.
 
 See [LICENSE](../LICENSE) for what a fork may do.
