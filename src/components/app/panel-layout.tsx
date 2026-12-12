@@ -58,8 +58,9 @@ export function PanelDrawer({ side, width, children }: { side: Panel; width: num
   return (
     <Dialog open={drawer === side} onOpenChange={open => { if (!open) setDrawer(null); }}>
       <DialogPortal>
-        <DialogOverlay />
-        <BaseDialog.Popup data-panel-drawer={side} className={`fixed inset-y-0 z-50 max-w-[calc(100%-2rem)] overflow-hidden bg-background outline-none ${side === "sidebar" ? "left-0" : "right-0"}`} style={{ width }}>
+        {/* The scrim fades as long as the drawer slides. A shorter fade ends early and shows the scrim again until both unmount. */}
+        <DialogOverlay className="bg-black/10 transition-opacity duration-200 ease-out data-closed:animate-none data-ending-style:opacity-0 data-open:animate-none data-starting-style:opacity-0 motion-reduce:transition-none" />
+        <BaseDialog.Popup data-panel-drawer={side} className={`fixed inset-y-0 z-50 max-w-[calc(100%-2rem)] overflow-hidden bg-background shadow-lg outline-none transition-transform duration-200 ease-out motion-reduce:transition-none ${side === "sidebar" ? "left-0 border-r data-ending-style:-translate-x-full data-starting-style:-translate-x-full" : "right-0 border-l data-ending-style:translate-x-full data-starting-style:translate-x-full"}`} style={{ width }}>
           <DialogTitle className="sr-only">{side === "sidebar" ? "Sidebar" : "Workspace"}</DialogTitle>
           {drawer === side && children}
         </BaseDialog.Popup>
